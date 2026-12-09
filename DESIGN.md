@@ -76,7 +76,11 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
   - 沿用 URL Token（不做 OAuth），同时兼容 `Authorization: Bearer <token>`（支持 Header 的客户端优先放 Header）；
   - 支持多 Token 并存以便无痛轮换；
   - **服务端中间件强制将访问日志里的 Token 脱敏为 `***`**（不单纯依赖反代脱敏）。
-- **热备份**：严禁运行期直接 `cp` `.db` 文件，必须使用 SQLite `VACUUM INTO` 或 online backup API；文档注明库文件含暗区内容，备份存储需自行保护。
+- **热备份、加密与开源预警**：
+  - 严禁运行期直接 `cp` `.db` 文件，必须使用 SQLite `VACUUM INTO` 或 online backup API（无需冻结写入）。
+  - **推荐部署路线（VPS 本地脚本 + `age` 公钥加密）**：在开源仓库附通用脚本模板（如 `scripts/backup.sh`），本地闭环完成 `VACUUM INTO → PRAGMA integrity_check → gzip → age 公钥加密 → 上传私有存储（如 GitHub Release）→ 清理旧包`。云端/脚本只放 `age` 公钥，私钥由用户离线保管（至少存两处，建议每月演练一次解密恢复）；明文永不离开服务器，无需暴露公网备份接口。
+  - **可选远端热备份接口（默认关闭）**：服务端保留 `GET /api/backup/v1/snapshot` 代码，仅在显式 `BACKUP_ENDPOINT_ENABLED=true` 且配置独立 `BACKUP_TOKEN`（≥32 字节随机串，与 MCP 主 token 隔离）时启用，供无 SSH 的云托管平台或二期 Dashboard 使用。仅认 `Authorization: Bearer`（拒绝 query token）、使用 `hmac.compare_digest` 常量时间比对、鉴权失败限流、访问日志脱敏、响应 `Cache-Control: no-store` 与 `X-Backup-SHA256`、单并发锁与 `finally` 清理临时快照。
+  - **零门槛备份失败预警（双轨）**：① 脚本支持通用可选 `BACKUP_ALERT_WEBHOOK`（不写死 TG，支持 TG / Discord / 飞书等任意推送）；② 每次备份成功顺手记录 `last_backup_at`（如系统元数据表或状态文件），若配置开启了备份监控且超过 48 小时未成功，下次 `wake` 动态区自动提示「⚠ 已连续 X 天未成功备份，请检查」。
 - **派生模型与失败兜底**：派生模型与 Embedding 均统一走 **OpenAI 兼容配置**（`BASE_URL` + `API_KEY` + `MODEL_NAME`，硅基流动、DeepSeek、Gemini OpenAI 兼容端点、OpenRouter、本地 Ollama 均可直接切换，不写死供应商，也不校验密钥前缀）。使用 DeepSeek / Gemini Flash 档高性价比模型，不单配多套模型；派生失败走指数退避有限次重试（如 3 次），耗尽后置 `derivation_status = 'failed'` 并记录 `derivation_error`，绝不无限重试堵死队列。
 - **开机底色默认初始化小节**：首次启动默认创建 4 个可自定义增删的小节——明区：`boot:profile`（基本资料）、`boot:rules`（相处习惯与规矩）、`boot:code_rules`（写代码规矩）；暗区：`boot:intimate`（私密与亲密偏好，单密级隔离）。
 - **核心红线自动测试**：一期同步交付全自动单元测试套件（独立临时库），覆盖明改暗零空窗防漏、暗属性单向棘轮、自然周公式跨周一至周日零重零漏、隔天补归档按发生时间归位与改时区不回溯过去、`patch_entry` 严格匹配报错、回收站软删与恢复闭环；全绿后再执行真实 OB 老桶迁移。
@@ -228,8 +232,8 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 - **粗日摘要**：`W_cut .. D-4`（严格 **4–10 天**，保证最近 7 天永不提前掉进周摘要）
 - **周摘要**：`W_cut` 之前的 **3 个完整自然周**（恒定 **21 天**，卷摘要时严格只读该周 7 天固化 `coarse_text + key_points`，不回查原文）
 - **Prompt Cache 友好排版（严格从静态到动态）**：
-  `[1.开机桶] → [2.封账周摘要(正序)] → [3.封账粗日摘要(正序)] → [4.封账细日摘要(正序)] → ---动态区--- → [5.今日draft] → [6.书签+提醒] → [7.频道明信片] → [8.冲突报警/闪回/回收站到期提醒/当前时间/截断提示]`
-  **静态区严禁出现当前时间或“3天前”类相对表述**，全部使用绝对日期 `2026-12-06 (Sun)`。回收站非空时在动态区提示「回收站有 N 条，最早 X 天后清理」（`talk_light` 严格只计明区条数）。
+  `[1.开机桶] → [2.封账周摘要(正序)] → [3.封账粗日摘要(正序)] → [4.封账细日摘要(正序)] → ---动态区--- → [5.今日draft] → [6.书签+提醒] → [7.频道明信片] → [8.冲突报警/闪回/回收站与备份到期提醒/当前时间/截断提示]`
+  **静态区严禁出现当前时间或“3天前”类相对表述**，全部使用绝对日期 `2026-12-06 (Sun)`。回收站非空时在动态区提示「回收站有 N 条，最早 X 天后清理」（`talk_light` 严格只计明区条数）；开启备份状态记录且超 48 小时未成功备份时附一句温和提醒。
 - **预算与裁剪**：紧凑端（如 TG）通过 `token_budget` 驱动确定性裁剪（依次裁：`最早周摘要 → 次早周摘要 → 最早粗日 → 较旧明信片`），并在动态区透明列出 `truncated` ID 清单。
 - **单日超大体量防护**：单日原文总字数 `> 10k` 时，摘要管线自动走 Map-Reduce 分段归约，防止超长上下文漏细节。
 
@@ -268,6 +272,6 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 
 | 期次 | 交付范围 | 验收目标 |
 |---|---|---|
-| **一期（主力切换版）** | SQLite 核心表与按条修订、日记/主题/开机本、5 个基础 MCP 工具（`wake`/`ink`/`leaf`/`recall`/`mend`）、秒落盘+直通 FTS+异步派生、明暗分区与单向棘轮、自然周无缝阶梯摘要、`keep_longer` 必保透传、中文 BM25+向量 RRF 检索、**`/recall-hook` 自动浮现只读接口与 CC/TG hook 示例脚本**、30 天回收站与 CLI 彻底删除、明暗分开导出 Markdown、`VACUUM INTO` 热备份、**OB 迁移脚本**、`PROMPT.md` 初版 | 完成老 OB 数据迁移，可直接在日常与写代码中切换为主力记忆库 |
+| **一期（主力切换版）** | SQLite 核心表与按条修订、日记/主题/开机本、5 个基础 MCP 工具（`wake`/`ink`/`leaf`/`recall`/`mend`）、秒落盘+直通 FTS+异步派生、明暗分区与单向棘轮、自然周无缝阶梯摘要、`keep_longer` 必保透传、中文 BM25+向量 RRF 检索、**`/recall-hook` 自动浮现只读接口与 CC/TG hook 示例脚本**、30 天回收站与 CLI 彻底删除、明暗分开导出 Markdown、**`VACUUM INTO` 热备份（开源本地 `age` 加密脚本模板 + 默认关闭的热备份接口 + `wake` 48h 断备提醒）**、**OB 迁移脚本**、`PROMPT.md` 初版 | 完成老 OB 数据迁移，可直接在日常与写代码中切换为主力记忆库 |
 | **1.5 期（陪伴协作完整版）** | `bookmark`（`since` 自动 `+1` 活状态 + `countdown` 倒计时锚点与多窗 `append_log`）、`remind`（定时浮现 + 周期重复）、`postcard`（分频道留历史交接明信片） | 多窗并行协作（`talk` / `code`）与跨天连续状态无缝衔接 |
 | **二期（自治与可视管理）** | 冲突检测（改造 OB 现有逻辑，异步挂下次 `wake` + `mend(supersede_part)`）、低概率走神闪回、**Web Dashboard**（基于统一 REST API：日历浏览、手工修改、明暗切换、回收站管理与彻底删除、队列状态监控、导入导出） | 完整可观测、可手动治理、具备开源发布成熟度 |
