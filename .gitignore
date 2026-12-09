@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+
+# Python caches & build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+
+# Runtime data, backups & exports
+data/
+backups/
+exports/

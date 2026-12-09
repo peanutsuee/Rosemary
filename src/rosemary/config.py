@@ -1,0 +1,147 @@
+"""Configuration management for Rosemary."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
+
+from rosemary.time_utils import DEFAULT_DAY_CUTOFF, DEFAULT_TZ, get_zoneinfo, parse_day_cutoff
+
+_ENV_MAP: dict[str, tuple[str, ...]] = {
+    "db_path": ("ROSEMARY_DB_PATH", "DB_PATH"),
+    "user_tz": ("ROSEMARY_USER_TZ", "USER_TZ"),
+    "day_cutoff": ("ROSEMARY_DAY_CUTOFF", "DAY_CUTOFF"),
+    "auth_tokens": ("ROSEMARY_AUTH_TOKENS", "AUTH_TOKENS"),
+    "llm_base_url": ("ROSEMARY_LLM_BASE_URL", "LLM_BASE_URL"),
+    "llm_api_key": ("ROSEMARY_LLM_API_KEY", "LLM_API_KEY"),
+    "llm_model": ("ROSEMARY_LLM_MODEL", "LLM_MODEL"),
+    "embed_base_url": ("ROSEMARY_EMBED_BASE_URL", "EMBED_BASE_URL"),
+    "embed_api_key": ("ROSEMARY_EMBED_API_KEY", "EMBED_API_KEY"),
+    "embed_model": ("ROSEMARY_EMBED_MODEL", "EMBED_MODEL"),
+    "sensitive_wordlist_path": ("ROSEMARY_SENSITIVE_WORDLIST_PATH", "SENSITIVE_WORDLIST_PATH"),
+    "trash_retention_days": ("ROSEMARY_TRASH_RETENTION_DAYS", "TRASH_RETENTION_DAYS"),
+}
+
+
+class RosemaryConfig(BaseModel):
+    """Runtime configuration for Rosemary.
+
+    Supports loading from environment variables or explicit overrides.
+    Never embeds hardcoded secrets and never enforces vendor-specific API key prefixes.
+    """
+
+    db_path: Path = Field(default=Path("data/rosemary.db"))
+    user_tz: str = Field(default=DEFAULT_TZ)
+    day_cutoff: str = Field(default=DEFAULT_DAY_CUTOFF)
+    auth_tokens: list[str] = Field(default_factory=list)
+
+    # OpenAI-compatible LLM configuration (provider-agnostic, no key prefix checks)
+    llm_base_url: str = Field(default="")
+    llm_api_key: str = Field(default="")
+    llm_model: str = Field(default="")
+
+    # OpenAI-compatible Embedding configuration (provider-agnostic, no key prefix checks)
+    embed_base_url: str = Field(default="")
+    embed_api_key: str = Field(default="")
+    embed_model: str = Field(default="")
+
+    sensitive_wordlist_path: Path | None = Field(default=None)
+    trash_retention_days: int = Field(default=30)
+
+    @field_validator("user_tz")
+    @classmethod
+    def _validate_user_tz(cls, value: str) -> str:
+        cleaned = value.strip()
+        get_zoneinfo(cleaned)
+        return cleaned
+
+    @field_validator("day_cutoff")
+    @classmethod
+    def _validate_day_cutoff(cls, value: str) -> str:
+        cleaned = value.strip()
+        parse_day_cutoff(cleaned)
+        return cleaned
+
+    @field_validator("auth_tokens", mode="before")
+    @classmethod
+    def _parse_auth_tokens(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw_items = value.split(",")
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = [str(item) for item in value]
+        else:
+            raise TypeError(f"auth_tokens must be a list[str] or comma-separated str, got {type(value).__name__}")
+
+        seen: set[str] = set()
+        tokens: list[str] = []
+        for item in raw_items:
+            token = item.strip()
+            if token and token not in seen:
+                seen.add(token)
+                tokens.append(token)
+        return tokens
+
+    @field_validator("sensitive_wordlist_path", mode="before")
+    @classmethod
+    def _parse_wordlist_path(cls, value: Any) -> Path | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return Path(cleaned) if cleaned else None
+        if isinstance(value, Path):
+            return value
+        raise TypeError(f"sensitive_wordlist_path must be Path, str, or None, got {type(value).__name__}")
+
+    @field_validator(
+        "llm_base_url",
+        "llm_api_key",
+        "llm_model",
+        "embed_base_url",
+        "embed_api_key",
+        "embed_model",
+        mode="before",
+    )
+    @classmethod
+    def _strip_optional_str(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @field_validator("trash_retention_days")
+    @classmethod
+    def _validate_retention_days(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("trash_retention_days must be >= 1")
+        return value
+
+    @property
+    def day_cutoff_delta(self) -> timedelta:
+        """Return day_cutoff as a timedelta."""
+        return parse_day_cutoff(self.day_cutoff)
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        **overrides: Any,
+    ) -> RosemaryConfig:
+        """Build RosemaryConfig from environment variables with optional explicit overrides."""
+        source = os.environ if environ is None else environ
+        data: dict[str, Any] = {}
+
+        for field_name, env_keys in _ENV_MAP.items():
+            for env_key in env_keys:
+                if env_key in source and source[env_key] != "":
+                    data[field_name] = source[env_key]
+                    break
+
+        data.update(overrides)
+        return cls(**data)

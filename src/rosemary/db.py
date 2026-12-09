@@ -1,0 +1,405 @@
+"""SQLite database management and schema initialization for Rosemary."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from rosemary.time_utils import DEFAULT_TZ, now_iso
+
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    # 1. documents
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        id                 TEXT PRIMARY KEY,
+        doc_type           TEXT NOT NULL CHECK (doc_type IN ('diary', 'topic', 'boot')),
+        slug               TEXT UNIQUE,
+        title              TEXT NOT NULL,
+        summary_hint       TEXT,
+        boot_profiles_json TEXT,
+        fixed_sensitivity  TEXT CHECK (fixed_sensitivity IN ('light', 'dark')),
+        diary_date         TEXT,
+        status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+        deleted_at         TEXT,
+        purge_after        TEXT,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        CHECK (doc_type != 'boot' OR fixed_sensitivity IS NOT NULL)
+    )
+    """,
+    # 2. entries
+    """
+    CREATE TABLE IF NOT EXISTS entries (
+        id                  TEXT PRIMARY KEY,
+        doc_id              TEXT NOT NULL REFERENCES documents(id),
+        seq                 INTEGER NOT NULL,
+        idempotency_key     TEXT UNIQUE,
+        content_sha256      TEXT NOT NULL,
+        window_id           TEXT,
+        occurred_start      TEXT NOT NULL,
+        occurred_end        TEXT,
+        recorded_tz         TEXT NOT NULL,
+        author              TEXT NOT NULL CHECK (author IN ('user_quote', 'assistant', 'human_edit', 'mixed')),
+        raw_segments_json   TEXT NOT NULL,
+        has_dark            INTEGER NOT NULL DEFAULT 0 CHECK (has_dark IN (0, 1)),
+        version             INTEGER NOT NULL DEFAULT 1,
+        derivation_status   TEXT NOT NULL DEFAULT 'pending' CHECK (derivation_status IN ('pending', 'running', 'ready', 'failed', 'skipped')),
+        derivation_attempts INTEGER NOT NULL DEFAULT 0,
+        derivation_error    TEXT,
+        meta_json           TEXT,
+        deleted_at          TEXT,
+        purge_after         TEXT,
+        created_at          TEXT NOT NULL,
+        updated_at          TEXT NOT NULL,
+        UNIQUE (doc_id, seq)
+    )
+    """,
+    # 3. entry_revisions
+    """
+    CREATE TABLE IF NOT EXISTS entry_revisions (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry_id          TEXT NOT NULL REFERENCES entries(id),
+        version           INTEGER NOT NULL,
+        raw_segments_json TEXT NOT NULL,
+        reason            TEXT,
+        created_at        TEXT NOT NULL
+    )
+    """,
+    # 4. parts
+    """
+    CREATE TABLE IF NOT EXISTS parts (
+        id                    TEXT PRIMARY KEY,
+        entry_id              TEXT NOT NULL REFERENCES entries(id),
+        doc_id                TEXT NOT NULL REFERENCES documents(id),
+        seg_id                TEXT NOT NULL,
+        part_index            INTEGER NOT NULL,
+        source                TEXT NOT NULL CHECK (source IN ('raw_fallback', 'verbatim_bypass', 'llm_split', 'rule_split')),
+        content               TEXT NOT NULL,
+        sensitivity           TEXT NOT NULL CHECK (sensitivity IN ('light', 'dark')),
+        is_verbatim           INTEGER NOT NULL DEFAULT 0 CHECK (is_verbatim IN (0, 1)),
+        is_playful            INTEGER NOT NULL DEFAULT 0 CHECK (is_playful IN (0, 1)),
+        keep_longer           INTEGER NOT NULL DEFAULT 0 CHECK (keep_longer IN (0, 1)),
+        superseded_at         TEXT,
+        superseded_by_part_id TEXT,
+        supersede_reason      TEXT,
+        deleted_at            TEXT,
+        created_at            TEXT NOT NULL
+    )
+    """,
+    # 5a. parts_fts (FTS5 unicode61)
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS parts_fts USING fts5(
+        part_id UNINDEXED,
+        tokens,
+        tokenize='unicode61'
+    )
+    """,
+    # 5b. part_embeddings
+    """
+    CREATE TABLE IF NOT EXISTS part_embeddings (
+        part_id    TEXT NOT NULL REFERENCES parts(id),
+        model_name TEXT NOT NULL,
+        dim        INTEGER NOT NULL,
+        vector     BLOB NOT NULL,
+        PRIMARY KEY (part_id, model_name)
+    )
+    """,
+    # 6. summaries
+    """
+    CREATE TABLE IF NOT EXISTS summaries (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        granularity     TEXT NOT NULL CHECK (granularity IN ('day', 'week')),
+        period_key      TEXT NOT NULL,
+        track           TEXT NOT NULL CHECK (track IN ('light', 'full')),
+        fine_text       TEXT,
+        coarse_text     TEXT,
+        key_points_json TEXT,
+        status          TEXT NOT NULL CHECK (status IN ('draft', 'sealed', 'dirty', 'failed')),
+        source_hash     TEXT,
+        entry_count     INTEGER NOT NULL DEFAULT 0,
+        updated_at      TEXT NOT NULL,
+        UNIQUE (granularity, period_key, track)
+    )
+    """,
+    # 7a. bookmarks
+    """
+    CREATE TABLE IF NOT EXISTS bookmarks (
+        id              TEXT PRIMARY KEY,
+        title           TEXT NOT NULL,
+        kind            TEXT NOT NULL CHECK (kind IN ('since', 'countdown', 'ongoing')),
+        scope           TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'talk', 'code')),
+        anchor_date     TEXT,
+        expires_at      TEXT,
+        sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        source_entry_id TEXT REFERENCES entries(id),
+        logs_json       TEXT NOT NULL DEFAULT '[]',
+        closed_at       TEXT,
+        updated_at      TEXT NOT NULL
+    )
+    """,
+    # 7b. reminders
+    """
+    CREATE TABLE IF NOT EXISTS reminders (
+        id                  TEXT PRIMARY KEY,
+        title               TEXT NOT NULL,
+        notes               TEXT,
+        due_at              TEXT,
+        recurrence          TEXT CHECK (recurrence IN ('daily', 'weekly', 'monthly', 'yearly', 'every_n_days')),
+        recurrence_interval INTEGER,
+        sensitivity         TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        source_entry_id     TEXT REFERENCES entries(id),
+        completed_at        TEXT,
+        snoozed_until       TEXT,
+        deleted_at          TEXT,
+        updated_at          TEXT NOT NULL
+    )
+    """,
+    # 7c. postcards
+    """
+    CREATE TABLE IF NOT EXISTS postcards (
+        id              TEXT PRIMARY KEY,
+        channel         TEXT NOT NULL,
+        content         TEXT NOT NULL,
+        sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        source_entry_id TEXT REFERENCES entries(id),
+        archived_at     TEXT,
+        created_at      TEXT NOT NULL
+    )
+    """,
+    # 7d. conflicts
+    """
+    CREATE TABLE IF NOT EXISTS conflicts (
+        id               TEXT PRIMARY KEY,
+        new_part_id      TEXT NOT NULL REFERENCES parts(id),
+        existing_part_id TEXT NOT NULL REFERENCES parts(id),
+        evidence         TEXT,
+        sensitivity      TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'superseded', 'dismissed')),
+        created_at       TEXT NOT NULL
+    )
+    """,
+    # 7e. sensitivity_links
+    """
+    CREATE TABLE IF NOT EXISTS sensitivity_links (
+        source_type TEXT NOT NULL,
+        source_id   TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id   TEXT NOT NULL,
+        PRIMARY KEY (source_type, source_id, target_type, target_id)
+    )
+    """,
+    # 8. jobs
+    """
+    CREATE TABLE IF NOT EXISTS jobs (
+        id           TEXT PRIMARY KEY,
+        job_type     TEXT NOT NULL,
+        dedup_key    TEXT UNIQUE,
+        payload_json TEXT NOT NULL,
+        priority     INTEGER NOT NULL DEFAULT 1,
+        status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'failed')),
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        next_run_at  TEXT NOT NULL,
+        last_error   TEXT,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+    )
+    """,
+)
+
+INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_documents_type_date ON documents(doc_type, diary_date)",
+    "CREATE INDEX IF NOT EXISTS idx_documents_type_status_del ON documents(doc_type, status, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_entries_doc_sha_created ON entries(doc_id, content_sha256, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_entries_derivation_status ON entries(derivation_status)",
+    "CREATE INDEX IF NOT EXISTS idx_entries_deleted_purge ON entries(deleted_at, purge_after)",
+    "CREATE INDEX IF NOT EXISTS idx_entries_occurred_start ON entries(occurred_start)",
+    "CREATE INDEX IF NOT EXISTS idx_entry_revisions_entry_ver ON entry_revisions(entry_id, version)",
+    "CREATE INDEX IF NOT EXISTS idx_parts_entry_id ON parts(entry_id)",
+    "CREATE INDEX IF NOT EXISTS idx_parts_doc_sens_del ON parts(doc_id, sensitivity, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_parts_keep_longer ON parts(keep_longer, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_summaries_lookup ON summaries(granularity, track, status, period_key)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmarks_active ON bookmarks(closed_at, scope, sensitivity)",
+    "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(deleted_at, completed_at, due_at)",
+    "CREATE INDEX IF NOT EXISTS idx_postcards_channel ON postcards(channel, archived_at, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_conflicts_status ON conflicts(status, sensitivity)",
+    "CREATE INDEX IF NOT EXISTS idx_sensitivity_links_source ON sensitivity_links(source_type, source_id)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON jobs(status, priority, next_run_at)",
+)
+
+
+@dataclass(frozen=True)
+class DefaultBootDoc:
+    slug: str
+    title: str
+    fixed_sensitivity: str
+    boot_profiles: tuple[str, ...]
+
+
+DEFAULT_BOOT_DOCS: tuple[DefaultBootDoc, ...] = (
+    DefaultBootDoc(
+        slug="boot:profile",
+        title="基本资料",
+        fixed_sensitivity="light",
+        boot_profiles=("talk_light", "talk_dark"),
+    ),
+    DefaultBootDoc(
+        slug="boot:rules",
+        title="相处习惯与规矩",
+        fixed_sensitivity="light",
+        boot_profiles=("talk_light", "talk_dark"),
+    ),
+    DefaultBootDoc(
+        slug="boot:code_rules",
+        title="写代码规矩",
+        fixed_sensitivity="light",
+        boot_profiles=("code",),
+    ),
+    DefaultBootDoc(
+        slug="boot:intimate",
+        title="私密与亲密偏好",
+        fixed_sensitivity="dark",
+        boot_profiles=("talk_dark",),
+    ),
+)
+
+
+class Database:
+    """SQLite database wrapper enforcing WAL, foreign keys, and BEGIN IMMEDIATE write transactions."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        user_tz: str = DEFAULT_TZ,
+        busy_timeout_ms: int = 5000,
+    ) -> None:
+        self._is_memory = str(db_path) == ":memory:"
+        self.db_path: str | Path = ":memory:" if self._is_memory else Path(db_path)
+        self.user_tz = user_tz
+        self.busy_timeout_ms = busy_timeout_ms
+        self._memory_conn: sqlite3.Connection | None = None
+        self._memory_lock = threading.RLock()
+
+        if not self._is_memory:
+            assert isinstance(self.db_path, Path)
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _open_connection(self, *, read_only: bool = False) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=self.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if not self._is_memory:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        if read_only:
+            conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    def _get_memory_conn(self) -> sqlite3.Connection:
+        if self._memory_conn is None:
+            self._memory_conn = self._open_connection(read_only=False)
+        return self._memory_conn
+
+    def close(self) -> None:
+        """Close any persistent in-memory connection."""
+        with self._memory_lock:
+            if self._memory_conn is not None:
+                self._memory_conn.close()
+                self._memory_conn = None
+
+    @contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Yield a SQLite connection inside an explicit BEGIN IMMEDIATE transaction.
+
+        Commits on normal exit and rolls back on exception.
+        """
+        if self._is_memory:
+            with self._memory_lock:
+                conn = self._get_memory_conn()
+                conn.execute("PRAGMA query_only = OFF")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                else:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+            return
+
+        conn = self._open_connection(read_only=False)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read_conn(self) -> Iterator[sqlite3.Connection]:
+        """Yield a read-only SQLite connection (`PRAGMA query_only = ON`)."""
+        if self._is_memory:
+            with self._memory_lock:
+                conn = self._get_memory_conn()
+                conn.execute("PRAGMA query_only = ON")
+                try:
+                    yield conn
+                finally:
+                    conn.execute("PRAGMA query_only = OFF")
+            return
+
+        conn = self._open_connection(read_only=True)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def init_db(self) -> None:
+        """Idempotently initialize schema, indexes, and the 4 default boot documents."""
+        ts = now_iso(self.user_tz)
+        with self.write_tx() as conn:
+            for stmt in SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            for idx_stmt in INDEX_STATEMENTS:
+                conn.execute(idx_stmt)
+            for boot_doc in DEFAULT_BOOT_DOCS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO documents (
+                        id, doc_type, slug, title, summary_hint,
+                        boot_profiles_json, fixed_sensitivity, diary_date,
+                        status, deleted_at, purge_after, created_at, updated_at
+                    )
+                    VALUES (?, 'boot', ?, ?, NULL, ?, ?, NULL, 'active', NULL, NULL, ?, ?)
+                    """,
+                    (
+                        boot_doc.slug,
+                        boot_doc.slug,
+                        boot_doc.title,
+                        json.dumps(list(boot_doc.boot_profiles), ensure_ascii=False),
+                        boot_doc.fixed_sensitivity,
+                        ts,
+                        ts,
+                    ),
+                )
