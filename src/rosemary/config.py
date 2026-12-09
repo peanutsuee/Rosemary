@@ -16,7 +16,7 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
     "db_path": ("ROSEMARY_DB_PATH", "DB_PATH"),
     "user_tz": ("ROSEMARY_USER_TZ", "USER_TZ"),
     "day_cutoff": ("ROSEMARY_DAY_CUTOFF", "DAY_CUTOFF"),
-    "auth_tokens": ("ROSEMARY_AUTH_TOKENS", "AUTH_TOKENS"),
+    "auth_tokens": ("ROSEMARY_AUTH_TOKENS", "AUTH_TOKENS", "ROSEMARY_AUTH_TOKEN", "AUTH_TOKEN"),
     "llm_base_url": ("ROSEMARY_LLM_BASE_URL", "LLM_BASE_URL"),
     "llm_api_key": ("ROSEMARY_LLM_API_KEY", "LLM_API_KEY"),
     "llm_model": ("ROSEMARY_LLM_MODEL", "LLM_MODEL"),
@@ -25,6 +25,10 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
     "embed_model": ("ROSEMARY_EMBED_MODEL", "EMBED_MODEL"),
     "sensitive_wordlist_path": ("ROSEMARY_SENSITIVE_WORDLIST_PATH", "SENSITIVE_WORDLIST_PATH"),
     "trash_retention_days": ("ROSEMARY_TRASH_RETENTION_DAYS", "TRASH_RETENTION_DAYS"),
+    "backup_monitor_enabled": ("ROSEMARY_BACKUP_MONITOR_ENABLED", "BACKUP_MONITOR_ENABLED"),
+    "backup_alert_hours": ("ROSEMARY_BACKUP_ALERT_HOURS", "BACKUP_ALERT_HOURS"),
+    "backup_endpoint_enabled": ("ROSEMARY_BACKUP_ENDPOINT_ENABLED", "BACKUP_ENDPOINT_ENABLED"),
+    "backup_token": ("ROSEMARY_BACKUP_TOKEN", "BACKUP_TOKEN"),
 }
 
 
@@ -52,6 +56,12 @@ class RosemaryConfig(BaseModel):
 
     sensitive_wordlist_path: Path | None = Field(default=None)
     trash_retention_days: int = Field(default=30)
+
+    # Backup monitoring & optional remote hot-backup endpoint (disabled by default)
+    backup_monitor_enabled: bool = Field(default=False)
+    backup_alert_hours: int = Field(default=48)
+    backup_endpoint_enabled: bool = Field(default=False)
+    backup_token: str = Field(default="")
 
     @field_validator("user_tz")
     @classmethod
@@ -107,6 +117,7 @@ class RosemaryConfig(BaseModel):
         "embed_base_url",
         "embed_api_key",
         "embed_model",
+        "backup_token",
         mode="before",
     )
     @classmethod
@@ -120,6 +131,13 @@ class RosemaryConfig(BaseModel):
     def _validate_retention_days(cls, value: int) -> int:
         if value < 1:
             raise ValueError("trash_retention_days must be >= 1")
+        return value
+
+    @field_validator("backup_alert_hours")
+    @classmethod
+    def _validate_backup_alert_hours(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("backup_alert_hours must be >= 1")
         return value
 
     @property

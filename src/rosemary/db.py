@@ -210,6 +210,14 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at   TEXT NOT NULL
     )
     """,
+    # 9. system_meta (backup monitor metadata, runtime checkpoints, etc.)
+    """
+    CREATE TABLE IF NOT EXISTS system_meta (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 INDEX_STATEMENTS: tuple[str, ...] = (

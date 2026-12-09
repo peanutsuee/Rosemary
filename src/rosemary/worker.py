@@ -1,0 +1,463 @@
+"""SQLite-backed asynchronous derivation & summary worker for Rosemary."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from rosemary.providers import EmbeddingProvider, LLMProvider, pack_vector, rule_split_segment
+from rosemary.retrieval import load_light_boot_custom_terms
+from rosemary.summaries import generate_day_summary, generate_week_summary
+from rosemary.time_utils import compute_diary_date, parse_iso
+
+if TYPE_CHECKING:
+    from rosemary.service import RosemaryService
+
+
+def _new_part_id() -> str:
+    return f"prt_{uuid.uuid4().hex[:16]}"
+
+
+class DerivationWorker:
+    """Priority-ordered SQLite job worker with exponential backoff and stale-write protection."""
+
+    def __init__(
+        self,
+        service: RosemaryService,
+        *,
+        llm_provider: LLMProvider | None = None,
+        embed_provider: EmbeddingProvider | None = None,
+        base_backoff_seconds: float = 10.0,
+    ) -> None:
+        self.service = service
+        self.llm_provider: LLMProvider | None = (
+            llm_provider if llm_provider is not None else getattr(service, "llm_provider", None)
+        )
+        self.embed_provider: EmbeddingProvider | None = (
+            embed_provider if embed_provider is not None else getattr(service, "embed_provider", None)
+        )
+        self.base_backoff_seconds = float(base_backoff_seconds)
+
+    def _claim_next_job(
+        self,
+        *,
+        now_dt: datetime,
+        now_str: str,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the highest-priority due pending job inside BEGIN IMMEDIATE."""
+        with self.service.db.write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM jobs
+                WHERE status = 'pending'
+                ORDER BY priority ASC, next_run_at ASC, created_at ASC, id ASC
+                """
+            ).fetchall()
+
+            due_candidates: list[tuple[int, datetime, str, str, Any]] = []
+            for row in rows:
+                next_dt = parse_iso(row["next_run_at"], default_tz=self.service.config.user_tz)
+                if next_dt <= now_dt:
+                    due_candidates.append(
+                        (int(row["priority"]), next_dt, row["created_at"], row["id"], row)
+                    )
+
+            if not due_candidates:
+                return None
+
+            due_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+            chosen = due_candidates[0][4]
+            new_attempts = int(chosen["attempts"]) + 1
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running',
+                    attempts = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_attempts, now_str, chosen["id"]),
+            )
+
+            payload = json.loads(chosen["payload_json"])
+            if chosen["job_type"] == "derive_entry":
+                entry_id = payload.get("entry_id")
+                expected_version = payload.get("expected_version")
+                if entry_id and expected_version is not None:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET derivation_status = 'running',
+                            derivation_attempts = ?,
+                            updated_at = ?
+                        WHERE id = ? AND version = ? AND deleted_at IS NULL
+                        """,
+                        (new_attempts, now_str, entry_id, int(expected_version)),
+                    )
+
+            return {
+                "id": chosen["id"],
+                "job_type": chosen["job_type"],
+                "dedup_key": chosen["dedup_key"],
+                "payload_json": chosen["payload_json"],
+                "payload": payload,
+                "priority": int(chosen["priority"]),
+                "attempts": new_attempts,
+                "max_attempts": int(chosen["max_attempts"]),
+            }
+
+    def run_once(self, *, now: str | datetime | None = None) -> dict[str, Any] | None:
+        """Claim and execute a single due pending job. Returns None if no job is due."""
+        now_dt, now_str = self.service._resolve_now(now)
+        job = self._claim_next_job(now_dt=now_dt, now_str=now_str)
+        if job is None:
+            return None
+
+        job_id = job["id"]
+        job_type = job["job_type"]
+        payload = job["payload"]
+        payload_json = job["payload_json"]
+        attempts = job["attempts"]
+        max_attempts = job["max_attempts"]
+
+        try:
+            if job_type == "derive_entry":
+                outcome = self._handle_derive_entry(payload=payload, now_str=now_str)
+            elif job_type == "refresh_summary":
+                outcome = self._handle_refresh_summary(payload=payload, now_str=now_str)
+            else:
+                raise ValueError(f"Unknown job_type: {job_type!r}")
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            exhausted = attempts >= max_attempts
+
+            with self.service.db.write_tx() as conn:
+                if exhausted:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'failed',
+                            last_error = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status = 'running' AND payload_json = ?
+                        """,
+                        (err_msg, now_str, job_id, payload_json),
+                    )
+                    if job_type == "derive_entry":
+                        entry_id = payload.get("entry_id")
+                        expected_version = payload.get("expected_version")
+                        if entry_id and expected_version is not None:
+                            conn.execute(
+                                """
+                                UPDATE entries
+                                SET derivation_status = 'failed',
+                                    derivation_attempts = ?,
+                                    derivation_error = ?,
+                                    updated_at = ?
+                                WHERE id = ? AND version = ? AND deleted_at IS NULL
+                                """,
+                                (attempts, err_msg, now_str, entry_id, int(expected_version)),
+                            )
+                    next_run_str = None
+                else:
+                    delay_seconds = self.base_backoff_seconds * (2 ** (attempts - 1))
+                    next_run_str = (now_dt + timedelta(seconds=delay_seconds)).isoformat(timespec="seconds")
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'pending',
+                            next_run_at = ?,
+                            last_error = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status = 'running' AND payload_json = ?
+                        """,
+                        (next_run_str, err_msg, now_str, job_id, payload_json),
+                    )
+                    if job_type == "derive_entry":
+                        entry_id = payload.get("entry_id")
+                        expected_version = payload.get("expected_version")
+                        if entry_id and expected_version is not None:
+                            conn.execute(
+                                """
+                                UPDATE entries
+                                SET derivation_status = 'pending',
+                                    derivation_attempts = ?,
+                                    derivation_error = ?,
+                                    updated_at = ?
+                                WHERE id = ? AND version = ? AND deleted_at IS NULL
+                                """,
+                                (attempts, err_msg, now_str, entry_id, int(expected_version)),
+                            )
+
+            return {
+                "job_id": job_id,
+                "job_type": job_type,
+                "priority": job["priority"],
+                "status": "failed" if exhausted else "retry_scheduled",
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+                "error": err_msg,
+                "next_run_at": next_run_str,
+            }
+
+        with self.service.db.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'done',
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'running' AND payload_json = ?
+                """,
+                (now_str, job_id, payload_json),
+            )
+
+        return {
+            "job_id": job_id,
+            "job_type": job_type,
+            "priority": job["priority"],
+            "status": "done",
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "outcome": outcome,
+        }
+
+    def drain(
+        self,
+        *,
+        max_jobs: int = 100,
+        now: str | datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Process up to `max_jobs` due pending jobs in priority order."""
+        results: list[dict[str, Any]] = []
+        for _ in range(max_jobs):
+            item = self.run_once(now=now)
+            if item is None:
+                break
+            results.append(item)
+        return results
+
+    def _handle_derive_entry(
+        self,
+        *,
+        payload: dict[str, Any],
+        now_str: str,
+    ) -> dict[str, Any]:
+        entry_id = payload["entry_id"]
+        expected_version = int(payload["expected_version"])
+
+        with self.service.db.read_conn() as conn:
+            load_light_boot_custom_terms(conn, self.service.tokenizer)
+            entry = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
+            if entry is None or entry["deleted_at"] is not None:
+                return {"action": "stale_discarded", "reason": "entry_missing_or_deleted", "entry_id": entry_id}
+            if int(entry["version"]) != expected_version:
+                return {
+                    "action": "stale_discarded",
+                    "reason": "version_mismatch_before_compute",
+                    "entry_id": entry_id,
+                    "expected_version": expected_version,
+                    "actual_version": int(entry["version"]),
+                }
+            doc = conn.execute("SELECT * FROM documents WHERE id = ?", (entry["doc_id"],)).fetchone()
+            if doc is None or doc["deleted_at"] is not None:
+                return {"action": "stale_discarded", "reason": "doc_missing_or_deleted", "entry_id": entry_id}
+
+        segments = json.loads(entry["raw_segments_json"])
+        context_hint = f"{doc['slug']} ({entry['occurred_start']})"
+
+        # Compute derived parts OUTSIDE the SQLite write lock.
+        derived_specs: list[dict[str, Any]] = []
+        for seg in segments:
+            sensitivity = seg["sensitivity"]
+            is_verbatim = bool(seg.get("verbatim", False))
+            is_playful = bool(seg.get("playful", False))
+            keep_longer = bool(seg.get("keep_longer", False))
+            seg_id = seg["seg_id"]
+            raw_content = str(seg["content"])
+
+            if is_verbatim:
+                # Verbatim segments ALWAYS bypass the LLM completely.
+                derived_specs.append(
+                    {
+                        "seg_id": seg_id,
+                        "source": "verbatim_bypass",
+                        "content": raw_content,
+                        "sensitivity": sensitivity,
+                        "is_verbatim": 1,
+                        "is_playful": int(is_playful),
+                        "keep_longer": int(keep_longer),
+                    }
+                )
+            else:
+                if self.llm_provider is not None:
+                    pieces = self.llm_provider.split_segment(raw_content, context_hint=context_hint)
+                    cleaned_pieces = [str(p).strip() for p in pieces if isinstance(p, str) and p.strip()]
+                    if not cleaned_pieces:
+                        cleaned_pieces = [raw_content.strip()]
+                    source = "llm_split"
+                else:
+                    cleaned_pieces = rule_split_segment(raw_content, context_hint=context_hint) or [raw_content.strip()]
+                    source = "rule_split"
+
+                for piece in cleaned_pieces:
+                    derived_specs.append(
+                        {
+                            "seg_id": seg_id,
+                            "source": source,
+                            "content": piece,
+                            # Strictly inherit original sensitivity (read-only derivation).
+                            "sensitivity": sensitivity,
+                            "is_verbatim": 0,
+                            "is_playful": int(is_playful),
+                            "keep_longer": int(keep_longer),
+                        }
+                    )
+
+        # Compute embeddings outside the write lock if an embedding provider is configured.
+        vectors: list[list[float]] | None = None
+        embed_model_name: str | None = None
+        if (
+            derived_specs
+            and self.embed_provider is not None
+            and getattr(self.embed_provider, "model_name", "").strip()
+        ):
+            embed_model_name = self.embed_provider.model_name.strip()
+            vectors = self.embed_provider.embed_texts([spec["content"] for spec in derived_specs])
+            if len(vectors) != len(derived_specs):
+                raise ValueError(
+                    f"Embedding provider returned {len(vectors)} vectors for {len(derived_specs)} parts"
+                )
+
+        # Stale Write Guard inside BEGIN IMMEDIATE: verify version & deleted_at before committing!
+        with self.service.db.write_tx() as conn:
+            current = conn.execute(
+                "SELECT version, deleted_at FROM entries WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+            if current is None or current["deleted_at"] is not None or int(current["version"]) != expected_version:
+                return {
+                    "action": "stale_discarded",
+                    "reason": "version_changed_during_compute",
+                    "entry_id": entry_id,
+                    "expected_version": expected_version,
+                    "actual_version": int(current["version"]) if current is not None else None,
+                }
+
+            old_part_ids = [
+                r["id"]
+                for r in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (entry_id,)).fetchall()
+            ]
+            if old_part_ids:
+                placeholders = ",".join("?" for _ in old_part_ids)
+                conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({placeholders})", old_part_ids)
+                conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
+                conn.execute(
+                    f"DELETE FROM conflicts WHERE new_part_id IN ({placeholders}) OR existing_part_id IN ({placeholders})",
+                    old_part_ids + old_part_ids,
+                )
+                conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
+
+            new_part_ids: list[str] = []
+            for part_index, spec in enumerate(derived_specs):
+                part_id = _new_part_id()
+                conn.execute(
+                    """
+                    INSERT INTO parts (
+                        id, entry_id, doc_id, seg_id, part_index, source, content,
+                        sensitivity, is_verbatim, is_playful, keep_longer,
+                        superseded_at, superseded_by_part_id, supersede_reason,
+                        deleted_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)
+                    """,
+                    (
+                        part_id,
+                        entry_id,
+                        entry["doc_id"],
+                        spec["seg_id"],
+                        part_index,
+                        spec["source"],
+                        spec["content"],
+                        spec["sensitivity"],
+                        spec["is_verbatim"],
+                        spec["is_playful"],
+                        spec["keep_longer"],
+                        now_str,
+                    ),
+                )
+                tokens = self.service.tokenizer.tokenize_for_fts(spec["content"])
+                conn.execute(
+                    "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
+                    (part_id, tokens),
+                )
+                if vectors is not None and embed_model_name is not None:
+                    vec = vectors[part_index]
+                    conn.execute(
+                        """
+                        INSERT INTO part_embeddings (part_id, model_name, dim, vector)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (part_id, embed_model_name, len(vec), pack_vector(vec)),
+                    )
+                new_part_ids.append(part_id)
+
+            conn.execute(
+                """
+                UPDATE entries
+                SET derivation_status = 'ready',
+                    derivation_error = NULL,
+                    updated_at = ?
+                WHERE id = ? AND version = ?
+                """,
+                (now_str, entry_id, expected_version),
+            )
+
+        return {
+            "action": "derived",
+            "entry_id": entry_id,
+            "version": expected_version,
+            "part_ids": new_part_ids,
+            "part_count": len(new_part_ids),
+            "embedded_model": embed_model_name,
+        }
+
+    def _handle_refresh_summary(
+        self,
+        *,
+        payload: dict[str, Any],
+        now_str: str,
+    ) -> dict[str, Any]:
+        granularity = payload["granularity"]
+        period_key = payload["period_key"]
+        track = payload["track"]
+        today_str = compute_diary_date(now_str, self.service.config.user_tz, self.service.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
+
+        if granularity == "day":
+            target_status = "draft" if period_key >= today_str else "sealed"
+            return generate_day_summary(
+                self.service.db,
+                diary_date=period_key,
+                track=track,
+                llm_provider=self.llm_provider,
+                now_str=now_str,
+                status=target_status,
+                user_tz=self.service.config.user_tz,
+            )
+        if granularity == "week":
+            return generate_week_summary(
+                self.service.db,
+                week_key=period_key,
+                track=track,
+                llm_provider=self.llm_provider,
+                now_str=now_str,
+                current_business_date=today_date,
+                auto_seal_days=True,
+                user_tz=self.service.config.user_tz,
+            )
+        raise ValueError(f"Unsupported summary granularity: {granularity!r}")

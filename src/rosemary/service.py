@@ -1,4 +1,4 @@
-"""Core domain service layer for Rosemary (ink, leaf, mend, trash & purge)."""
+"""Core domain service layer for Rosemary (wake, ink, leaf, recall, mend, backup, trash & purge)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ import math
 import sqlite3
 import uuid
 from collections import deque
-from datetime import datetime, timedelta
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from rosemary.config import RosemaryConfig
@@ -20,9 +21,13 @@ from rosemary.errors import (
     PermissionDeniedError,
     ValidationError,
 )
+from rosemary.providers import EmbeddingProvider, LLMProvider
+from rosemary.retrieval import load_light_boot_custom_terms, recall_parts
 from rosemary.sensitivity import SensitivityScanner
+from rosemary.summaries import compute_wake_windows, seal_overdue_summaries
 from rosemary.time_utils import (
     compute_diary_date,
+    format_absolute_date,
     get_zoneinfo,
     iso_week_key,
     monday_of,
@@ -35,6 +40,7 @@ _VALID_DOC_TYPES = frozenset({"diary", "topic", "boot"})
 _VALID_AUTHORS = frozenset({"user_quote", "assistant", "human_edit", "mixed"})
 _VALID_SENSITIVITIES = frozenset({"light", "dark"})
 _VALID_DOC_STATUSES = frozenset({"active", "archived"})
+_VALID_WAKE_MODES = frozenset({"talk_light", "talk_dark", "code"})
 _VALID_LEAF_ACTIONS = frozenset({"get_doc", "list_docs", "get_entry", "derivation_status"})
 _VALID_MEND_ACTIONS = frozenset(
     {
@@ -63,6 +69,22 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _estimate_tokens(text: str) -> int:
+    """Deterministic monotonic token estimator for token_budget pruning."""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf")
+    other = len(text) - cjk
+    return cjk + (other + 3) // 4
+
+
+def _compact_snippet(text: str, max_chars: int = 160) -> str:
+    cleaned = " ".join(text.split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
 class RosemaryService:
     """Unified transactional domain service for Rosemary MCP tools, HTTP API, and CLI."""
 
@@ -72,6 +94,8 @@ class RosemaryService:
         db: Database | None = None,
         scanner: SensitivityScanner | None = None,
         tokenizer: ChineseTokenizer | None = None,
+        llm_provider: LLMProvider | None = None,
+        embed_provider: EmbeddingProvider | None = None,
     ) -> None:
         self.config = config
         self.db = db if db is not None else Database(config.db_path, user_tz=config.user_tz)
@@ -82,6 +106,14 @@ class RosemaryService:
             else SensitivityScanner(wordlist_path=config.sensitive_wordlist_path)
         )
         self.tokenizer = tokenizer if tokenizer is not None else ChineseTokenizer()
+        self.llm_provider: LLMProvider | None = llm_provider
+        self.embed_provider: EmbeddingProvider | None = embed_provider
+        self.sync_light_boot_tokenizer()
+
+    def sync_light_boot_tokenizer(self) -> list[str]:
+        """Load custom terms from light boot documents into the tokenizer (never dark boot docs)."""
+        with self.db.read_conn() as conn:
+            return load_light_boot_custom_terms(conn, self.tokenizer)
 
     # ------------------------------------------------------------------
     # Time, normalization, and hashing helpers
@@ -1210,6 +1242,9 @@ class RosemaryService:
                 now_str=server_now,
             )
 
+        if target_type == "boot" and doc_fixed_sens == "light":
+            self.sync_light_boot_tokenizer()
+
         result: dict[str, Any] = {
             "entry_id": entry_id,
             "doc_id": doc_id,
@@ -1530,6 +1565,9 @@ class RosemaryService:
                 now_str=now_str,
             )
 
+        if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
+            self.sync_light_boot_tokenizer()
+
         return {
             "entry_id": entry_id,
             "doc_id": doc["id"],
@@ -1705,6 +1743,9 @@ class RosemaryService:
                 priority=1,
                 now_str=now_str,
             )
+
+        if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
+            self.sync_light_boot_tokenizer()
 
         return {
             "entry_id": entry_id,
@@ -2869,3 +2910,959 @@ class RosemaryService:
             "purged_doc_ids": purged_doc_ids,
             "purged_count": len(purged_entry_ids),
         }
+
+    # ------------------------------------------------------------------
+    # Backup Monitor Metadata (system_meta['last_backup_at'])
+    # ------------------------------------------------------------------
+
+    def record_backup_success(
+        self,
+        *,
+        now: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Record a successful backup timestamp in system_meta['last_backup_at']."""
+        _, now_str = self._resolve_now(now)
+        with self.db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO system_meta (key, value, updated_at)
+                VALUES ('last_backup_at', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value      = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (now_str, now_str),
+            )
+        return {
+            "last_backup_at": now_str,
+            "updated_at": now_str,
+        }
+
+    def get_backup_status(
+        self,
+        *,
+        now: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Inspect system_meta['last_backup_at'] and emit 48h overdue warning when monitoring is enabled."""
+        now_dt, _ = self._resolve_now(now)
+        enabled = bool(self.config.backup_monitor_enabled)
+        alert_hours = int(self.config.backup_alert_hours)
+
+        with self.db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT value, updated_at FROM system_meta WHERE key = 'last_backup_at'"
+            ).fetchone()
+
+        if row is not None and row["value"]:
+            last_backup_at = str(row["value"])
+            last_dt = parse_iso(last_backup_at, default_tz=self.config.user_tz)
+            hours_since = max(0.0, (now_dt - last_dt).total_seconds() / 3600.0)
+            days_since = int(hours_since // 24)
+            overdue = enabled and (hours_since > alert_hours)
+            alert_days = max(1, days_since) if overdue else None
+        else:
+            last_backup_at = None
+            hours_since = None
+            days_since = None
+            overdue = enabled
+            alert_days = max(1, math.ceil(alert_hours / 24)) if overdue else None
+
+        warning = f"⚠ 已连续 {alert_days} 天未成功备份，请检查" if overdue else None
+        return {
+            "enabled": enabled,
+            "alert_hours": alert_hours,
+            "last_backup_at": last_backup_at,
+            "hours_since_backup": round(hours_since, 2) if hours_since is not None else None,
+            "days_since_backup": days_since,
+            "overdue": overdue,
+            "warning": warning,
+        }
+
+    # ------------------------------------------------------------------
+    # Public Tool D: recall (Chinese hybrid BM25 + LIKE + Vector RRF)
+    # ------------------------------------------------------------------
+
+    def recall(
+        self,
+        query: str | None = None,
+        *,
+        mode: str = "hybrid",
+        include_dark: bool = False,
+        scope: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_superseded: bool = False,
+        include_archived: bool = True,
+        only_key: bool = False,
+        context_window: int = 1,
+        limit: int = 8,
+        exclude_doc_types: Iterable[str] | None = None,
+        exclude_entry_ids: Iterable[str] | None = None,
+        min_score: float | None = None,
+    ) -> dict[str, Any]:
+        """Hybrid/exact retrieval over Rosemary parts with strict light/dark & model isolation."""
+        return recall_parts(
+            self.db,
+            self.tokenizer,
+            query=query,
+            mode=mode,
+            include_dark=include_dark,
+            scope=scope,
+            date_from=date_from,
+            date_to=date_to,
+            include_superseded=include_superseded,
+            include_archived=include_archived,
+            only_key=only_key,
+            context_window=context_window,
+            limit=limit,
+            exclude_doc_types=exclude_doc_types,
+            exclude_entry_ids=exclude_entry_ids,
+            min_score=min_score,
+            embed_provider=self.embed_provider,
+        )
+
+    # ------------------------------------------------------------------
+    # Public Tool E: wake (Prompt-Cache static-to-dynamic view)
+    # ------------------------------------------------------------------
+
+    def wake(
+        self,
+        *,
+        mode: str = "talk_light",
+        profile: str | None = None,
+        channel: str | None = None,
+        token_budget: int | None = None,
+        now: str | datetime | None = None,
+        lazy_seal: bool = True,
+    ) -> dict[str, Any]:
+        """Build the read-only wake view with strict light/dark isolation & Prompt Cache layout."""
+        if mode not in _VALID_WAKE_MODES:
+            raise ValidationError(
+                f"Invalid wake mode {mode!r}; expected one of {sorted(_VALID_WAKE_MODES)}",
+                code="invalid_wake_mode",
+            )
+        if token_budget is not None and (not _is_strict_int(token_budget) or token_budget < 1):
+            raise ValidationError("token_budget must be a positive integer", code="invalid_token_budget")
+
+        now_dt, now_str = self._resolve_now(now)
+        today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
+        include_dark = mode == "talk_dark"
+        track = "full" if include_dark else "light"
+        effective_profile = profile.strip() if isinstance(profile, str) and profile.strip() else mode
+        effective_channel = (
+            channel.strip()
+            if isinstance(channel, str) and channel.strip()
+            else ("code" if mode == "code" else "talk")
+        )
+
+        windows = compute_wake_windows(today_date) if mode != "code" else None
+
+        # Lazy-seal overdue past days/weeks when an llm_provider is attached; fail gracefully if offline.
+        if mode != "code" and lazy_seal and self.llm_provider is not None:
+            try:
+                seal_overdue_summaries(
+                    self.db,
+                    config=self.config,
+                    llm_provider=self.llm_provider,
+                    now=now_str,
+                    tracks=(track,),
+                    include_dirty=True,
+                )
+            except Exception:
+                # Offline/failing summarizer must never break wake or leak stale text.
+                pass
+
+        with self.db.read_conn() as conn:
+            boot_docs = self._wake_load_boot_docs(
+                conn,
+                profile=effective_profile,
+                include_dark=include_dark,
+            )
+
+            topics: list[dict[str, Any]] = []
+            week_summaries: list[dict[str, Any]] = []
+            coarse_day_summaries: list[dict[str, Any]] = []
+            fine_day_summaries: list[dict[str, Any]] = []
+            today_draft: dict[str, Any] | None = None
+            fallback_snippets: list[dict[str, Any]] = []
+
+            if mode == "code":
+                topics = self._wake_load_active_light_topics(conn)
+            else:
+                assert windows is not None
+                week_summaries = self._wake_load_week_summaries(conn, windows=windows, track=track)
+                coarse_day_summaries, coarse_dirty_days = self._wake_load_day_summaries(
+                    conn,
+                    days=windows.coarse_days,
+                    track=track,
+                    granularity_kind="coarse",
+                )
+                fine_day_summaries, fine_dirty_days = self._wake_load_day_summaries(
+                    conn,
+                    days=windows.fine_days,
+                    track=track,
+                    granularity_kind="fine",
+                )
+                today_draft, today_fallbacks = self._wake_load_today_state(
+                    conn,
+                    today_str=today_str,
+                    track=track,
+                    include_dark=include_dark,
+                )
+                fallback_snippets.extend(
+                    self._wake_load_dirty_day_fallbacks(
+                        conn,
+                        days=[*coarse_dirty_days, *fine_dirty_days],
+                        include_dark=include_dark,
+                    )
+                )
+                fallback_snippets.extend(today_fallbacks)
+
+            bookmarks = self._wake_load_bookmarks(
+                conn,
+                mode=mode,
+                include_dark=include_dark,
+                today_date=today_date,
+                now_dt=now_dt,
+            )
+            reminders = (
+                []
+                if mode == "code"
+                else self._wake_load_due_reminders(
+                    conn,
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+            )
+            postcards = self._wake_load_postcards(
+                conn,
+                channel=effective_channel,
+                include_dark=include_dark,
+            )
+            derivation_failed_count = self._wake_count_derivation_failures(
+                conn,
+                include_dark=include_dark,
+            )
+            conflict_count = self._wake_count_pending_conflicts(
+                conn,
+                include_dark=include_dark,
+            )
+
+        trash_info = self.get_trash_summary(include_dark=include_dark, now=now_str)
+        backup_info = self.get_backup_status(now=now_str)
+
+        alert_messages: list[str] = []
+        if derivation_failed_count > 0:
+            alert_messages.append(f"派生失败 {derivation_failed_count} 条，请使用 leaf(derivation_status) 检查")
+        if conflict_count > 0:
+            alert_messages.append(f"待处理冲突 {conflict_count} 条")
+        if trash_info["notice"]:
+            alert_messages.append(trash_info["notice"])
+        if backup_info["warning"]:
+            alert_messages.append(backup_info["warning"])
+
+        active_weeks = list(week_summaries)
+        active_coarse = list(coarse_day_summaries)
+        active_postcards = list(postcards)
+        truncated: list[str] = []
+
+        def _render() -> tuple[str, str, str]:
+            static_text = self._render_wake_static(
+                mode=mode,
+                boot_docs=boot_docs,
+                topics=topics,
+                week_summaries=active_weeks,
+                coarse_day_summaries=active_coarse,
+                fine_day_summaries=fine_day_summaries,
+            )
+            dynamic_text = self._render_wake_dynamic(
+                mode=mode,
+                today_draft=today_draft,
+                fallback_snippets=fallback_snippets,
+                bookmarks=bookmarks,
+                reminders=reminders,
+                postcards=active_postcards,
+                alert_messages=alert_messages,
+                current_time=now_str,
+                truncated=truncated,
+            )
+            return static_text, dynamic_text, f"{static_text}\n---动态区---\n{dynamic_text}"
+
+        static_text, dynamic_text, rendered_text = _render()
+
+        if token_budget is not None and _estimate_tokens(rendered_text) > token_budget:
+            # Strict deterministic DESIGN.md pruning order:
+            # oldest week -> next oldest week -> ... -> oldest coarse day -> ... -> older postcards
+            pruning_queue: deque[tuple[str, str]] = deque()
+            for item in active_weeks:
+                pruning_queue.append(("week", item["prune_id"]))
+            for item in active_coarse:
+                pruning_queue.append(("coarse", item["prune_id"]))
+            for item in active_postcards:
+                pruning_queue.append(("postcard", item["prune_id"]))
+
+            while _estimate_tokens(rendered_text) > token_budget and pruning_queue:
+                kind, prune_id = pruning_queue.popleft()
+                if kind == "week":
+                    active_weeks = [w for w in active_weeks if w["prune_id"] != prune_id]
+                elif kind == "coarse":
+                    active_coarse = [c for c in active_coarse if c["prune_id"] != prune_id]
+                elif kind == "postcard":
+                    active_postcards = [p for p in active_postcards if p["prune_id"] != prune_id]
+                truncated.append(prune_id)
+                static_text, dynamic_text, rendered_text = _render()
+
+        return {
+            "mode": mode,
+            "profile": effective_profile,
+            "channel": effective_channel,
+            "current_business_date": today_str,
+            "current_time": now_str,
+            "static_text": static_text,
+            "dynamic_text": dynamic_text,
+            "rendered_text": rendered_text,
+            "estimated_tokens": _estimate_tokens(rendered_text),
+            "token_budget": token_budget,
+            "truncated": truncated,
+            "windows": (
+                None
+                if windows is None
+                else {
+                    "today": windows.today.isoformat(),
+                    "w_cut": windows.w_cut.isoformat(),
+                    "fine_days": [d.isoformat() for d in windows.fine_days],
+                    "coarse_days": [d.isoformat() for d in windows.coarse_days],
+                    "weeks": [
+                        {
+                            "week_key": w.week_key,
+                            "start_date": w.start_date.isoformat(),
+                            "end_date": w.end_date.isoformat(),
+                        }
+                        for w in windows.weeks
+                    ],
+                }
+            ),
+            "boot_docs": boot_docs,
+            "topics": topics,
+            "week_summaries": active_weeks,
+            "coarse_day_summaries": active_coarse,
+            "fine_day_summaries": fine_day_summaries,
+            "today_draft": today_draft,
+            "fallback_snippets": fallback_snippets,
+            "bookmarks": bookmarks,
+            "reminders": reminders,
+            "postcards": active_postcards,
+            "alerts": {
+                "derivation_failed_count": derivation_failed_count,
+                "conflict_count": conflict_count,
+                "trash": trash_info,
+                "backup": backup_info,
+                "messages": alert_messages,
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Wake internal loaders & renderers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _wake_load_boot_docs(
+        conn: sqlite3.Connection,
+        *,
+        profile: str,
+        include_dark: bool,
+    ) -> list[dict[str, Any]]:
+        sens_clause = "" if include_dark else "AND fixed_sensitivity = 'light'"
+        docs = conn.execute(
+            f"""
+            SELECT *
+            FROM documents
+            WHERE doc_type = 'boot'
+              AND deleted_at IS NULL
+              {sens_clause}
+            ORDER BY slug ASC
+            """
+        ).fetchall()
+
+        loaded: list[dict[str, Any]] = []
+        for doc in docs:
+            try:
+                profiles = json.loads(doc["boot_profiles_json"]) if doc["boot_profiles_json"] else []
+            except json.JSONDecodeError:
+                profiles = []
+            if profile not in profiles:
+                continue
+
+            entry_rows = conn.execute(
+                """
+                SELECT id, version, raw_segments_json
+                FROM entries
+                WHERE doc_id = ? AND deleted_at IS NULL
+                ORDER BY seq ASC
+                """,
+                (doc["id"],),
+            ).fetchall()
+
+            parts_text: list[str] = []
+            for erow in entry_rows:
+                segs = json.loads(erow["raw_segments_json"])
+                for seg in segs:
+                    if include_dark or seg.get("sensitivity") == "light":
+                        content = str(seg.get("content", "")).strip()
+                        if content:
+                            parts_text.append(content)
+
+            loaded.append(
+                {
+                    "id": doc["id"],
+                    "slug": doc["slug"],
+                    "title": doc["title"],
+                    "fixed_sensitivity": doc["fixed_sensitivity"],
+                    "content": "\n".join(parts_text),
+                }
+            )
+        return loaded
+
+    @staticmethod
+    def _wake_load_active_light_topics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT id, slug, title, summary_hint, updated_at
+            FROM documents
+            WHERE doc_type = 'topic'
+              AND status = 'active'
+              AND deleted_at IS NULL
+            ORDER BY updated_at DESC, slug ASC
+            """
+        ).fetchall()
+
+        topics: list[dict[str, Any]] = []
+        for doc in rows:
+            entry_rows = conn.execute(
+                "SELECT raw_segments_json FROM entries WHERE doc_id = ? AND deleted_at IS NULL",
+                (doc["id"],),
+            ).fetchall()
+            if entry_rows:
+                has_light = any(
+                    any(seg.get("sensitivity") == "light" for seg in json.loads(erow["raw_segments_json"]))
+                    for erow in entry_rows
+                )
+                if not has_light:
+                    continue
+            topics.append(
+                {
+                    "id": doc["id"],
+                    "slug": doc["slug"],
+                    "title": doc["title"],
+                    "summary_hint": doc["summary_hint"] or "",
+                }
+            )
+        return topics
+
+    @staticmethod
+    def _wake_load_week_summaries(
+        conn: sqlite3.Connection,
+        *,
+        windows: Any,
+        track: str,
+    ) -> list[dict[str, Any]]:
+        week_keys = [w.week_key for w in windows.weeks]
+        placeholders = ",".join("?" for _ in week_keys)
+        rows = conn.execute(
+            f"""
+            SELECT period_key, coarse_text, key_points_json, entry_count, status
+            FROM summaries
+            WHERE granularity = 'week'
+              AND track = ?
+              AND status = 'sealed'
+              AND period_key IN ({placeholders})
+            """,
+            [track, *week_keys],
+        ).fetchall()
+        by_key = {r["period_key"]: r for r in rows}
+
+        items: list[dict[str, Any]] = []
+        for w in windows.weeks:
+            row = by_key.get(w.week_key)
+            if row is None or int(row["entry_count"]) <= 0:
+                continue
+            coarse = (row["coarse_text"] or "").strip()
+            kps = json.loads(row["key_points_json"]) if row["key_points_json"] else []
+            if not coarse and not kps:
+                continue
+            items.append(
+                {
+                    "prune_id": f"summary:week:{w.week_key}",
+                    "week_key": w.week_key,
+                    "start_date": w.start_date.isoformat(),
+                    "end_date": w.end_date.isoformat(),
+                    "date_range_display": f"{format_absolute_date(w.start_date)} ~ {format_absolute_date(w.end_date)}",
+                    "coarse_text": coarse,
+                    "key_points": kps,
+                    "entry_count": int(row["entry_count"]),
+                }
+            )
+        return items
+
+    @staticmethod
+    def _wake_load_day_summaries(
+        conn: sqlite3.Connection,
+        *,
+        days: tuple[date, ...],
+        track: str,
+        granularity_kind: str,
+    ) -> tuple[list[dict[str, Any]], list[date]]:
+        day_keys = [d.isoformat() for d in days]
+        placeholders = ",".join("?" for _ in day_keys)
+        rows = conn.execute(
+            f"""
+            SELECT period_key, fine_text, coarse_text, key_points_json, entry_count, status
+            FROM summaries
+            WHERE granularity = 'day'
+              AND track = ?
+              AND period_key IN ({placeholders})
+            """,
+            [track, *day_keys],
+        ).fetchall()
+        by_key = {r["period_key"]: r for r in rows}
+
+        sealed_items: list[dict[str, Any]] = []
+        unsealed_days: list[date] = []
+
+        for d in days:
+            d_str = d.isoformat()
+            row = by_key.get(d_str)
+            if row is None:
+                unsealed_days.append(d)
+                continue
+            if row["status"] != "sealed":
+                # Never return stale dirty/failed/draft text in static section!
+                unsealed_days.append(d)
+                continue
+            if int(row["entry_count"]) <= 0:
+                # Zero-trace sealed day: omit completely (no date stamp!).
+                continue
+            fine = (row["fine_text"] or "").strip()
+            coarse = (row["coarse_text"] or "").strip()
+            kps = json.loads(row["key_points_json"]) if row["key_points_json"] else []
+            primary_text = fine if granularity_kind == "fine" else coarse
+            if not primary_text and not kps:
+                continue
+            sealed_items.append(
+                {
+                    "prune_id": f"summary:day_{granularity_kind}:{d_str}",
+                    "date": d_str,
+                    "date_display": format_absolute_date(d),
+                    "fine_text": fine,
+                    "coarse_text": coarse,
+                    "text": primary_text or coarse or fine,
+                    "key_points": kps,
+                    "entry_count": int(row["entry_count"]),
+                }
+            )
+        return sealed_items, unsealed_days
+
+    @staticmethod
+    def _wake_load_today_state(
+        conn: sqlite3.Connection,
+        *,
+        today_str: str,
+        track: str,
+        include_dark: bool,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
+        visible_parts = conn.execute(
+            f"""
+            SELECT p.id AS part_id, p.entry_id, p.content, p.sensitivity,
+                   e.derivation_status, e.occurred_start, e.recorded_tz
+            FROM parts p
+            JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = e.doc_id
+            WHERE d.doc_type = 'diary'
+              AND d.diary_date = ?
+              AND d.deleted_at IS NULL
+              AND e.deleted_at IS NULL
+              AND p.deleted_at IS NULL
+              {sens_clause}
+            ORDER BY e.seq ASC, p.part_index ASC, p.id ASC
+            """,
+            (today_str,),
+        ).fetchall()
+
+        if not visible_parts:
+            return None, []
+
+        draft_row = conn.execute(
+            """
+            SELECT fine_text, coarse_text, key_points_json, status, entry_count
+            FROM summaries
+            WHERE granularity = 'day' AND period_key = ? AND track = ?
+            """,
+            (today_str, track),
+        ).fetchone()
+
+        today_draft: dict[str, Any] | None = None
+        if (
+            draft_row is not None
+            and draft_row["status"] in ("draft", "sealed")
+            and int(draft_row["entry_count"]) > 0
+            and (draft_row["fine_text"] or draft_row["coarse_text"])
+        ):
+            today_draft = {
+                "date": today_str,
+                "date_display": format_absolute_date(today_str),
+                "fine_text": (draft_row["fine_text"] or "").strip(),
+                "coarse_text": (draft_row["coarse_text"] or "").strip(),
+                "key_points": json.loads(draft_row["key_points_json"]) if draft_row["key_points_json"] else [],
+                "status": draft_row["status"],
+            }
+
+        fallbacks: list[dict[str, Any]] = []
+        for p in visible_parts:
+            if today_draft is None or p["derivation_status"] != "ready":
+                fallbacks.append(
+                    {
+                        "date": today_str,
+                        "date_display": format_absolute_date(today_str),
+                        "part_id": p["part_id"],
+                        "entry_id": p["entry_id"],
+                        "occurred_display": f"{p['occurred_start']} ({p['recorded_tz']})",
+                        "snippet": _compact_snippet(p["content"]),
+                        "reason": "today_fallback" if today_draft is None else "underived_today",
+                    }
+                )
+        return today_draft, fallbacks
+
+    @staticmethod
+    def _wake_load_dirty_day_fallbacks(
+        conn: sqlite3.Connection,
+        *,
+        days: list[date],
+        include_dark: bool,
+    ) -> list[dict[str, Any]]:
+        if not days:
+            return []
+        sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
+        snippets: list[dict[str, Any]] = []
+        for d in sorted(set(days)):
+            d_str = d.isoformat()
+            rows = conn.execute(
+                f"""
+                SELECT p.id AS part_id, p.entry_id, p.content, e.occurred_start, e.recorded_tz
+                FROM parts p
+                JOIN entries e ON e.id = p.entry_id
+                JOIN documents d ON d.id = e.doc_id
+                WHERE d.doc_type = 'diary'
+                  AND d.diary_date = ?
+                  AND d.deleted_at IS NULL
+                  AND e.deleted_at IS NULL
+                  AND p.deleted_at IS NULL
+                  {sens_clause}
+                ORDER BY e.seq ASC, p.part_index ASC, p.id ASC
+                LIMIT 5
+                """,
+                (d_str,),
+            ).fetchall()
+            for r in rows:
+                snippets.append(
+                    {
+                        "date": d_str,
+                        "date_display": format_absolute_date(d),
+                        "part_id": r["part_id"],
+                        "entry_id": r["entry_id"],
+                        "occurred_display": f"{r['occurred_start']} ({r['recorded_tz']})",
+                        "snippet": _compact_snippet(r["content"]),
+                        "reason": "summary_pending_fallback",
+                    }
+                )
+        return snippets
+
+    def _wake_load_bookmarks(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        mode: str,
+        include_dark: bool,
+        today_date: date,
+        now_dt: datetime,
+    ) -> list[dict[str, Any]]:
+        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        scopes = ("global", "code") if mode == "code" else ("global", "talk")
+        placeholders = ",".join("?" for _ in scopes)
+        rows = conn.execute(
+            f"""
+            SELECT *
+            FROM bookmarks
+            WHERE closed_at IS NULL
+              AND scope IN ({placeholders})
+              {sens_clause}
+            ORDER BY updated_at DESC, id ASC
+            """,
+            scopes,
+        ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            if r["expires_at"]:
+                exp_dt = parse_iso(r["expires_at"], default_tz=self.config.user_tz)
+                if exp_dt < now_dt:
+                    continue
+            logs = json.loads(r["logs_json"]) if r["logs_json"] else []
+            summary_label = r["title"]
+            if r["kind"] == "since" and r["anchor_date"]:
+                try:
+                    anchor = date.fromisoformat(str(r["anchor_date"])[:10])
+                    elapsed = max(1, (today_date - anchor).days + 1)
+                    summary_label = f"{r['title']}（第 {elapsed} 天）"
+                except ValueError:
+                    pass
+            elif r["kind"] == "countdown" and r["anchor_date"]:
+                try:
+                    target = date.fromisoformat(str(r["anchor_date"])[:10])
+                    rem = (target - today_date).days
+                    summary_label = f"{r['title']}（目标 {r['anchor_date']}，余 {rem} 天）"
+                except ValueError:
+                    pass
+            items.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "kind": r["kind"],
+                    "scope": r["scope"],
+                    "anchor_date": r["anchor_date"],
+                    "expires_at": r["expires_at"],
+                    "sensitivity": r["sensitivity"],
+                    "recent_logs": logs[-5:] if isinstance(logs, list) else [],
+                    "display": summary_label,
+                }
+            )
+        return items
+
+    def _wake_load_due_reminders(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        include_dark: bool,
+        now_dt: datetime,
+    ) -> list[dict[str, Any]]:
+        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        rows = conn.execute(
+            f"""
+            SELECT *
+            FROM reminders
+            WHERE deleted_at IS NULL
+              AND completed_at IS NULL
+              {sens_clause}
+            ORDER BY due_at ASC, id ASC
+            """
+        ).fetchall()
+
+        due_items: list[dict[str, Any]] = []
+        for r in rows:
+            if r["snoozed_until"]:
+                snooze_dt = parse_iso(r["snoozed_until"], default_tz=self.config.user_tz)
+                if snooze_dt > now_dt:
+                    continue
+            if r["due_at"]:
+                due_dt = parse_iso(r["due_at"], default_tz=self.config.user_tz)
+                if due_dt > now_dt:
+                    continue
+            due_items.append(
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "notes": r["notes"],
+                    "due_at": r["due_at"],
+                    "recurrence": r["recurrence"],
+                    "sensitivity": r["sensitivity"],
+                }
+            )
+        return due_items
+
+    @staticmethod
+    def _wake_load_postcards(
+        conn: sqlite3.Connection,
+        *,
+        channel: str,
+        include_dark: bool,
+    ) -> list[dict[str, Any]]:
+        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        rows = conn.execute(
+            f"""
+            SELECT id, channel, content, sensitivity, created_at
+            FROM postcards
+            WHERE archived_at IS NULL
+              AND channel = ?
+              {sens_clause}
+            ORDER BY created_at ASC, id ASC
+            """,
+            (channel,),
+        ).fetchall()
+
+        return [
+            {
+                "prune_id": f"postcard:{r['id']}",
+                "id": r["id"],
+                "channel": r["channel"],
+                "content": r["content"],
+                "sensitivity": r["sensitivity"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _wake_count_derivation_failures(
+        conn: sqlite3.Connection,
+        *,
+        include_dark: bool,
+    ) -> int:
+        dark_clause = (
+            ""
+            if include_dark
+            else "AND e.has_dark = 0 AND (d.doc_type != 'boot' OR d.fixed_sensitivity = 'light')"
+        )
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.derivation_status = 'failed'
+              AND e.deleted_at IS NULL
+              AND d.deleted_at IS NULL
+              {dark_clause}
+            """
+        ).fetchone()
+        return int(row["cnt"])
+
+    @staticmethod
+    def _wake_count_pending_conflicts(
+        conn: sqlite3.Connection,
+        *,
+        include_dark: bool,
+    ) -> int:
+        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM conflicts
+            WHERE status = 'pending'
+              {sens_clause}
+            """
+        ).fetchone()
+        return int(row["cnt"])
+
+    @staticmethod
+    def _render_wake_static(
+        *,
+        mode: str,
+        boot_docs: list[dict[str, Any]],
+        topics: list[dict[str, Any]],
+        week_summaries: list[dict[str, Any]],
+        coarse_day_summaries: list[dict[str, Any]],
+        fine_day_summaries: list[dict[str, Any]],
+    ) -> str:
+        """Render the Prompt-Cache-friendly static prefix (strictly absolute dates, no current time)."""
+        blocks: list[str] = []
+
+        # 1. Boot documents
+        boot_lines: list[str] = []
+        for b in boot_docs:
+            if b["content"]:
+                boot_lines.append(f"### {b['title']} ({b['slug']})\n{b['content']}")
+        if boot_lines:
+            blocks.append("## 开机底色\n" + "\n\n".join(boot_lines))
+
+        if mode == "code":
+            if topics:
+                topic_lines = [
+                    f"- {t['slug']} | {t['title']}: {t['summary_hint'] or '活跃'}" for t in topics
+                ]
+                blocks.append("## 活跃主题本\n" + "\n".join(topic_lines))
+            return "\n\n".join(blocks)
+
+        # 2. Sealed week summaries (ascending)
+        if week_summaries:
+            w_lines: list[str] = []
+            for w in week_summaries:
+                kp_suffix = f" | 关键锚点: {'；'.join(w['key_points'])}" if w["key_points"] else ""
+                w_lines.append(f"- {w['week_key']} [{w['date_range_display']}]: {w['coarse_text']}{kp_suffix}")
+            blocks.append("## 封账周摘要\n" + "\n".join(w_lines))
+
+        # 3. Sealed coarse day summaries (ascending)
+        if coarse_day_summaries:
+            c_lines: list[str] = []
+            for c in coarse_day_summaries:
+                kp_suffix = f" | 关键锚点: {'；'.join(c['key_points'])}" if c["key_points"] else ""
+                c_lines.append(f"- {c['date_display']}: {c['coarse_text']}{kp_suffix}")
+            blocks.append("## 封账粗日摘要\n" + "\n".join(c_lines))
+
+        # 4. Sealed fine day summaries (ascending)
+        if fine_day_summaries:
+            f_lines: list[str] = []
+            for f in fine_day_summaries:
+                kp_suffix = f" | 关键锚点: {'；'.join(f['key_points'])}" if f["key_points"] else ""
+                f_lines.append(f"- {f['date_display']}: {f['text']}{kp_suffix}")
+            blocks.append("## 封账细日摘要\n" + "\n".join(f_lines))
+
+        return "\n\n".join(blocks)
+
+    @staticmethod
+    def _render_wake_dynamic(
+        *,
+        mode: str,
+        today_draft: dict[str, Any] | None,
+        fallback_snippets: list[dict[str, Any]],
+        bookmarks: list[dict[str, Any]],
+        reminders: list[dict[str, Any]],
+        postcards: list[dict[str, Any]],
+        alert_messages: list[str],
+        current_time: str,
+        truncated: list[str],
+    ) -> str:
+        """Render the dynamic suffix placed strictly after ---动态区---."""
+        blocks: list[str] = []
+
+        # 5. Today draft & safe fallback snippets (talk modes only)
+        if mode != "code":
+            live_lines: list[str] = []
+            if today_draft is not None:
+                draft_text = today_draft["fine_text"] or today_draft["coarse_text"]
+                live_lines.append(f"- {today_draft['date_display']} [草稿]: {draft_text}")
+            for fb in fallback_snippets:
+                live_lines.append(f"- {fb['date_display']} ({fb['occurred_display']}): {fb['snippet']}")
+            if live_lines:
+                blocks.append("## 实时进展与兜底片段\n" + "\n".join(live_lines))
+
+        # 6. Bookmarks + Reminders
+        br_lines: list[str] = []
+        for bm in bookmarks:
+            if mode == "code":
+                br_lines.append(f"- [{bm['scope']}] {bm['display']}")
+            else:
+                logs_tail = ""
+                if bm["recent_logs"]:
+                    logs_tail = f" | 近期记录: {' / '.join(str(x) for x in bm['recent_logs'])}"
+                br_lines.append(f"- [{bm['kind']}/{bm['scope']}] {bm['display']}{logs_tail}")
+        for rem in reminders:
+            due_hint = f" (截止: {rem['due_at']})" if rem["due_at"] else ""
+            notes_hint = f" - {rem['notes']}" if rem["notes"] else ""
+            br_lines.append(f"- [提醒] {rem['title']}{due_hint}{notes_hint}")
+        if br_lines:
+            blocks.append("## 书签与提醒\n" + "\n".join(br_lines))
+
+        # 7. Channel postcards
+        if postcards:
+            pc_lines = [f"- [{pc['channel']} {pc['created_at']}] {pc['content']}" for pc in postcards]
+            blocks.append("## 频道明信片\n" + "\n".join(pc_lines))
+
+        # 8. Alerts, metadata, current time, and transparent truncated ID list
+        meta_lines: list[str] = [f"- 当前时间: {current_time}"]
+        for msg in alert_messages:
+            meta_lines.append(f"- {msg}")
+        if truncated:
+            meta_lines.append(f"- 已裁剪 (truncated): {json.dumps(truncated, ensure_ascii=False)}")
+        blocks.append("## 状态与提示\n" + "\n".join(meta_lines))
+
+        return "\n\n".join(blocks)
