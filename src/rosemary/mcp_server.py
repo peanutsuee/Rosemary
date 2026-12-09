@@ -1,0 +1,265 @@
+"""MCP server (stdio + Streamable HTTP) exposing strictly the 5 Phase-1 Rosemary tools."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+
+from rosemary.config import RosemaryConfig
+from rosemary.errors import RosemaryError
+from rosemary.service import RosemaryService
+
+PHASE1_MCP_TOOL_NAMES: tuple[str, ...] = ("wake", "ink", "leaf", "recall", "mend")
+
+_MCP_INSTRUCTIONS = (
+    "Rosemary local-first memory library. Exposes strictly 5 Phase-1 tools: "
+    "wake, ink, leaf, recall, mend. Default views are light-only; dark memories require "
+    "explicit opt-in. Irreversible purge is never exposed via MCP."
+)
+
+
+def create_mcp_server(
+    service: RosemaryService,
+    *,
+    name: str = "rosemary",
+) -> MCPServer[Any]:
+    """Build an `MCPServer` exposing strictly the 5 Phase-1 tools delegated to `RosemaryService`."""
+    mcp = MCPServer(
+        name=name,
+        instructions=_MCP_INSTRUCTIONS,
+    )
+
+    @mcp.tool(
+        name="wake",
+        description=(
+            "Read-only startup view with Prompt Cache static-to-dynamic layout. "
+            "Modes: 'talk_light' (default, zero dark leakage), 'talk_dark' (light+dark), "
+            "'code' (clean coding view without daily chatter)."
+        ),
+    )
+    def wake(
+        mode: Literal["talk_light", "talk_dark", "code"] = "talk_light",
+        profile: str | None = None,
+        channel: str | None = None,
+        token_budget: int | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return service.wake(
+                mode=mode,
+                profile=profile,
+                channel=channel,
+                token_budget=token_budget,
+                now=now,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="ink",
+        description=(
+            "Write/append an entry to a diary, topic, or boot document with immediate FTS indexing. "
+            "For overnight backfills, pass explicit `occurred_start`. For existing boot documents, "
+            "use `mend(action='patch_entry' | 'edit_entry')` instead."
+        ),
+    )
+    def ink(
+        target_type: Literal["diary", "topic", "boot"],
+        segments: list[dict[str, Any]],
+        target_id: str | None = None,
+        title: str | None = None,
+        summary_hint: str | None = None,
+        idempotency_key: str | None = None,
+        window_id: str | None = None,
+        occurred_start: str | None = None,
+        occurred_end: str | None = None,
+        author: Literal["user_quote", "assistant", "human_edit", "mixed"] = "mixed",
+        meta: dict[str, Any] | None = None,
+        boot_profiles: list[str] | None = None,
+        fixed_sensitivity: Literal["light", "dark"] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return service.ink(
+                target_type=target_type,
+                segments=segments,
+                target_id=target_id,
+                title=title,
+                summary_hint=summary_hint,
+                idempotency_key=idempotency_key,
+                window_id=window_id,
+                occurred_start=occurred_start,
+                occurred_end=occurred_end,
+                author=author,
+                meta=meta,
+                boot_profiles=boot_profiles,
+                fixed_sensitivity=fixed_sensitivity,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="leaf",
+        description=(
+            "Read original entries, document catalogs, or derivation status. "
+            "Actions: 'get_doc', 'list_docs', 'get_entry', 'derivation_status'. "
+            "Displays `occurred_start` + `recorded_tz` as primary timestamp."
+        ),
+    )
+    def leaf(
+        action: Literal["get_doc", "list_docs", "get_entry", "derivation_status"],
+        doc_id: str | None = None,
+        entry_id: str | None = None,
+        doc_type: Literal["diary", "topic", "boot"] | None = None,
+        include_dark: bool = False,
+        include_archived: bool = False,
+        include_deleted: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            return service.leaf(
+                action=action,
+                doc_id=doc_id,
+                entry_id=entry_id,
+                doc_type=doc_type,
+                include_dark=include_dark,
+                include_archived=include_archived,
+                include_deleted=include_deleted,
+                limit=limit,
+                offset=offset,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="recall",
+        description=(
+            "Hybrid/exact retrieval over memories with strict light/dark isolation. "
+            "Defaults to light-only (`include_dark=False`). Displays `occurred_start` + `recorded_tz`."
+        ),
+    )
+    def recall(
+        query: str | None = None,
+        mode: Literal["hybrid", "exact", "flashback"] = "hybrid",
+        include_dark: bool = False,
+        scope: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_superseded: bool = False,
+        include_archived: bool = True,
+        only_key: bool = False,
+        context_window: int = 1,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        try:
+            return service.recall(
+                query=query,
+                mode=mode,
+                include_dark=include_dark,
+                scope=scope,
+                date_from=date_from,
+                date_to=date_to,
+                include_superseded=include_superseded,
+                include_archived=include_archived,
+                only_key=only_key,
+                context_window=context_window,
+                limit=limit,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="mend",
+        description=(
+            "Modify, patch, undo, reclassify, soft-delete, restore, archive, or retry derivation. "
+            "Allowed actions: 'patch_entry', 'edit_entry', 'undo_entry', 'set_sensitivity', "
+            "'soft_delete', 'restore', 'set_doc_status', 'retry_derivation'. "
+            "Irreversible 'purge' is strictly forbidden on MCP."
+        ),
+    )
+    def mend(
+        action: str,
+        entry_id: str | None = None,
+        doc_id: str | None = None,
+        expected_version: int | None = None,
+        patches: list[dict[str, str]] | None = None,
+        segments: list[dict[str, Any]] | None = None,
+        target_version: int | None = None,
+        sensitivity: Literal["light", "dark"] | None = None,
+        seg_ids: list[str] | None = None,
+        confirm_remove_dark: bool = False,
+        confirm_declassify: bool = False,
+        status: Literal["active", "archived"] | None = None,
+        reason: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        if action == "purge":
+            raise ToolError(
+                "[purge_not_allowed] Irreversible purge is restricted to human/CLI operations "
+                "and is never exposed via MCP."
+            )
+        try:
+            return service.mend(
+                action=action,
+                entry_id=entry_id,
+                doc_id=doc_id,
+                expected_version=expected_version,
+                patches=patches,
+                segments=segments,
+                target_version=target_version,
+                sensitivity=sensitivity,
+                seg_ids=seg_ids,
+                confirm_remove_dark=confirm_remove_dark,
+                confirm_declassify=confirm_declassify,
+                status=status,
+                reason=reason,
+                now=now,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    return mcp
+
+
+def create_mcp_streamable_http_app(
+    mcp_server: MCPServer[Any],
+    *,
+    streamable_http_path: str = "/mcp",
+    json_response: bool = True,
+    stateless_http: bool = False,
+    transport_security: TransportSecuritySettings | None = None,
+) -> Starlette:
+    """Build the Starlette ASGI app for Streamable HTTP transport.
+
+    Note: When mounting into a parent FastAPI/Starlette app, the parent's `lifespan`
+    must enter `async with mcp_server.session_manager.run():`.
+    """
+    security = (
+        transport_security
+        if transport_security is not None
+        else TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    )
+    return mcp_server.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        json_response=json_response,
+        stateless_http=stateless_http,
+        transport_security=security,
+    )
+
+
+def run_stdio(service: RosemaryService | None = None) -> None:
+    """Run the Rosemary MCP server over stdio."""
+    svc = service if service is not None else RosemaryService(RosemaryConfig.from_env())
+    mcp = create_mcp_server(svc)
+    mcp.run(transport="stdio")
+
+
+async def run_stdio_async(service: RosemaryService | None = None) -> None:
+    """Run the Rosemary MCP server over stdio asynchronously."""
+    svc = service if service is not None else RosemaryService(RosemaryConfig.from_env())
+    mcp = create_mcp_server(svc)
+    await mcp.run_stdio_async()

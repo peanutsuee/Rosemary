@@ -1,5 +1,23 @@
 """Rosemary: local-first SQLite MCP memory library with light/dark isolation."""
 
+from rosemary.auth import (
+    AccessLogRedactionMiddleware,
+    AuthFailureRateLimiter,
+    TokenRedactionFilter,
+    constant_time_token_match,
+    install_log_redaction_filter,
+    is_backup_endpoint_configured,
+    redact_query_string,
+    redact_text,
+)
+from rosemary.backup import (
+    BackupError,
+    HotBackupManager,
+    SnapshotArtifact,
+    compute_file_sha256,
+    create_hot_snapshot,
+    verify_sqlite_integrity,
+)
 from rosemary.config import RosemaryConfig
 from rosemary.db import DEFAULT_BOOT_DOCS, Database
 from rosemary.errors import (
@@ -8,6 +26,14 @@ from rosemary.errors import (
     PermissionDeniedError,
     RosemaryError,
     ValidationError,
+)
+from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
+from rosemary.mcp_server import (
+    PHASE1_MCP_TOOL_NAMES,
+    create_mcp_server,
+    create_mcp_streamable_http_app,
+    run_stdio,
+    run_stdio_async,
 )
 from rosemary.providers import (
     EmbeddingProvider,
@@ -87,6 +113,27 @@ __all__ = [
     "PermissionDeniedError",
     "NotFoundError",
     "ConflictError",
+    "BackupError",
+    "HotBackupManager",
+    "SnapshotArtifact",
+    "create_hot_snapshot",
+    "verify_sqlite_integrity",
+    "compute_file_sha256",
+    "AccessLogRedactionMiddleware",
+    "AuthFailureRateLimiter",
+    "TokenRedactionFilter",
+    "constant_time_token_match",
+    "install_log_redaction_filter",
+    "is_backup_endpoint_configured",
+    "redact_query_string",
+    "redact_text",
+    "PHASE1_MCP_TOOL_NAMES",
+    "create_mcp_server",
+    "create_mcp_streamable_http_app",
+    "run_stdio",
+    "run_stdio_async",
+    "RECALL_HOOK_NOTICE",
+    "create_app",
     "ChineseTokenizer",
     "tokenize_for_fts",
     "escape_fts_query",
