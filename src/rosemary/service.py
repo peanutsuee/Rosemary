@@ -536,6 +536,7 @@ class RosemaryService:
         tracks: tuple[str, ...],
         now_str: str,
         priority: int = 1,
+        skip_conflict_check: bool = False,
     ) -> None:
         week_key = iso_week_key(diary_date)
         for granularity, period_key in (("day", diary_date), ("week", week_key)):
@@ -560,15 +561,18 @@ class RosemaryService:
                     """,
                     (granularity, period_key, track, entry_cnt, now_str),
                 )
+                payload: dict[str, Any] = {
+                    "granularity": granularity,
+                    "period_key": period_key,
+                    "track": track,
+                }
+                if skip_conflict_check:
+                    payload["skip_conflict_check"] = True
                 self._enqueue_job(
                     conn,
                     job_type="refresh_summary",
                     dedup_key=f"refresh_summary:{granularity}:{period_key}:{track}",
-                    payload={
-                        "granularity": granularity,
-                        "period_key": period_key,
-                        "track": track,
-                    },
+                    payload=payload,
                     priority=priority,
                     now_str=now_str,
                 )
@@ -903,6 +907,8 @@ class RosemaryService:
         job_priority: int = 1,
         skip_conflict_check: bool = False,
         server_received_at: str | datetime | None = None,
+        enqueue_summary: bool = True,
+        enqueue_derive: bool = True,
     ) -> dict[str, Any]:
         """Persist a new entry immediately with FTS indexing, sensitivity floor, and async jobs."""
         if target_type not in _VALID_DOC_TYPES:
@@ -1219,7 +1225,7 @@ class RosemaryService:
             )
 
             # 6. Mark affected diary summaries dirty & enqueue async jobs
-            if target_type == "diary" and diary_date is not None:
+            if enqueue_summary and target_type == "diary" and diary_date is not None:
                 affected_tracks: tuple[str, ...] = ("light", "full") if has_light else ("full",)
                 self._mark_summary_dirty_on_write(
                     conn,
@@ -1227,20 +1233,22 @@ class RosemaryService:
                     tracks=affected_tracks,
                     now_str=server_now,
                     priority=job_priority,
+                    skip_conflict_check=skip_conflict_check,
                 )
 
-            self._enqueue_job(
-                conn,
-                job_type="derive_entry",
-                dedup_key=f"derive_entry:{entry_id}",
-                payload={
-                    "entry_id": entry_id,
-                    "expected_version": 1,
-                    "skip_conflict_check": bool(skip_conflict_check),
-                },
-                priority=job_priority,
-                now_str=server_now,
-            )
+            if enqueue_derive:
+                self._enqueue_job(
+                    conn,
+                    job_type="derive_entry",
+                    dedup_key=f"derive_entry:{entry_id}",
+                    payload={
+                        "entry_id": entry_id,
+                        "expected_version": 1,
+                        "skip_conflict_check": bool(skip_conflict_check),
+                    },
+                    priority=job_priority,
+                    now_str=server_now,
+                )
 
         if target_type == "boot" and doc_fixed_sens == "light":
             self.sync_light_boot_tokenizer()

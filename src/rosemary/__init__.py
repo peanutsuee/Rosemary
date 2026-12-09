@@ -27,6 +27,7 @@ from rosemary.errors import (
     RosemaryError,
     ValidationError,
 )
+from rosemary.exporter import export_markdown
 from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
 from rosemary.mcp_server import (
     PHASE1_MCP_TOOL_NAMES,
@@ -34,6 +35,12 @@ from rosemary.mcp_server import (
     create_mcp_streamable_http_app,
     run_stdio,
     run_stdio_async,
+)
+from rosemary.migrate_ob import (
+    dry_run_ob_migration,
+    load_ob_buckets,
+    run_ob_migration,
+    split_ob_content_by_rules,
 )
 from rosemary.providers import (
     EmbeddingProvider,
@@ -48,6 +55,7 @@ from rosemary.providers import (
     rule_split_segment,
     unpack_vector,
 )
+from rosemary.reindex import reindex_embeddings
 from rosemary.retrieval import (
     extract_custom_terms_from_text,
     load_light_boot_custom_terms,
@@ -134,6 +142,12 @@ __all__ = [
     "run_stdio_async",
     "RECALL_HOOK_NOTICE",
     "create_app",
+    "export_markdown",
+    "reindex_embeddings",
+    "load_ob_buckets",
+    "dry_run_ob_migration",
+    "run_ob_migration",
+    "split_ob_content_by_rules",
     "ChineseTokenizer",
     "tokenize_for_fts",
     "escape_fts_query",
