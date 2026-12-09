@@ -587,16 +587,18 @@ def seal_overdue_summaries(
     tracks: tuple[str, ...] = ("light", "full"),
     include_dirty: bool = True,
 ) -> dict[str, Any]:
-    """Seal all overdue past diary days (< D) and completed past weeks in the 3-week window."""
-    ts = now_iso(config.user_tz, now=None if now is None else None)
+    """Seal all overdue past diary days (< D) in the wake window (plus dirty/draft days) and past weeks."""
     if now is not None and now != "":
         from rosemary.time_utils import to_user_tz
 
         ts = to_user_tz(now, config.user_tz).isoformat(timespec="seconds")
+    else:
+        ts = now_iso(config.user_tz)
 
     today_str = compute_diary_date(ts, config.user_tz, config.day_cutoff)
     today_date = date.fromisoformat(today_str)
     windows = compute_wake_windows(today_date)
+    window_start_str = windows.weeks[0].start_date.isoformat()
 
     sealed_days: list[tuple[str, str]] = []
     sealed_weeks: list[tuple[str, str]] = []
@@ -610,11 +612,12 @@ def seal_overdue_summaries(
                 FROM documents
                 WHERE doc_type = 'diary'
                   AND diary_date IS NOT NULL
+                  AND diary_date >= ?
                   AND diary_date < ?
                   AND deleted_at IS NULL
                 ORDER BY diary_date ASC
                 """,
-                (today_str,),
+                (window_start_str, today_str),
             ).fetchall()
         ]
         summary_rows = conn.execute(
