@@ -9,9 +9,13 @@ See [DESIGN.md](DESIGN.md) for the full architecture specification and [PROMPT.m
 ## Core Concepts
 
 - **Three notebooks**:
-  - `diary:YYYY-MM-DD`: Rolling daily journal anchored to **event occurrence time** (`occurred_start` + `recorded_tz`) and customizable `DAY_CUTOFF` (default `00:00`).
-  - `topic:<slug>`: Long-running projects/subjects with manual `archived` status and automatic reactivation on new writes.
-  - `boot:*`: Built-in startup context (`boot:profile`, `boot:rules`, `boot:code_rules` in `light`; `boot:intimate` isolated in `dark`).
+  - `diary:YYYY-MM-DD`: Rolling daily journal anchored to **event occurrence time** (`occurred_start` + `recorded_tz`) and customizable `DAY_CUTOFF` (default `00:00`). Daily and weekly summaries strictly scan `diary` only and never mix in `topic` content.
+  - `topic:<slug>`: Long-running projects/subjects with lightweight `category` (default `code`, plus `idea` / `personal`), `fixed_sensitivity` (`light` | `dark`, one-way dark ratchet), manual `archived` status, and automatic reactivation on new writes. Dark topics are completely invisible in `day`, `code`, and `include_dark=False` calls, and are surfaced in `wake(mode="night")`.
+  - `boot:*`: Built-in startup context (`boot:profile` and `boot:rules` in `light` for `day`/`night`/`code`; `boot:code_rules` in `light` for `code`; `boot:intimate` isolated in `dark` for `night` only).
+- **Three `wake` modes (`day` / `night` / `code`)**:
+  - `day` (default): Light-only startup view with zero dark existence leakage (no dark dates, dark topic names, or dark alert counts).
+  - `night`: Full light+dark view including `boot:intimate`, merged `full` summaries, and a directory of active dark topics (`slug`, `title`, `category`, `summary_hint`).
+  - `code`: Clean coding view loading `boot:profile` + `boot:rules` + `boot:code_rules` + active light `category="code"` topics and code-channel postcards, with zero daily chatter and zero dark leakage.
 - **5 Phase-1 MCP tools**: `wake`, `ink`, `leaf`, `recall`, `mend` (irreversible `purge` is strictly CLI/human-only).
 - **Light/Dark isolation**: Default views are `light`-only with zero dark existence leakage, a single-transaction explicit-term hard floor, atomic zero-window summary sealing on `light -> dark`, and one-way sensitivity ratcheting.
 - **Offline resilience**: `ink` persists raw text and indexes FTS5 in the same transaction so recent memories are immediately searchable even if derivation models are unreachable.

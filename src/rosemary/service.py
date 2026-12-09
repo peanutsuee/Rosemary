@@ -40,7 +40,7 @@ _VALID_DOC_TYPES = frozenset({"diary", "topic", "boot"})
 _VALID_AUTHORS = frozenset({"user_quote", "assistant", "human_edit", "mixed"})
 _VALID_SENSITIVITIES = frozenset({"light", "dark"})
 _VALID_DOC_STATUSES = frozenset({"active", "archived"})
-_VALID_WAKE_MODES = frozenset({"talk_light", "talk_dark", "code"})
+_VALID_WAKE_MODES = frozenset({"day", "night", "code"})
 _VALID_LEAF_ACTIONS = frozenset({"get_doc", "list_docs", "get_entry", "derivation_status"})
 _VALID_MEND_ACTIONS = frozenset(
     {
@@ -135,6 +135,39 @@ class RosemaryService:
         except (TypeError, ValueError) as exc:
             raise ValidationError(f"Invalid ISO8601 timestamp: {ts!r}", code="invalid_timestamp") from exc
         return dt.isoformat(timespec="seconds")
+
+    @staticmethod
+    def _normalize_category(category: str | None) -> str | None:
+        if category is None:
+            return None
+        if not isinstance(category, str):
+            raise ValidationError("category must be a string", code="invalid_category")
+        cleaned = category.strip().lower()
+        if not cleaned:
+            raise ValidationError("category must be a non-empty string", code="invalid_category")
+        return cleaned
+
+    @staticmethod
+    def _upgrade_topic_dark_if_needed(
+        conn: sqlite3.Connection,
+        *,
+        doc: sqlite3.Row,
+        now_str: str,
+    ) -> bool:
+        """One-way ratchet: atomically upgrade a topic document to fixed_sensitivity='dark'."""
+        if doc["doc_type"] != "topic":
+            return False
+        if doc["fixed_sensitivity"] == "dark":
+            return False
+        cur = conn.execute(
+            """
+            UPDATE documents
+            SET fixed_sensitivity = 'dark', updated_at = ?
+            WHERE id = ? AND COALESCE(fixed_sensitivity, 'light') != 'dark'
+            """,
+            (now_str, doc["id"]),
+        )
+        return cur.rowcount > 0
 
     @staticmethod
     def _normalize_slug(doc_type: str, target_id: str | None) -> str:
@@ -832,6 +865,9 @@ class RosemaryService:
                 json.loads(doc["boot_profiles_json"]) if doc["boot_profiles_json"] else []
             )
             payload["fixed_sensitivity"] = doc["fixed_sensitivity"]
+        elif doc["doc_type"] == "topic":
+            payload["category"] = doc["category"] or "code"
+            payload["fixed_sensitivity"] = doc["fixed_sensitivity"] or "light"
         if doc["deleted_at"] is not None:
             payload["deleted_at"] = doc["deleted_at"]
             payload["purge_after"] = doc["purge_after"]
@@ -896,6 +932,7 @@ class RosemaryService:
         target_id: str | None = None,
         title: str | None = None,
         summary_hint: str | None = None,
+        category: str | None = None,
         idempotency_key: str | None = None,
         window_id: str | None = None,
         occurred_start: str | datetime | None = None,
@@ -921,6 +958,12 @@ class RosemaryService:
                 f"Invalid author {author!r}; must be one of {sorted(_VALID_AUTHORS)}",
                 code="invalid_author",
             )
+        if fixed_sensitivity is not None and fixed_sensitivity not in _VALID_SENSITIVITIES:
+            raise ValidationError(
+                f"fixed_sensitivity must be 'light' or 'dark', got {fixed_sensitivity!r}",
+                code="invalid_sensitivity",
+            )
+        normalized_category = self._normalize_category(category) if target_type == "topic" else None
 
         submitted_segments = self._normalize_segments(segments)
         idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
@@ -1068,6 +1111,17 @@ class RosemaryService:
                         (summary_hint, server_now, doc["id"]),
                     )
 
+                doc_category: str | None = None
+                if target_type == "topic":
+                    if normalized_category is not None:
+                        conn.execute(
+                            "UPDATE documents SET category = ?, updated_at = ? WHERE id = ?",
+                            (normalized_category, server_now, doc["id"]),
+                        )
+                        doc_category = normalized_category
+                    else:
+                        doc_category = doc["category"] or "code"
+
                 # Boot single active entry guard
                 if target_type == "boot":
                     active_boot_entry = conn.execute(
@@ -1090,18 +1144,27 @@ class RosemaryService:
 
                 doc_id = doc["id"]
                 doc_fixed_sens = doc["fixed_sensitivity"]
+                if target_type == "topic":
+                    if doc_fixed_sens != "dark" and fixed_sensitivity == "dark":
+                        conn.execute(
+                            "UPDATE documents SET fixed_sensitivity = 'dark', updated_at = ? WHERE id = ?",
+                            (server_now, doc_id),
+                        )
+                        doc_fixed_sens = "dark"
+                    elif doc_fixed_sens is None:
+                        conn.execute(
+                            "UPDATE documents SET fixed_sensitivity = 'light', updated_at = ? WHERE id = ?",
+                            (server_now, doc_id),
+                        )
+                        doc_fixed_sens = "light"
             else:
                 doc_id = slug
                 doc_fixed_sens = None
+                doc_category = None
                 boot_profiles_json: str | None = None
 
                 if target_type == "boot":
                     if fixed_sensitivity is not None:
-                        if fixed_sensitivity not in _VALID_SENSITIVITIES:
-                            raise ValidationError(
-                                f"fixed_sensitivity must be 'light' or 'dark', got {fixed_sensitivity!r}",
-                                code="invalid_sensitivity",
-                            )
                         doc_fixed_sens = fixed_sensitivity
                     else:
                         sens_set = {seg["sensitivity"] for seg in submitted_segments}
@@ -1122,17 +1185,20 @@ class RosemaryService:
                             )
                         profiles_list = [p.strip() for p in boot_profiles]
                     else:
-                        profiles_list = ["talk_dark"] if doc_fixed_sens == "dark" else ["talk_light", "talk_dark"]
+                        profiles_list = ["night"] if doc_fixed_sens == "dark" else ["day", "night"]
                     boot_profiles_json = json.dumps(profiles_list, ensure_ascii=False)
+                elif target_type == "topic":
+                    doc_category = normalized_category or "code"
+                    doc_fixed_sens = "dark" if fixed_sensitivity == "dark" else "light"
 
                 conn.execute(
                     """
                     INSERT INTO documents (
-                        id, doc_type, slug, title, summary_hint,
+                        id, doc_type, slug, title, summary_hint, category,
                         boot_profiles_json, fixed_sensitivity, diary_date,
                         status, deleted_at, purge_after, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?)
                     """,
                     (
                         doc_id,
@@ -1140,6 +1206,7 @@ class RosemaryService:
                         slug,
                         doc_title,
                         summary_hint if target_type == "topic" else None,
+                        doc_category if target_type == "topic" else None,
                         boot_profiles_json,
                         doc_fixed_sens,
                         diary_date,
@@ -1158,6 +1225,14 @@ class RosemaryService:
 
             has_dark = 1 if any(seg["sensitivity"] == "dark" for seg in final_segments) else 0
             has_light = any(seg["sensitivity"] == "light" for seg in final_segments)
+
+            # One-way topic sensitivity ratchet: any dark/auto-upgraded segment upgrades topic to dark atomically.
+            if target_type == "topic" and has_dark and doc_fixed_sens != "dark":
+                conn.execute(
+                    "UPDATE documents SET fixed_sensitivity = 'dark', updated_at = ? WHERE id = ?",
+                    (server_now, doc_id),
+                )
+                doc_fixed_sens = "dark"
 
             # 4. Allocate seq atomically inside BEGIN IMMEDIATE & persist entry + initial revision
             seq_row = conn.execute(
@@ -1272,6 +1347,9 @@ class RosemaryService:
             "reactivated": reactivated,
             "part_ids": part_ids,
         }
+        if target_type == "topic":
+            result["category"] = doc_category or "code"
+            result["fixed_sensitivity"] = doc_fixed_sens or "light"
         if notice:
             result["notice"] = notice
         return result
@@ -1535,6 +1613,8 @@ class RosemaryService:
                 segments=final_segments,
                 now_str=now_str,
             )
+            if doc["doc_type"] == "topic" and new_has_dark:
+                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -1714,6 +1794,8 @@ class RosemaryService:
                 segments=final_segments,
                 now_str=now_str,
             )
+            if doc["doc_type"] == "topic" and new_has_dark:
+                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -1898,6 +1980,8 @@ class RosemaryService:
                 segments=restored_segments,
                 now_str=now_str,
             )
+            if doc["doc_type"] == "topic" and restored_has_dark:
+                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -2060,6 +2144,8 @@ class RosemaryService:
                 f"UPDATE parts SET sensitivity = ? WHERE entry_id = ? AND seg_id IN ({placeholders})",
                 [sensitivity, entry_id, *target_seg_ids],
             )
+            if doc["doc_type"] == "topic" and (sensitivity == "dark" or new_has_dark):
+                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             ratcheted: dict[str, list[str]] = {
@@ -2442,6 +2528,7 @@ class RosemaryService:
         doc_id: str | None = None,
         entry_id: str | None = None,
         doc_type: str | None = None,
+        category: str | None = None,
         include_dark: bool = False,
         include_archived: bool = False,
         include_deleted: bool = False,
@@ -2460,6 +2547,7 @@ class RosemaryService:
             raise ValidationError("offset must be an integer >= 0", code="invalid_pagination")
         if doc_type is not None and doc_type not in _VALID_DOC_TYPES:
             raise ValidationError(f"Invalid doc_type filter: {doc_type!r}", code="invalid_doc_type")
+        normalized_category = self._normalize_category(category)
 
         with self.db.read_conn() as conn:
             if action == "get_doc":
@@ -2475,6 +2563,7 @@ class RosemaryService:
                 return self._leaf_list_docs(
                     conn,
                     doc_type=doc_type,
+                    category=normalized_category,
                     include_dark=include_dark,
                     include_archived=include_archived,
                     include_deleted=include_deleted,
@@ -2516,7 +2605,7 @@ class RosemaryService:
             raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
         if doc["deleted_at"] is not None and not include_deleted:
             raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
-        if not include_dark and doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "dark":
+        if not include_dark and doc["fixed_sensitivity"] == "dark":
             raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
 
         del_clause = "" if include_deleted else "AND deleted_at IS NULL"
@@ -2550,6 +2639,7 @@ class RosemaryService:
         conn: sqlite3.Connection,
         *,
         doc_type: str | None,
+        category: str | None,
         include_dark: bool,
         include_archived: bool,
         include_deleted: bool,
@@ -2561,12 +2651,15 @@ class RosemaryService:
         if doc_type is not None:
             clauses.append("doc_type = ?")
             params.append(doc_type)
+        if category is not None:
+            clauses.append("category = ?")
+            params.append(category)
         if not include_deleted:
             clauses.append("deleted_at IS NULL")
         if not include_archived:
             clauses.append("(doc_type != 'topic' OR status = 'active')")
         if not include_dark:
-            clauses.append("(doc_type != 'boot' OR fixed_sensitivity = 'light')")
+            clauses.append("(fixed_sensitivity IS NULL OR fixed_sensitivity = 'light')")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         doc_rows = conn.execute(
@@ -2632,7 +2725,7 @@ class RosemaryService:
             raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
         if not include_deleted and (entry["deleted_at"] is not None or doc["deleted_at"] is not None):
             raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
-        if not include_dark and doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "dark":
+        if not include_dark and doc["fixed_sensitivity"] == "dark":
             raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
 
         serialized = self._serialize_entry(entry, doc, include_dark=include_dark)
@@ -2667,8 +2760,8 @@ class RosemaryService:
         if not include_deleted:
             clauses.append("e.deleted_at IS NULL AND d.deleted_at IS NULL")
         if not include_dark:
-            # Strict zero leakage: never reveal dark entries or their derivation errors in light mode.
-            clauses.append("e.has_dark = 0 AND (d.doc_type != 'boot' OR d.fixed_sensitivity = 'light')")
+            # Strict zero leakage: never reveal dark entries, dark boot/topic docs, or their derivation errors in light mode.
+            clauses.append("e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')")
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
@@ -2736,7 +2829,7 @@ class RosemaryService:
             dark_clause = (
                 ""
                 if include_dark
-                else "AND e.has_dark = 0 AND (d.doc_type != 'boot' OR d.fixed_sensitivity = 'light')"
+                else "AND e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
             )
             rows = conn.execute(
                 f"""
@@ -3036,7 +3129,7 @@ class RosemaryService:
     def wake(
         self,
         *,
-        mode: str = "talk_light",
+        mode: str = "day",
         profile: str | None = None,
         channel: str | None = None,
         token_budget: int | None = None,
@@ -3055,7 +3148,7 @@ class RosemaryService:
         now_dt, now_str = self._resolve_now(now)
         today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
         today_date = date.fromisoformat(today_str)
-        include_dark = mode == "talk_dark"
+        include_dark = mode == "night"
         track = "full" if include_dark else "light"
         effective_profile = profile.strip() if isinstance(profile, str) and profile.strip() else mode
         effective_channel = (
@@ -3089,6 +3182,7 @@ class RosemaryService:
             )
 
             topics: list[dict[str, Any]] = []
+            dark_topics: list[dict[str, Any]] = []
             week_summaries: list[dict[str, Any]] = []
             coarse_day_summaries: list[dict[str, Any]] = []
             fine_day_summaries: list[dict[str, Any]] = []
@@ -3096,9 +3190,12 @@ class RosemaryService:
             fallback_snippets: list[dict[str, Any]] = []
 
             if mode == "code":
-                topics = self._wake_load_active_light_topics(conn)
+                topics = self._wake_load_active_light_code_topics(conn)
             else:
                 assert windows is not None
+                if mode == "night":
+                    dark_topics = self._wake_load_active_dark_topics(conn)
+                    topics = list(dark_topics)
                 week_summaries = self._wake_load_week_summaries(conn, windows=windows, track=track)
                 coarse_day_summaries, coarse_dirty_days = self._wake_load_day_summaries(
                     conn,
@@ -3180,6 +3277,7 @@ class RosemaryService:
                 mode=mode,
                 boot_docs=boot_docs,
                 topics=topics,
+                dark_topics=dark_topics,
                 week_summaries=active_weeks,
                 coarse_day_summaries=active_coarse,
                 fine_day_summaries=fine_day_summaries,
@@ -3253,6 +3351,7 @@ class RosemaryService:
             ),
             "boot_docs": boot_docs,
             "topics": topics,
+            "dark_topics": dark_topics,
             "week_summaries": active_weeks,
             "coarse_day_summaries": active_coarse,
             "fine_day_summaries": fine_day_summaries,
@@ -3333,13 +3432,15 @@ class RosemaryService:
         return loaded
 
     @staticmethod
-    def _wake_load_active_light_topics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    def _wake_load_active_light_code_topics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
-            SELECT id, slug, title, summary_hint, updated_at
+            SELECT id, slug, title, summary_hint, category, fixed_sensitivity, updated_at
             FROM documents
             WHERE doc_type = 'topic'
               AND status = 'active'
+              AND (fixed_sensitivity IS NULL OR fixed_sensitivity = 'light')
+              AND COALESCE(category, 'code') = 'code'
               AND deleted_at IS NULL
             ORDER BY updated_at DESC, slug ASC
             """
@@ -3363,10 +3464,37 @@ class RosemaryService:
                     "id": doc["id"],
                     "slug": doc["slug"],
                     "title": doc["title"],
+                    "category": doc["category"] or "code",
+                    "fixed_sensitivity": doc["fixed_sensitivity"] or "light",
                     "summary_hint": doc["summary_hint"] or "",
                 }
             )
         return topics
+
+    @staticmethod
+    def _wake_load_active_dark_topics(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT id, slug, title, summary_hint, category, fixed_sensitivity, updated_at
+            FROM documents
+            WHERE doc_type = 'topic'
+              AND status = 'active'
+              AND fixed_sensitivity = 'dark'
+              AND deleted_at IS NULL
+            ORDER BY updated_at DESC, slug ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": doc["id"],
+                "slug": doc["slug"],
+                "title": doc["title"],
+                "category": doc["category"] or "code",
+                "fixed_sensitivity": "dark",
+                "summary_hint": doc["summary_hint"] or "",
+            }
+            for doc in rows
+        ]
 
     @staticmethod
     def _wake_load_week_summaries(
@@ -3729,7 +3857,7 @@ class RosemaryService:
         dark_clause = (
             ""
             if include_dark
-            else "AND e.has_dark = 0 AND (d.doc_type != 'boot' OR d.fixed_sensitivity = 'light')"
+            else "AND e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
         )
         row = conn.execute(
             f"""
@@ -3750,13 +3878,27 @@ class RosemaryService:
         *,
         include_dark: bool,
     ) -> int:
-        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        if include_dark:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM conflicts
+                WHERE status = 'pending'
+                """
+            ).fetchone()
+            return int(row["cnt"])
         row = conn.execute(
-            f"""
+            """
             SELECT COUNT(*) AS cnt
-            FROM conflicts
-            WHERE status = 'pending'
-              {sens_clause}
+            FROM conflicts c
+            JOIN parts p1 ON p1.id = c.new_part_id
+            JOIN documents d1 ON d1.id = p1.doc_id
+            JOIN parts p2 ON p2.id = c.existing_part_id
+            JOIN documents d2 ON d2.id = p2.doc_id
+            WHERE c.status = 'pending'
+              AND c.sensitivity = 'light'
+              AND (d1.fixed_sensitivity IS NULL OR d1.fixed_sensitivity = 'light')
+              AND (d2.fixed_sensitivity IS NULL OR d2.fixed_sensitivity = 'light')
             """
         ).fetchone()
         return int(row["cnt"])
@@ -3767,6 +3909,7 @@ class RosemaryService:
         mode: str,
         boot_docs: list[dict[str, Any]],
         topics: list[dict[str, Any]],
+        dark_topics: list[dict[str, Any]],
         week_summaries: list[dict[str, Any]],
         coarse_day_summaries: list[dict[str, Any]],
         fine_day_summaries: list[dict[str, Any]],
@@ -3789,6 +3932,13 @@ class RosemaryService:
                 ]
                 blocks.append("## 活跃主题本\n" + "\n".join(topic_lines))
             return "\n\n".join(blocks)
+
+        if mode == "night" and dark_topics:
+            dt_lines = [
+                f"- {t['slug']} [{t['category']}] | {t['title']}: {t['summary_hint'] or '活跃'}"
+                for t in dark_topics
+            ]
+            blocks.append("## 活跃暗区主题本\n" + "\n".join(dt_lines))
 
         # 2. Sealed week summaries (ascending)
         if week_summaries:

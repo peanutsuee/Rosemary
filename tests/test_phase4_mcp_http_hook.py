@@ -151,9 +151,9 @@ async def test_mcp_tool_registry_and_end_to_end_calls(tmp_path: Path) -> None:
         await mcp.call_tool("mend", {"action": "purge", "entry_id": entry_id})
 
     # wake via MCP
-    wake_res = await mcp.call_tool("wake", {"mode": "talk_light", "now": "2026-12-09T10:00:00+08:00"})
+    wake_res = await mcp.call_tool("wake", {"mode": "day", "now": "2026-12-09T10:00:00+08:00"})
     wake_data = json.loads(wake_res.content[0].text)
-    assert wake_data["mode"] == "talk_light"
+    assert wake_data["mode"] == "day"
 
 
 def test_mcp_streamable_http_mount_auth_and_tools(tmp_path: Path) -> None:
@@ -246,12 +246,12 @@ def test_http_auth_multitoken_rest_api_and_mandatory_log_redaction(tmp_path: Pat
         assert h.json() == {"status": "ok"}
 
         # Missing / invalid token rejected with 401
-        r_no_auth = client.post("/api/v1/wake", json={"mode": "talk_light"})
+        r_no_auth = client.post("/api/v1/wake", json={"mode": "day"})
         assert r_no_auth.status_code == 401
 
         r_bad = client.post(
             "/api/v1/wake",
-            json={"mode": "talk_light"},
+            json={"mode": "day"},
             headers={"Authorization": "Bearer wrong-token-zzz"},
         )
         assert r_bad.status_code == 401

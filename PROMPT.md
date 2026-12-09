@@ -10,9 +10,9 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 
 | 工具 | 职责 | 关键默认与约束 |
 |---|---|---|
-| **`wake`** | 开机只读加载视图 | `mode`: `"talk_light"`（**默认，零暗区泄露**） / `"talk_dark"`（明+暗完整视图） / `"code"`（清净写代码视图，不塞日常流水账）；可选 `profile`、`channel`、`token_budget`。 |
-| **`ink`** | 落墨写入 / 追加原文 | `target_type`: `"diary"` / `"topic"` / `"boot"`；`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`；秒落盘并立即可被关键词检索。 |
-| **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"`；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`。 |
+| **`wake`** | 开机只读加载视图 | `mode`: `"day"`（**默认，白昼明聊，零暗区泄露**） / `"night"`（夜色完整视图：明+暗摘要 + `boot:intimate` + 活跃暗区主题本目录） / `"code"`（清净写代码视图：`boot:profile` + `boot:rules` + `boot:code_rules` + 活跃明区 `code` 主题本，不塞日常流水账）；可选 `profile`、`channel`、`token_budget`。 |
+| **`ink`** | 落墨写入 / 追加原文 | `target_type`: `"diary"` / `"topic"` / `"boot"`；`topic` 支持轻分类 `category`（默认 `"code"`，可选 `"idea"` / `"personal"` 等）与 `fixed_sensitivity`（`"light"` / `"dark"`）；`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`；秒落盘并立即可被关键词检索。 |
+| **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"`；`list_docs` 支持可选 `category` 过滤；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`。 |
 | **`recall`** | 混合检索旧记忆（BM25 + 向量 RRF） | `mode`: `"hybrid"`（默认） / `"exact"` / `"flashback"`；默认 `include_dark=False`、`include_superseded=False`、`include_archived=True`、`context_window=1`、`limit=8`。 |
 | **`mend`** | 修补 / 撤回 / 调密级 / 软删 / 恢复 / 结项 / 重试 | `action`: `"patch_entry"` / `"edit_entry"` / `"undo_entry"` / `"set_sensitivity"` / `"soft_delete"` / `"restore"` / `"set_doc_status"` / `"retry_derivation"`。**绝不提供 `purge`**。 |
 
@@ -34,17 +34,17 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 ## 三、明暗隔离与 `boot:intimate` 红线
 
 1. **默认明区，暗区必须显式开启**：
-   - 日常对话默认调用 `wake(mode="talk_light")`；只有在明确进入私密/亲密语境且模型支持时，才调用 `wake(mode="talk_dark")`。
+   - 日常对话默认调用 `wake(mode="day")`（白昼明聊）；只有在明确进入私密/亲密语境且模型支持时，才调用 `wake(mode="night")`（夜色完整聊）。
    - `leaf` 与 `recall` 默认 `include_dark=False`；**严禁在明聊窗口无故开启 `include_dark=True`**。
-   - 明区视图中连暗区的日期戳、条数、回收站暗区数量、派生报错数都不会出现（零存在性泄露）。
+   - 明区视图（`day` / `code` / `include_dark=False`）中连暗区的日期戳、暗区主题本名字、条数、回收站暗区数量、派生报错数都不会出现（零存在性泄露）。
 2. **明暗分段提交，不要混写**：
    - 一个对话窗口里若同时包含日常明区内容和私密暗区内容，调用 `ink` 时务必将明/暗拆成不同的 `segments`（分别标 `sensitivity: "light"` 和 `sensitivity: "dark"`），或分两次提交；不要把明暗混在同一段文字里让程序猜测。
 3. **服务端露骨词表硬底线**：
    - 若粗心把露骨/亲密内容标为 `light`，落盘瞬间会被服务端硬底线强制升暗并在回执 `auto_upgraded_segments` 里警告。
-   - 若误杀确需降密，必须显式调用 `mend(action="set_sensitivity", sensitivity="light", confirm_declassify=True, reason="...")`；**单向棘轮机制下，暗改明不会自动降密关联过的书签/提醒/明信片**。
+   - 若误杀确需降密，必须显式调用 `mend(action="set_sensitivity", sensitivity="light", confirm_declassify=True, reason="...")`；**单向棘轮机制下，暗改明不会自动降密关联过的书签/提醒/明信片，也不会把已升暗的主题本降回明区**。
 4. **`boot:intimate` 严格单密级隔离**：
-   - 默认 4 个开机底色小节：`boot:profile`（明）、`boot:rules`（明）、`boot:code_rules`（明）、**`boot:intimate`（暗，仅在 `talk_dark` 加载）**。
-   - 严禁把私密/亲密偏好写入 `boot:profile` 或 `boot:rules`（服务端会直接拒绝）。
+   - 默认 4 个开机底色小节：`boot:profile`（明，适用 `day/night/code`）、`boot:rules`（明，适用 `day/night/code`）、`boot:code_rules`（明，适用 `code`）、**`boot:intimate`（暗，仅在 `night` 加载）**。
+   - 严禁把私密/亲密偏好写入 `boot:profile`、`boot:rules` 或 `boot:code_rules`（服务端会直接拒绝）。
 
 ---
 
@@ -75,9 +75,15 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 
 ## 六、写代码模式与主题本 (`topic:*`)
 
-- 写代码或处理工程任务时，调用 `wake(mode="code")`：只加载 `boot:code_rules`、活跃主题本目录及代码频道纸条，不灌入近一个月的日常流水账。
-- 项目做完后可用 `mend(action="set_doc_status", doc_id="topic:<slug>", status="archived")` 标为已结项（不再挤占 `wake(code)` 列表，但 `recall` 默认仍可搜到）。
-- 若之后再次往已结项的 `topic` 调用 `ink`，服务端会自动重新激活并在回执 `notice` 中提醒。
+- **不混入日记总结**：主题本专门承接长期项目、灵感仓库或专题笔记，日摘要与周摘要严格只扫描 `diary`，绝不会把任何 `topic`（无论 `code` / `idea` / `personal` / 暗区）混进日常总结。
+- **轻量分类 (`category`) 与明暗隔离 (`fixed_sensitivity`)**：
+  - `ink(target_type="topic")` 支持可选 `category`（默认 `"code"`，常用 `"code"` 代码项目 / `"idea"` 灵感仓库 / `"personal"` 私人专题）与 `fixed_sensitivity`（`"light"` / `"dark"`）。
+  - 一旦某个 `topic` 在创建时标为 `fixed_sensitivity="dark"`，或任何写入/修补（`ink`、词表强升暗、`mend`）使其包含暗段，整本即单向锁定为暗区主题本：在 `day`、`code` 和所有 `include_dark=False` 调用下彻底隐形（连名字和条数都不露），**仅在 `wake(mode="night")` 静态目录中顺手列出标题与简介**，或显式传 `include_dark=True` 翻搜。
+- **写代码模式 (`wake(mode="code")`)**：
+  - 自动加载 **`boot:profile` + `boot:rules` + `boot:code_rules`**（称呼、相处底线与写代码规矩全部带齐），外加**活跃明区 `category="code"` 主题本清单**与代码频道明信片；自动隐藏 `idea`/`personal`、已结项和所有暗区主题本，不灌入近一个月的日常流水账。
+- **结项与复活**：
+  - 项目做完后可用 `mend(action="set_doc_status", doc_id="topic:<slug>", status="archived")` 标为已结项（不再挤占 `wake(code)` 列表，但 `recall` 默认仍可搜到）。
+  - 若之后再次往已结项的 `topic` 调用 `ink`，服务端会自动重新激活并在回执 `notice` 中提醒。
 
 ---
 

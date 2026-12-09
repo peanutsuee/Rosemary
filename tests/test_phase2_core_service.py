@@ -266,7 +266,7 @@ def test_ink_boot_protection_and_archived_topic_reactivation(tmp_path: Path) -> 
         [{"content": "家庭成员与宠物名字", "sensitivity": "light"}],
         target_id="family",
         title="家人与宠物",
-        boot_profiles=["talk_light", "talk_dark"],
+        boot_profiles=["day", "night"],
         fixed_sensitivity="light",
     )
     assert b_custom["doc_slug"] == "boot:family"

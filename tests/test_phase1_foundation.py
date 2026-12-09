@@ -337,10 +337,10 @@ def test_schema_pragmas_and_boot_idempotency(tmp_path: Path) -> None:
         row["slug"]: (row["fixed_sensitivity"], json.loads(row["boot_profiles_json"]), row["created_at"])
         for row in boot_rows
     }
-    assert by_slug["boot:profile"][:2] == ("light", ["talk_light", "talk_dark"])
-    assert by_slug["boot:rules"][:2] == ("light", ["talk_light", "talk_dark"])
+    assert by_slug["boot:profile"][:2] == ("light", ["day", "night", "code"])
+    assert by_slug["boot:rules"][:2] == ("light", ["day", "night", "code"])
     assert by_slug["boot:code_rules"][:2] == ("light", ["code"])
-    assert by_slug["boot:intimate"][:2] == ("dark", ["talk_dark"])
+    assert by_slug["boot:intimate"][:2] == ("dark", ["night"])
 
     # Calling init_db() again is completely idempotent
     db.init_db()

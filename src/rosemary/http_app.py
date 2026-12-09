@@ -57,7 +57,7 @@ class RecallHookRequest(BaseModel):
 
 
 class WakeRequest(BaseModel):
-    mode: Literal["talk_light", "talk_dark", "code"] = "talk_light"
+    mode: Literal["day", "night", "code"] = "day"
     profile: str | None = None
     channel: str | None = None
     token_budget: int | None = None
@@ -71,6 +71,7 @@ class InkRequest(BaseModel):
     target_id: str | None = None
     title: str | None = None
     summary_hint: str | None = None
+    category: str | None = None
     idempotency_key: str | None = None
     window_id: str | None = None
     occurred_start: str | None = None
@@ -89,6 +90,7 @@ class LeafRequest(BaseModel):
     doc_id: str | None = None
     entry_id: str | None = None
     doc_type: Literal["diary", "topic", "boot"] | None = None
+    category: str | None = None
     include_dark: bool = False
     include_archived: bool = False
     include_deleted: bool = False
@@ -395,6 +397,7 @@ def create_app(
             target_id=payload.target_id,
             title=payload.title,
             summary_hint=payload.summary_hint,
+            category=payload.category,
             idempotency_key=payload.idempotency_key,
             window_id=payload.window_id,
             occurred_start=payload.occurred_start,
@@ -415,6 +418,7 @@ def create_app(
             doc_id=payload.doc_id,
             entry_id=payload.entry_id,
             doc_type=payload.doc_type,
+            category=payload.category,
             include_dark=payload.include_dark,
             include_archived=payload.include_archived,
             include_deleted=payload.include_deleted,

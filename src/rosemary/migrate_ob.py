@@ -42,6 +42,11 @@ _LIGHT_SENS_VALUES = frozenset({"light", "public", "safe", "normal"})
 _CODE_BOOT_KEYWORDS = ("code_rules", "code", "coding", "dev", "engineering", "写代码", "代码规矩", "工程")
 _RULES_BOOT_KEYWORDS = ("rules", "rule", "habit", "guideline", "规矩", "习惯", "相处")
 
+_TOPIC_IDEA_VALUES = frozenset({"idea", "ideas", "inspiration", "brainstorm", "灵感", "想法"})
+_TOPIC_PERSONAL_VALUES = frozenset({"personal", "private", "life", "intimate", "nsfw", "私人", "个人", "私密"})
+_TOPIC_CODE_VALUES = frozenset({"code", "coding", "dev", "engineering", "tech", "software", "代码", "工程", "开发"})
+_TOPIC_GENERIC_KIND_VALUES = frozenset({"topic", "project", "subject", "专题", "项目"})
+
 
 def _new_part_id() -> str:
     return f"prt_{uuid.uuid4().hex[:16]}"
@@ -289,6 +294,7 @@ class PlannedBucket:
     skip_reason: str | None = None
     target_type: str = "diary"  # 'boot' | 'topic' | 'diary'
     target_slug: str = ""
+    topic_category: str | None = None
     title: str = ""
     content: str = ""
     char_count: int = 0
@@ -492,14 +498,16 @@ def _plan_buckets(
             conservative_dark = True
             conservative_reasons.append("ambiguous_classification")
 
-        # Target slug & diary date
+        # Target slug, topic category & diary date
         diary_date: str | None = None
+        topic_category: str | None = None
         if target_type == "boot":
             target_slug = _resolve_boot_slug(raw, raw_kind=raw_kind, title=title, tags_lower=tags_lower, sensitivity=sensitivity)
         elif target_type == "topic":
             raw_slug = _extract_first(raw, ("slug", "topic", "project", "title", "name"))
             slug_name = _slugify(str(raw_slug) if raw_slug else "", fallback=f"ob-{ob_id}")
             target_slug = f"topic:{slug_name}"
+            topic_category = _resolve_topic_category(raw, tags_lower=tags_lower)
         else:
             diary_date = compute_diary_date(occurred_start, config.user_tz, config.day_cutoff)
             target_slug = f"diary:{diary_date}"
@@ -541,6 +549,7 @@ def _plan_buckets(
             "ob_status": raw_status or None,
             "ob_tags": tags,
             "ob_title": title or None,
+            "topic_category": topic_category,
             "ob_created_at": raw_ts if isinstance(raw_ts, str) else (str(raw_ts) if raw_ts is not None else None),
             "superseded": is_superseded,
             "conservative_dark": conservative_dark,
@@ -554,6 +563,7 @@ def _plan_buckets(
                 action="import",
                 target_type=target_type,
                 target_slug=target_slug,
+                topic_category=topic_category,
                 title=title,
                 content=content,
                 char_count=char_count,
@@ -612,6 +622,29 @@ def _resolve_boot_slug(
     if any(kw in haystack for kw in _RULES_BOOT_KEYWORDS):
         return "boot:rules"
     return "boot:profile"
+
+
+def _resolve_topic_category(raw: dict[str, Any], *, tags_lower: set[str]) -> str:
+    """Extract lightweight topic category ('code' default, recognizing 'idea' / 'personal')."""
+    explicit = _extract_first(raw, ("topic_category", "sub_category", "subcategory", "category"))
+    if isinstance(explicit, str) and explicit.strip():
+        val = explicit.strip().lower()
+        if val in _TOPIC_IDEA_VALUES:
+            return "idea"
+        if val in _TOPIC_PERSONAL_VALUES:
+            return "personal"
+        if val in _TOPIC_CODE_VALUES:
+            return "code"
+        if val not in _TOPIC_GENERIC_KIND_VALUES:
+            return val
+
+    if tags_lower & _TOPIC_IDEA_VALUES:
+        return "idea"
+    if tags_lower & _TOPIC_PERSONAL_VALUES:
+        return "personal"
+    if tags_lower & _TOPIC_CODE_VALUES:
+        return "code"
+    return "code"
 
 
 def _build_context_prefix(*, target_slug: str, diary_date: str | None, title: str) -> str:
@@ -1232,6 +1265,8 @@ def run_ob_migration(
             target_type=plan.target_type,
             target_id=plan.target_slug if plan.target_type != "diary" else None,
             title=plan.title or None,
+            category=plan.topic_category if plan.target_type == "topic" else None,
+            fixed_sensitivity=plan.sensitivity if plan.target_type == "topic" else None,
             segments=[segment],
             idempotency_key=plan.idempotency_key,
             occurred_start=plan.occurred_start,

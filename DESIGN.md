@@ -20,7 +20,7 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
 
 ### 2. 三类本子，各管各的
 - **每日日记（日常聊天主视图）**：按**内容实际发生的时间**归属哪一天（如果模型没填发生时间，就默认按收到归档的时间算）。切天时间默认 **`00:00`**（正常自然日），支持用户按个人作息自定义（例如睡得晚的用户可设为 **`03:00`**）。过了切天点发生的内容算新一天；如果是昨晚聊的、今天上午才补归档，标上昨晚时间就会准确归回昨天，并顺手重算昨天的日总结。每个窗口写进来的单独算一条，撤销或修改某一条不会误伤后面窗口追加的内容，但翻看时呈现为一整篇连贯日记。
-- **主题本（写代码 / 长期项目主视图）**：一个长期项目或专题对应一个本子，持续追加。项目做完后可手动标为**「已结项」**，平时不再挤占写代码模式的开机列表，但搜索照样能找到；以后再次写入会自动恢复活跃。
+- **主题本（项目 / 灵感 / 专题本，不混入日记总结）**：一个长期项目或专题对应一个本子，持续追加，**便宜模型算日/周总结只看日记，绝不会把主题本混进去总结**。主题本带极轻分类（如 `code` 代码项目 / `idea` 灵感仓库 / `personal` 私人专题）与**明暗区分**：明区主题本（如代码项目、灵感仓库）正常可见；**暗区主题本**（如 `nsfw 更新草稿`）在白昼模式（`day`）和写代码模式（`code`）下连名字都不露，只在夜色完整模式（`night`）开机时顺手列出名字（或显式开暗区开关翻搜）。项目做完后可手动标为**「已结项」**，平时不占开机列表，搜照样能找到，再次写入自动复活。
 - **开机底色本（人设、习惯、规矩、重要人物圈）**：不依赖本地 `CLAUDE.md`，直接内置在 Rosemary 里按固定小节存放（如基本资料、相处规矩、亲密偏好、写代码规矩）。每次更新支持**只改其中几句或某一小节**（不用每次整篇重写，防越改越丢细节），并且开机本自动**至少保留最近 30 版、且 90 天内的版本一律不删**随时可撤回（普通日记和主题本留最近 5 版）。**暗区底色单独放独立小节**，绝不和明区混编，防在明聊窗口改底色时误覆盖暗区。
 - **统一按“整条原文”改和撤回**：后台拆出来的搜索小片段（part）只是隐形目录；不论日记、主题本还是开机底色本，平时修改和 undo 全都是改当初写进去的那一整条完整原文，改完后台自动重算搜索目录。
 - **查、翻、自动浮现全带发生时间**：不管是 `recall` 搜出来的、`leaf` 翻出来的，还是 `/recall-hook` 自动浮现出来的记忆，**每一条都以「发生时间 + 当时时区」为主展示**（归档写入时间可附带），避免隔天补归档被误认成今天发生的事。
@@ -35,12 +35,12 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
   - **一个月以前**：沉入历史库，聊到时搜索拉出原文。
 - **过去固定不变**：过了切天时间即锁定昨天的日总结，周总结严格从锁好的日总结往上浓缩，不会每天开机看到“过去”一直在变；只有事后补归档昨天的内容，或修改、删除、调整明暗时，才定点重算受影响的那一天和那一周。
 - **「记久一点」单开关**：不搞复杂打分，只留一个简单勾选框。平时 95% 都不勾；真遇到过生日、吵架和好、重要决定等转折点勾一下，写日总结和周总结时会强制保住核心锚点，绝不压没。
-- **写代码模式清净加载**：默认不塞近一个月的日常流水账，只加载工程规矩、活跃项目清单与代码频道纸条（生病、出差这类跨频道重大近况可极轻带一行）。
+- **写代码模式清净加载**：`code` 开机同样必带**基本资料**和**相处习惯与规矩**（称呼、底线、说话风格不丢），外加写代码规矩、活跃代码项目清单与代码频道明信片（生病、出差这类跨频道重大近况可极轻带一行）；默认不塞近一个月的日常流水账，也不含任何暗区内容。
 
 ### 4. 明暗隔离（彻底防敏感模型死机）
-- **明/暗双开机视图**：
-  - **`明聊`（默认）**：只看纯明区总结，**绝不留暗区日期戳，连“暗区藏了几条东西、暗区有几条报错”都不透一个字**；
-  - **`暗聊`**：看明区 + 暗区合并生成的完整总结。
+- **白昼 / 夜色双开机视图（`wake` 三模式：`day` / `night` / `code`）**：
+  - **`day`（白昼明聊，默认）**：只看纯明区总结，**绝不留暗区日期戳，连“暗区藏了几条东西、暗区主题本名字、暗区报错”都不透一个字**；
+  - **`night`（夜色完整聊）**：看明区 + 暗区合并生成的完整总结、全部开机底色（含暗区偏好），并**顺手列出活跃暗区主题本名字**（如 `nsfw 更新草稿`）。
 - **归档明暗分离**：一个窗口里既有明又有暗时，归档时按明/暗分段提交，或明归一次、暗归一次，不混在同一坨文字里让程序猜。
 - **硬底线兜底**：服务端维护一份用户可自定义的露骨词表；若模型粗心把露骨内容标为明区，落盘瞬间直接强制升进暗区并提示警告（误杀可在后台或显式二次确认降密）。
 - **暗属性自动继承**：任何纸条、状态栏、待办、闪回、冲突报警、截断提示，只要引用或派生自暗区内容，系统强制自动归暗。若旧明区记忆后来被改暗，历史上引用过它的纸条和提醒同步自动升暗，同时**立刻抹空旧明摘要**，零穿帮空窗期。
@@ -82,7 +82,7 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
   - **可选远端热备份接口（默认关闭）**：服务端保留 `GET /api/backup/v1/snapshot` 代码，仅在显式 `BACKUP_ENDPOINT_ENABLED=true` 且配置独立 `BACKUP_TOKEN`（≥32 字节随机串，与 MCP 主 token 隔离）时启用，供无 SSH 的云托管平台或二期 Dashboard 使用。仅认 `Authorization: Bearer`（拒绝 query token）、使用 `hmac.compare_digest` 常量时间比对、鉴权失败限流、访问日志脱敏、响应 `Cache-Control: no-store` 与 `X-Backup-SHA256`、单并发锁与 `finally` 清理临时快照。
   - **零门槛备份失败预警（双轨）**：① 脚本支持通用可选 `BACKUP_ALERT_WEBHOOK`（不写死 TG，支持 TG / Discord / 飞书等任意推送）；② 每次备份成功顺手记录 `last_backup_at`（如系统元数据表或状态文件），若配置开启了备份监控且超过 48 小时未成功，下次 `wake` 动态区自动提示「⚠ 已连续 X 天未成功备份，请检查」。
 - **派生模型与失败兜底**：派生模型与 Embedding 均统一走 **OpenAI 兼容配置**（`BASE_URL` + `API_KEY` + `MODEL_NAME`，硅基流动、DeepSeek、Gemini OpenAI 兼容端点、OpenRouter、本地 Ollama 均可直接切换，不写死供应商，也不校验密钥前缀）。使用 DeepSeek / Gemini Flash 档高性价比模型，不单配多套模型；派生失败走指数退避有限次重试（如 3 次），耗尽后置 `derivation_status = 'failed'` 并记录 `derivation_error`，绝不无限重试堵死队列。
-- **开机底色默认初始化小节**：首次启动默认创建 4 个可自定义增删的小节——明区：`boot:profile`（基本资料）、`boot:rules`（相处习惯与规矩）、`boot:code_rules`（写代码规矩）；暗区：`boot:intimate`（私密与亲密偏好，单密级隔离）。
+- **开机底色默认初始化小节**：首次启动默认创建 4 个可自定义增删的小节——明区：`boot:profile`（基本资料，适用 `["day","night","code"]`）、`boot:rules`（相处习惯与规矩，适用 `["day","night","code"]`）、`boot:code_rules`（写代码规矩，适用 `["code"]`）；暗区：`boot:intimate`（私密与亲密偏好，适用 `["night"]`，单密级隔离）。
 - **核心红线自动测试**：一期同步交付全自动单元测试套件（独立临时库），覆盖明改暗零空窗防漏、暗属性单向棘轮、自然周公式跨周一至周日零重零漏、隔天补归档按发生时间归位与改时区不回溯过去、`patch_entry` 严格匹配报错、回收站软删与恢复闭环；全绿后再执行真实 OB 老桶迁移。
 
 ---
@@ -96,9 +96,10 @@ documents (
   doc_type          TEXT NOT NULL CHECK (doc_type IN ('diary', 'topic', 'boot')),
   slug              TEXT UNIQUE,              -- diary:2026-12-09 / topic:rosemary / boot:profile
   title             TEXT NOT NULL,
-  summary_hint      TEXT,                     -- topic 一句话简介（用于 wake(code) 目录）
-  boot_profiles_json TEXT,                    -- boot 适用 profile，如 ["talk_light","talk_dark"] / ["code"]
-  fixed_sensitivity TEXT CHECK (fixed_sensitivity IN ('light', 'dark')), -- 仅 boot 强制单密级防混编误删
+  summary_hint      TEXT,                     -- topic 一句话简介（用于 wake(code) / wake(night) 目录）
+  category          TEXT DEFAULT 'code',      -- 仅 topic 轻量分组，如 code / idea / personal（绝不混入日记总结）
+  boot_profiles_json TEXT,                    -- boot 适用模式，如 ["day","night","code"] / ["code"] / ["night"]
+  fixed_sensitivity TEXT CHECK (fixed_sensitivity IN ('light', 'dark')), -- boot 与 topic 密级：boot 强制单密级防混编；dark topic 在 day/code 下彻底隐形，仅在 night 开机列名字及 include_dark 时可见
   diary_date        TEXT,                     -- YYYY-MM-DD（仅 diary）
   status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')), -- 仅 topic 手动结项
   deleted_at        TEXT,
@@ -205,7 +206,7 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 
 | 阶段 | 工具名 | 核心职责 | 关键参数与防呆约束 |
 |---|---|---|---|
-| **1期** | `wake` | 开机加载视图（只读） | `mode: "talk_light" \| "talk_dark" \| "code"`（**默认 `talk_light`**），`profile?`，`channel?`，`token_budget?` |
+| **1期** | `wake` | 开机加载视图（只读） | `mode: "day" \| "night" \| "code"`（**默认 `day`**，白昼明聊 / 夜色完整聊 / 写代码），`profile?`，`channel?`，`token_budget?`。`code` 必加载 `boot:profile` + `boot:rules` + `boot:code_rules` + 活跃明区代码 `topic` 目录；`night` 额外加载暗区底色、明+暗合体摘要并顺手列出活跃暗区 `topic` 名字与简介。 |
 | **1期** | `ink` | 落墨写入 / 原文秒落盘追加 | `target_type: "diary" \| "topic" \| "boot"`，`target_id?`，`idempotency_key?`（选填防重键，同 key 不同内容报 409 拒收绝不静默吞掉），`window_id?`，`occurred_start?`（**选填**，不填则取服务端收到时间；`PROMPT.md` 必写规则：**隔天补归档时必须显式填昨晚的发生时间，否则按收到时间归到今天**），`occurred_end?`，`author`，`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`。若对已存在主条的 `boot` 桶调 `ink`，服务端直接拒收并引导改用 `mend(patch_entry / edit_entry)`；若对已 `archived` 的 `topic` 写入，自动重新激活并回执提醒。 |
 | **1期** | `leaf` | 翻页精确读原文 / 目录 / 派生状态 | `action: "get_doc" \| "list_docs" \| "get_entry" \| "derivation_status"`，`include_dark=False`，`include_archived=False`，`include_deleted=False`，分页参数。**返回每条原文必以发生时间（`occurred_start` + `recorded_tz`）为主展示，归档写入时间（`created_at`）可附带**。 |
 | **1期** | `recall` | 混合检索旧记忆（二期含闪回） | `query?`，`mode: "hybrid" \| "exact" \| "flashback"`，`include_dark=False`，`scope?`，`date_from/date_to`，`include_superseded=False`，`include_archived=True`，`only_key=False`，`context_window=1`，`limit=8`。**返回每条命中片段必以发生时间（`occurred_start` + `recorded_tz`）为主展示，归档写入时间（`created_at`）可附带**。 |
@@ -233,7 +234,7 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 - **周摘要**：`W_cut` 之前的 **3 个完整自然周**（恒定 **21 天**，卷摘要时严格只读该周 7 天固化 `coarse_text + key_points`，不回查原文）
 - **Prompt Cache 友好排版（严格从静态到动态）**：
   `[1.开机桶] → [2.封账周摘要(正序)] → [3.封账粗日摘要(正序)] → [4.封账细日摘要(正序)] → ---动态区--- → [5.今日draft] → [6.书签+提醒] → [7.频道明信片] → [8.冲突报警/闪回/回收站与备份到期提醒/当前时间/截断提示]`
-  **静态区严禁出现当前时间或“3天前”类相对表述**，全部使用绝对日期 `2026-12-06 (Sun)`。回收站非空时在动态区提示「回收站有 N 条，最早 X 天后清理」（`talk_light` 严格只计明区条数）；开启备份状态记录且超 48 小时未成功备份时附一句温和提醒。
+  **静态区严禁出现当前时间或“3天前”类相对表述**，全部使用绝对日期 `2026-12-06 (Sun)`。回收站非空时在动态区提示「回收站有 N 条，最早 X 天后清理」（`day` 与 `code` 严格只计明区条数）；开启备份状态记录且超 48 小时未成功备份时附一句温和提醒。
 - **预算与裁剪**：紧凑端（如 TG）通过 `token_budget` 驱动确定性裁剪（依次裁：`最早周摘要 → 次早周摘要 → 最早粗日 → 较旧明信片`），并在动态区透明列出 `truncated` ID 清单。
 - **单日超大体量防护**：单日原文总字数 `> 10k` 时，摘要管线自动走 Map-Reduce 分段归约，防止超长上下文漏细节。
 
@@ -242,10 +243,10 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 2. **明改暗 / 软删原子封口**：在 `set_sensitivity(light→dark)` 或 `soft_delete` 的同一写事务内：
    - 更新 `entries`/`parts` 并同步清 `parts_fts`；
    - **同步抹空**受影响的明区日/周摘要置 `dirty`；若该日已无剩余明区 entry，直接置 `entry_count=0, status='sealed'`，不发重算任务也不在明区留任何痕迹；
-   - 若重算空窗期（1–3 秒）恰好遇到 `wake(talk_light)`，绝不返回脏旧摘要，临时仅直出剩余合法明区原文极简片段兜底；
+   - 若重算空窗期（1–3 秒）恰好遇到 `wake(day)`，绝不返回脏旧摘要，临时仅直出剩余合法明区原文极简片段兜底；
    - **单向棘轮联动升暗**：查 `sensitivity_links` 将所有引用过该源的明信片、书签、提醒、冲突报警强制标暗（暗改明绝不自动联动降密）。
-3. **明区存在性隐藏**：`wake(talk_light)` 下的截断提示、派生失败告警、闪回、冲突数一律严格只统计 `light` 集合，不暴露暗区任何元数据。
-4. **暗区开机防误删**：每个 `boot` 文档强制单密级（`fixed_sensitivity`）；通用 `edit_entry` 删除原有暗段需显式 `confirm_remove_dark=True`。
+3. **明区存在性隐藏**：`wake(day)` 与 `wake(code)` 下的活跃主题本清单、截断提示、派生失败告警、闪回、冲突数一律严格只统计 `light` 集合，绝不暴露任何暗区主题本名字或暗区元数据。
+4. **暗区开机防误删**：每个 `boot` 文档强制单密级（`fixed_sensitivity`）；通用 `edit_entry` 删除原有暗段需显式 `confirm_remove_dark=True`。暗区 `topic` 若包含暗段或创建时指定为 `dark`，其整本对外视为暗区主题本，仅在 `wake(night)` 目录与 `include_dark=True` 时可见。
 
 #### C. 检索、防重、一致性与断网降级
 - **中文检索（零 C++ 扩展依赖）**：纯 Python `jieba.cut_for_search`（自动加载开机桶人名/专名自定义词典）+ 连续汉字 2-gram 补充写入 FTS5 `unicode61`；进 `MATCH` 前统一转义特殊符号；1–2 字极短中文词若 FTS 命中 `< 3` 条则补一次 `LIKE '%词%'` 兜底；与向量检索（强制过滤 `WHERE model_name = current_model`）做 RRF 融合，返回命中 `part` 及同文档相邻 `context_window` 上下文。

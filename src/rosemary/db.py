@@ -21,6 +21,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         slug               TEXT UNIQUE,
         title              TEXT NOT NULL,
         summary_hint       TEXT,
+        category           TEXT DEFAULT 'code',
         boot_profiles_json TEXT,
         fixed_sensitivity  TEXT CHECK (fixed_sensitivity IN ('light', 'dark')),
         diary_date         TEXT,
@@ -223,6 +224,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_documents_type_date ON documents(doc_type, diary_date)",
     "CREATE INDEX IF NOT EXISTS idx_documents_type_status_del ON documents(doc_type, status, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_documents_topic_cat_sens ON documents(doc_type, status, category, fixed_sensitivity, deleted_at)",
     "CREATE INDEX IF NOT EXISTS idx_entries_doc_sha_created ON entries(doc_id, content_sha256, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_entries_derivation_status ON entries(derivation_status)",
     "CREATE INDEX IF NOT EXISTS idx_entries_deleted_purge ON entries(deleted_at, purge_after)",
@@ -254,13 +256,13 @@ DEFAULT_BOOT_DOCS: tuple[DefaultBootDoc, ...] = (
         slug="boot:profile",
         title="基本资料",
         fixed_sensitivity="light",
-        boot_profiles=("talk_light", "talk_dark"),
+        boot_profiles=("day", "night", "code"),
     ),
     DefaultBootDoc(
         slug="boot:rules",
         title="相处习惯与规矩",
         fixed_sensitivity="light",
-        boot_profiles=("talk_light", "talk_dark"),
+        boot_profiles=("day", "night", "code"),
     ),
     DefaultBootDoc(
         slug="boot:code_rules",
@@ -272,7 +274,7 @@ DEFAULT_BOOT_DOCS: tuple[DefaultBootDoc, ...] = (
         slug="boot:intimate",
         title="私密与亲密偏好",
         fixed_sensitivity="dark",
-        boot_profiles=("talk_dark",),
+        boot_profiles=("night",),
     ),
 )
 
@@ -384,22 +386,29 @@ class Database:
             conn.close()
 
     def init_db(self) -> None:
-        """Idempotently initialize schema, indexes, and the 4 default boot documents."""
+        """Idempotently initialize schema, migrations, indexes, and the 4 default boot documents."""
         ts = now_iso(self.user_tz)
         with self.write_tx() as conn:
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+
+            # Idempotent migration for existing databases missing documents.category
+            doc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+            if "category" not in doc_cols:
+                conn.execute("ALTER TABLE documents ADD COLUMN category TEXT DEFAULT 'code'")
+                conn.execute("UPDATE documents SET category = NULL WHERE doc_type IN ('diary', 'boot')")
+
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)
             for boot_doc in DEFAULT_BOOT_DOCS:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO documents (
-                        id, doc_type, slug, title, summary_hint,
+                        id, doc_type, slug, title, summary_hint, category,
                         boot_profiles_json, fixed_sensitivity, diary_date,
                         status, deleted_at, purge_after, created_at, updated_at
                     )
-                    VALUES (?, 'boot', ?, ?, NULL, ?, ?, NULL, 'active', NULL, NULL, ?, ?)
+                    VALUES (?, 'boot', ?, ?, NULL, NULL, ?, ?, NULL, 'active', NULL, NULL, ?, ?)
                     """,
                     (
                         boot_doc.slug,

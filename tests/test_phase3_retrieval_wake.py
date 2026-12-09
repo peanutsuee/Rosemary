@@ -527,11 +527,11 @@ def test_oversized_single_day_triggers_map_reduce(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Zero-window wake(talk_light) after light -> dark (with & without remaining light)
+# 5. Zero-window wake(day) after light -> dark (with & without remaining light)
 # ---------------------------------------------------------------------------
 
 
-def test_zero_window_wake_talk_light_after_light_to_dark(tmp_path: Path) -> None:
+def test_zero_window_wake_day_after_light_to_dark(tmp_path: Path) -> None:
     llm = RuleBasedLLMProvider()
     svc = _make_service(tmp_path, llm_provider=llm)
 
@@ -561,8 +561,8 @@ def test_zero_window_wake_talk_light_after_light_to_dark(tmp_path: Path) -> None
     svc.mend("set_sensitivity", entry_id=a2["entry_id"], sensitivity="dark")
     svc.mend("set_sensitivity", entry_id=b1["entry_id"], sensitivity="dark")
 
-    # Immediately call wake(talk_light, lazy_seal=False) during recomputation gap
-    w = svc.wake(mode="talk_light", now="2026-12-09T10:00:00+08:00", lazy_seal=False)
+    # Immediately call wake(day, lazy_seal=False) during recomputation gap
+    w = svc.wake(mode="day", now="2026-12-09T10:00:00+08:00", lazy_seal=False)
     full_text = w["rendered_text"]
 
     # Zero stale summary & zero dark leakage
@@ -573,7 +573,7 @@ def test_zero_window_wake_talk_light_after_light_to_dark(tmp_path: Path) -> None
     assert "番茄牛腩面" in w["dynamic_text"]
     assert "2026-12-08" not in w["static_text"]  # dirty day never shown as sealed static
 
-    # Day B has ZERO remaining light -> ZERO date stamp & ZERO trace anywhere in wake(talk_light)!
+    # Day B has ZERO remaining light -> ZERO date stamp & ZERO trace anywhere in wake(day)!
     assert "2026-12-07" not in full_text
     assert a1["entry_id"] in {fb["entry_id"] for fb in w["fallback_snippets"]}
 
@@ -616,9 +616,9 @@ def test_wake_prompt_cache_static_layout_and_light_alert_isolation(tmp_path: Pat
         )
     svc.mend("soft_delete", entry_id=dark_trash["entry_id"], reason="cleanup", now="2026-12-16T09:00:00+08:00")
 
-    # Wake in talk_light (lazy_seal=True seals overdue past days & weeks automatically)
+    # Wake in day (lazy_seal=True seals overdue past days & weeks automatically)
     now_str = "2026-12-16T10:30:00+08:00"
-    w_light = svc.wake(mode="talk_light", now=now_str, lazy_seal=True)
+    w_light = svc.wake(mode="day", now=now_str, lazy_seal=True)
 
     # Static vs dynamic separation
     assert "\n---动态区---\n" in w_light["rendered_text"]
@@ -631,7 +631,7 @@ def test_wake_prompt_cache_static_layout_and_light_alert_isolation(tmp_path: Pat
     for forbidden_relative in ("今天", "昨天", "前天", "天前", "小时前", "本周", "上周", "today", "yesterday", "days ago"):
         assert forbidden_relative not in w_light["static_text"], f"Relative word leaked into static_text: {forbidden_relative}"
 
-    # Zero dark leakage in talk_light boot docs, summaries, or alert counts
+    # Zero dark leakage in day boot docs, summaries, or alert counts
     assert "暗区亲密边界偏好" not in w_light["rendered_text"]
     assert w_light["alerts"]["derivation_failed_count"] == 0
     assert w_light["alerts"]["conflict_count"] == 0
@@ -641,11 +641,11 @@ def test_wake_prompt_cache_static_layout_and_light_alert_isolation(tmp_path: Pat
 
     # Recording backup clears the warning
     svc.record_backup_success(now="2026-12-16T10:00:00+08:00")
-    w_light_ok = svc.wake(mode="talk_light", now=now_str, lazy_seal=False)
+    w_light_ok = svc.wake(mode="day", now=now_str, lazy_seal=False)
     assert "未成功备份" not in w_light_ok["dynamic_text"]
 
-    # Wake in talk_dark sees dark boot doc & all dark alerts
-    w_dark = svc.wake(mode="talk_dark", now=now_str, lazy_seal=True)
+    # Wake in night sees dark boot doc & all dark alerts
+    w_dark = svc.wake(mode="night", now=now_str, lazy_seal=True)
     assert "暗区亲密边界偏好" in w_dark["static_text"]
     assert w_dark["alerts"]["derivation_failed_count"] == 1
     assert w_dark["alerts"]["conflict_count"] == 1
@@ -658,6 +658,7 @@ def test_wake_code_mode_clean_load_and_deterministic_token_budget_pruning(tmp_pa
 
     # Boot docs
     svc.ink("boot", [{"content": "通用聊天资料", "sensitivity": "light"}], target_id="boot:profile")
+    svc.ink("boot", [{"content": "相处规矩：直接说人话", "sensitivity": "light"}], target_id="boot:rules")
     svc.ink("boot", [{"content": "Python 3.14 严格类型标注与单测规矩", "sensitivity": "light"}], target_id="boot:code_rules")
     svc.ink("boot", [{"content": "暗区私密底色", "sensitivity": "dark"}], target_id="boot:intimate")
 
@@ -711,19 +712,20 @@ def test_wake_code_mode_clean_load_and_deterministic_token_budget_pruning(tmp_pa
                 ('pc_code_1', 'code', '代码频道交接：记得跑完整 pytest', 'light', '2026-12-16T08:00:00+08:00'),
                 ('pc_talk_1', 'talk', '较旧明信片1：下午记得取快递' || '补充内容', 'light', '2026-12-16T07:00:00+08:00'),
                 ('pc_talk_2', 'talk', '较新明信片2：晚饭想吃寿喜烧', 'light', '2026-12-16T09:00:00+08:00'),
-                ('pc_talk_dark', 'talk', '暗区明信片绝不出现在明区裁剪表', 'dark', '2026-12-16T07:30:00+08:00')
+                ('pc_night_dark', 'talk', '暗区明信片绝不出现在明区裁剪表', 'dark', '2026-12-16T07:30:00+08:00')
             """
         )
 
     now_str = "2026-12-16T10:00:00+08:00"
 
-    # A. code mode clean loading
+    # A. code mode clean loading (loads boot:profile + boot:rules + boot:code_rules, NEVER boot:intimate)
     w_code = svc.wake(mode="code", now=now_str, lazy_seal=True)
     assert w_code["windows"] is None
     assert "Python 3.14 严格类型标注" in w_code["static_text"]
-    assert "通用聊天资料" not in w_code["rendered_text"]
+    assert "通用聊天资料" in w_code["static_text"]
+    assert "相处规矩：直接说人话" in w_code["static_text"]
     assert "暗区私密底色" not in w_code["rendered_text"]
-    # Active light topic present; archived & dark-only topics excluded
+    # Active light code topic present; archived & dark-only topics excluded
     topic_slugs = [t["slug"] for t in w_code["topics"]]
     assert topic_slugs == ["topic:rosemary"]
     assert "topic:legacy" not in w_code["rendered_text"]
@@ -738,16 +740,16 @@ def test_wake_code_mode_clean_load_and_deterministic_token_budget_pruning(tmp_pa
     assert "暗区书签" not in w_code["rendered_text"]
     assert "较旧明信片1" not in w_code["rendered_text"]
 
-    # B. Deterministic token_budget pruning in talk_light
+    # B. Deterministic token_budget pruning in day mode
     # First wake without budget to seal all weeks & coarse/fine days
-    w_full = svc.wake(mode="talk_light", now=now_str, lazy_seal=True)
+    w_full = svc.wake(mode="day", now=now_str, lazy_seal=True)
     assert len(w_full["week_summaries"]) == 3
     assert len(w_full["coarse_day_summaries"]) == 2
     assert len(w_full["postcards"]) == 2
     assert w_full["truncated"] == []
 
     # Tight budget forcing pruning through all weeks -> coarse days -> older postcards
-    w_pruned = svc.wake(mode="talk_light", now=now_str, lazy_seal=False, token_budget=10)
+    w_pruned = svc.wake(mode="day", now=now_str, lazy_seal=False, token_budget=10)
     expected_prefix = [
         "summary:week:2026-W47",
         "summary:week:2026-W48",
@@ -760,8 +762,8 @@ def test_wake_code_mode_clean_load_and_deterministic_token_budget_pruning(tmp_pa
     assert w_pruned["truncated"] == expected_prefix
     assert "已裁剪 (truncated)" in w_pruned["dynamic_text"]
     # Dark postcard ID MUST NEVER appear in truncated list!
-    assert "pc_talk_dark" not in w_pruned["truncated"]
-    assert "pc_talk_dark" not in w_pruned["rendered_text"]
+    assert "pc_night_dark" not in w_pruned["truncated"]
+    assert "pc_night_dark" not in w_pruned["rendered_text"]
 
 
 # ---------------------------------------------------------------------------

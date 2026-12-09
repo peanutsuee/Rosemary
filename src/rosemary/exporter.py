@@ -46,6 +46,8 @@ def _render_document_markdown(
     if doc["diary_date"]:
         lines.append(f"- **Diary Date**: `{doc['diary_date']}`")
     if doc["doc_type"] == "topic":
+        lines.append(f"- **Category**: `{doc['category'] or 'code'}`")
+        lines.append(f"- **Fixed Sensitivity**: `{doc['fixed_sensitivity'] or 'light'}`")
         lines.append(f"- **Status**: `{doc['status']}`")
         if doc["summary_hint"]:
             lines.append(f"- **Summary Hint**: {doc['summary_hint']}")
@@ -132,9 +134,17 @@ def _write_partition(
         if doc_type not in _SUBDIR_BY_DOC_TYPE:
             continue
 
-        # Enforce fixed_sensitivity isolation on boot documents unconditionally.
+        # Strict fixed_sensitivity isolation:
+        # - light/ partition NEVER exports any document with fixed_sensitivity='dark' (neither dark boot nor dark topic).
+        # - dark/ partition skips light boot documents; dark topics export all their non-empty segments into dark/topics/.
+        if partition == "light" and doc["fixed_sensitivity"] == "dark":
+            continue
         if doc_type == "boot" and doc["fixed_sensitivity"] != partition:
             continue
+
+        is_dark_topic_in_dark_partition = (
+            partition == "dark" and doc_type == "topic" and doc["fixed_sensitivity"] == "dark"
+        )
 
         doc_entries = entries_by_doc.get(doc["id"], [])
         filtered_entries: list[tuple[sqlite3.Row, list[dict[str, Any]]]] = []
@@ -147,7 +157,7 @@ def _write_partition(
                 seg
                 for seg in raw_segments
                 if isinstance(seg, dict)
-                and seg.get("sensitivity") == partition
+                and (is_dark_topic_in_dark_partition or seg.get("sensitivity") == partition)
                 and isinstance(seg.get("content"), str)
                 and seg["content"].strip()
             ]

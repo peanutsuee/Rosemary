@@ -607,18 +607,18 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
             assert p_part is not None
             assert "火星" in p_part["content"]
 
-        # 6. Verify wake(talk_light) via HTTP and MCP
+        # 6. Verify wake(day) via HTTP and MCP
         r_wake_light = client.post(
             "/api/v1/wake",
             headers=auth_headers,
-            json={"mode": "talk_light", "now": now_shanghai},
+            json={"mode": "day", "now": now_shanghai},
         )
         assert r_wake_light.status_code == 200
         wake_light = r_wake_light.json()
         wake_light_mcp = await _call_mcp_json(
             mcp,
             "wake",
-            {"mode": "talk_light", "now": now_shanghai},
+            {"mode": "day", "now": now_shanghai},
         )
         assert wake_light["static_text"] == wake_light_mcp["static_text"]
 
@@ -640,7 +640,7 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         for f in wake_light["fine_day_summaries"]:
             assert _ABS_DATE_RE.fullmatch(f["date_display"])
 
-        # Pure-dark days must NOT leave date stamps or any content/counts in talk_light!
+        # Pure-dark days must NOT leave date stamps or any content/counts in day mode!
         assert pure_dark_coarse_day.isoformat() not in rendered_light
         assert format_absolute_date(pure_dark_coarse_day) not in rendered_light
         assert pure_dark_fine_day.isoformat() not in rendered_light
@@ -686,11 +686,11 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         assert old_recall["total"] >= 1
         assert any(hit["diary_date"] == "2026-11-07" for hit in old_recall["results"])
 
-        # 7. Verify wake(talk_dark) sees BOTH light and dark (boot:intimate + pure-dark days + mixed dark)
+        # 7. Verify wake(night) sees BOTH light and dark (boot:intimate + pure-dark days + mixed dark + dark topics)
         wake_dark = client.post(
             "/api/v1/wake",
             headers=auth_headers,
-            json={"mode": "talk_dark", "now": now_shanghai},
+            json={"mode": "night", "now": now_shanghai},
         ).json()
         rendered_dark = wake_dark["rendered_text"]
         assert "DARK_BOOT_SECRET_ALPHA" in rendered_dark
@@ -712,6 +712,8 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         assert wake_code["fine_day_summaries"] == []
         assert wake_code["today_draft"] is None
         boot_slugs_code = [b["slug"] for b in wake_code["boot_docs"]]
+        assert "boot:profile" in boot_slugs_code
+        assert "boot:rules" in boot_slugs_code
         assert "boot:code_rules" in boot_slugs_code
         assert "boot:intimate" not in boot_slugs_code
         topic_slugs_code = [t["slug"] for t in wake_code["topics"]]
@@ -954,7 +956,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         pre_wake = client.post(
             "/api/v1/wake",
             headers=headers,
-            json={"mode": "talk_light", "now": now_str, "lazy_seal": False},
+            json={"mode": "day", "now": now_str, "lazy_seal": False},
         ).json()
         assert token_solo_day in pre_wake["rendered_text"]
         assert token_week_day in pre_wake["rendered_text"]
@@ -982,12 +984,12 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
             )
             assert r_seal.status_code == 200, r_seal.text
 
-        # 1) wake(talk_light) IMMEDIATELY (lazy_seal=False AND lazy_seal=True): zero stale text, zero leakage
+        # 1) wake(day) IMMEDIATELY (lazy_seal=False AND lazy_seal=True): zero stale text, zero leakage
         for lazy_flag in (False, True):
             post_wake_light = client.post(
                 "/api/v1/wake",
                 headers=headers,
-                json={"mode": "talk_light", "now": now_str, "lazy_seal": lazy_flag},
+                json={"mode": "day", "now": now_str, "lazy_seal": lazy_flag},
             ).json()
             rendered = post_wake_light["rendered_text"]
             for secret in (token_solo_day, token_week_day, token_mixed_seal):
@@ -996,7 +998,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
             assert "2026-12-10" not in rendered
             # Remaining light content on mixed day 2026-12-14 is still safely shown!
             assert token_mixed_keep in rendered
-            # Linked auxiliary items were ratcheted -> invisible in talk_light!
+            # Linked auxiliary items were ratcheted -> invisible in day mode!
             assert post_wake_light["bookmarks"] == []
             assert post_wake_light["reminders"] == []
             assert post_wake_light["postcards"] == []
@@ -1227,13 +1229,13 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         assert d_row["derivation_status"] == "failed"
         assert int(d_row["derivation_attempts"]) == 3
 
-    # wake(talk_light) survives failing LLM AND reports ONLY 1 light failure (zero dark failure leak!)
-    wake_light_off = await _call_mcp_json(mcp, "wake", {"mode": "talk_light", "now": t0_str})
+    # wake(day) survives failing LLM AND reports ONLY 1 light failure (zero dark failure leak!)
+    wake_light_off = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": t0_str})
     assert wake_light_off["alerts"]["derivation_failed_count"] == 1
     assert "派生失败 1 条" in wake_light_off["dynamic_text"]
     assert "OFFLINE_DARK_FAILURE_SECRET" not in wake_light_off["rendered_text"]
 
-    wake_dark_off = await _call_mcp_json(mcp, "wake", {"mode": "talk_dark", "now": t0_str})
+    wake_dark_off = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": t0_str})
     assert wake_dark_off["alerts"]["derivation_failed_count"] == 2
 
     # leaf(derivation_status, include_dark=False) also hides the dark failure
@@ -1424,13 +1426,13 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
     )
     assert del_light["purge_after"].startswith("2027-01-15")  # +30d
 
-    # wake(talk_light) trash alert counts ONLY light (1), never dark (2)
-    wake_trash_light = await _call_mcp_json(mcp, "wake", {"mode": "talk_light", "now": del_now})
+    # wake(day) trash alert counts ONLY light (1), never dark (2)
+    wake_trash_light = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": del_now})
     assert wake_trash_light["alerts"]["trash"]["count"] == 1
     assert wake_trash_light["alerts"]["trash"]["earliest_days_remaining"] == 30
     assert "回收站现有 1 条，最早 30 天后清理" in wake_trash_light["dynamic_text"]
 
-    wake_trash_dark = await _call_mcp_json(mcp, "wake", {"mode": "talk_dark", "now": del_now})
+    wake_trash_dark = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": del_now})
     assert wake_trash_dark["alerts"]["trash"]["count"] == 2
 
     # Soft-deleted entry is invisible in recall
@@ -1553,7 +1555,7 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
         wake_overdue = client.post(
             "/api/v1/wake",
             headers=main_headers,
-            json={"mode": "talk_light"},
+            json={"mode": "day"},
         ).json()
         assert wake_overdue["alerts"]["backup"]["overdue"] is True
         expected_warning = "⚠ 已连续 3 天未成功备份，请检查"
@@ -1610,7 +1612,7 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
         wake_cleared = client.post(
             "/api/v1/wake",
             headers=main_headers,
-            json={"mode": "talk_light"},
+            json={"mode": "day"},
         ).json()
         assert wake_cleared["alerts"]["backup"]["overdue"] is False
         assert wake_cleared["alerts"]["backup"]["warning"] is None
@@ -1808,18 +1810,18 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
     assert res_m2["imported"] == 0
     assert res_m2["deduplicated"] == 9
 
-    # 4. Drain worker & verify wake(talk_light / talk_dark / code), recall, and export_markdown
+    # 4. Drain worker & verify wake(day / night / code), recall, and export_markdown
     worker_m = DerivationWorker(svc_m, llm_provider=llm_m, embed_provider=embed_m)
     drained_m = worker_m.drain(max_jobs=100, now=ob_now)
     assert len(drained_m) >= 2
     assert all(item["status"] == "done" for item in drained_m)
 
-    wake_m_light = svc_m.wake(mode="talk_light", now=ob_now)
+    wake_m_light = svc_m.wake(mode="day", now=ob_now)
     assert "手冲咖啡" in wake_m_light["rendered_text"]
     assert "OB_RECENT_LIGHT_ANCHOR" in wake_m_light["rendered_text"]
     for dark_leak in ("OB_E2E_DARK_BOOT_MARKER", "OB_SEALED_SECRET_E2E", "OB_AMBIGUOUS_SECRET_E2E"):
         assert dark_leak not in wake_m_light["rendered_text"]
-    # Sealed-only day 2026-12-08 must NOT leak date stamp into talk_light!
+    # Sealed-only day 2026-12-08 must NOT leak date stamp into day mode!
     assert "2026-12-08" not in wake_m_light["rendered_text"]
 
     # Even AFTER wake(lazy_seal=True), >35d OB diaries STILL have ZERO summary rows!
@@ -1829,7 +1831,7 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
         ).fetchone()[0]
         assert old_summaries_after_wake == 0
 
-    wake_m_dark = svc_m.wake(mode="talk_dark", now=ob_now)
+    wake_m_dark = svc_m.wake(mode="night", now=ob_now)
     assert "OB_E2E_DARK_BOOT_MARKER" in wake_m_dark["rendered_text"]
     assert "OB_SEALED_SECRET_E2E" in wake_m_dark["rendered_text"]
     assert "OB_AMBIGUOUS_SECRET_E2E" in wake_m_dark["rendered_text"]

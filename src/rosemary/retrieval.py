@@ -122,7 +122,7 @@ def _build_common_filters(
 
     if not include_dark:
         clauses.append("p.sensitivity = 'light'")
-        clauses.append("(d.doc_type != 'boot' OR d.fixed_sensitivity = 'light')")
+        clauses.append("(d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')")
 
     if not include_superseded:
         clauses.append("p.superseded_at IS NULL")
@@ -180,7 +180,11 @@ def _fetch_context_window(
         return [], []
 
     if doc_id not in doc_parts_cache:
-        sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
+        sens_clause = (
+            ""
+            if include_dark
+            else "AND p.sensitivity = 'light' AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+        )
         doc_parts_cache[doc_id] = conn.execute(
             f"""
             SELECT
@@ -195,7 +199,9 @@ def _fetch_context_window(
                 e.created_at
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = p.doc_id
             WHERE p.doc_id = ?
+              AND d.deleted_at IS NULL
               AND e.deleted_at IS NULL
               AND p.deleted_at IS NULL
               {sens_clause}

@@ -37,12 +37,14 @@ def create_mcp_server(
         name="wake",
         description=(
             "Read-only startup view with Prompt Cache static-to-dynamic layout. "
-            "Modes: 'talk_light' (default, zero dark leakage), 'talk_dark' (light+dark), "
-            "'code' (clean coding view without daily chatter)."
+            "Modes: 'day' (default, light-only, zero dark leakage), "
+            "'night' (light+dark complete view + boot:intimate + active dark topics), "
+            "'code' (clean coding view with boot:profile + boot:rules + boot:code_rules "
+            "+ active light code topics, without daily chatter)."
         ),
     )
     def wake(
-        mode: Literal["talk_light", "talk_dark", "code"] = "talk_light",
+        mode: Literal["day", "night", "code"] = "day",
         profile: str | None = None,
         channel: str | None = None,
         token_budget: int | None = None,
@@ -73,6 +75,7 @@ def create_mcp_server(
         target_id: str | None = None,
         title: str | None = None,
         summary_hint: str | None = None,
+        category: str | None = None,
         idempotency_key: str | None = None,
         window_id: str | None = None,
         occurred_start: str | None = None,
@@ -89,6 +92,7 @@ def create_mcp_server(
                 target_id=target_id,
                 title=title,
                 summary_hint=summary_hint,
+                category=category,
                 idempotency_key=idempotency_key,
                 window_id=window_id,
                 occurred_start=occurred_start,
@@ -114,6 +118,7 @@ def create_mcp_server(
         doc_id: str | None = None,
         entry_id: str | None = None,
         doc_type: Literal["diary", "topic", "boot"] | None = None,
+        category: str | None = None,
         include_dark: bool = False,
         include_archived: bool = False,
         include_deleted: bool = False,
@@ -126,6 +131,7 @@ def create_mcp_server(
                 doc_id=doc_id,
                 entry_id=entry_id,
                 doc_type=doc_type,
+                category=category,
                 include_dark=include_dark,
                 include_archived=include_archived,
                 include_deleted=include_deleted,
