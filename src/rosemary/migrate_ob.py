@@ -1142,10 +1142,27 @@ def _batch_embed_parts(
     if not model_name or not parts_to_embed:
         return 0, 0
 
+    eligible_parts = list(parts_to_embed)
+    if not service.config.allow_external_dark_derivation:
+        all_ids = [pid for pid, _ in eligible_parts]
+        light_ids: set[str] = set()
+        with service.db.read_conn() as conn:
+            for start in range(0, len(all_ids), 500):
+                chunk_ids = all_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk_ids)
+                for row in conn.execute(
+                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND sensitivity = 'light'",
+                    chunk_ids,
+                ).fetchall():
+                    light_ids.add(row["id"])
+        eligible_parts = [(pid, text) for pid, text in eligible_parts if pid in light_ids]
+        if not eligible_parts:
+            return 0, 0
+
     embedded = 0
     batches = 0
-    for start in range(0, len(parts_to_embed), batch_size):
-        batch = parts_to_embed[start : start + batch_size]
+    for start in range(0, len(eligible_parts), batch_size):
+        batch = eligible_parts[start : start + batch_size]
         vectors = embed_provider.embed_texts([text for _, text in batch])
         if len(vectors) != len(batch):
             raise ValidationError(

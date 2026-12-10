@@ -24,6 +24,10 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
     "embed_api_key": ("ROSEMARY_EMBED_API_KEY", "EMBED_API_KEY"),
     "embed_model": ("ROSEMARY_EMBED_MODEL", "EMBED_MODEL"),
     "sensitive_wordlist_path": ("ROSEMARY_SENSITIVE_WORDLIST_PATH", "SENSITIVE_WORDLIST_PATH"),
+    "allow_external_dark_derivation": (
+        "ROSEMARY_ALLOW_EXTERNAL_DARK_DERIVATION",
+        "ALLOW_EXTERNAL_DARK_DERIVATION",
+    ),
     "trash_retention_days": ("ROSEMARY_TRASH_RETENTION_DAYS", "TRASH_RETENTION_DAYS"),
     "backup_monitor_enabled": ("ROSEMARY_BACKUP_MONITOR_ENABLED", "BACKUP_MONITOR_ENABLED"),
     "backup_alert_hours": ("ROSEMARY_BACKUP_ALERT_HOURS", "BACKUP_ALERT_HOURS"),
@@ -55,6 +59,7 @@ class RosemaryConfig(BaseModel):
     embed_model: str = Field(default="")
 
     sensitive_wordlist_path: Path | None = Field(default=None)
+    allow_external_dark_derivation: bool = Field(default=True)
     trash_retention_days: int = Field(default=30)
 
     # Backup monitoring & optional remote hot-backup endpoint (disabled by default)

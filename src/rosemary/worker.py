@@ -204,6 +204,17 @@ class DerivationWorker:
                 "next_run_at": next_run_str,
             }
 
+        if isinstance(outcome, dict) and outcome.get("stale_discarded") and outcome.get("requeued"):
+            return {
+                "job_id": job_id,
+                "job_type": job_type,
+                "priority": job["priority"],
+                "status": "requeued",
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+                "outcome": outcome,
+            }
+
         with self.service.db.write_tx() as conn:
             conn.execute(
                 """
@@ -270,6 +281,8 @@ class DerivationWorker:
         segments = json.loads(entry["raw_segments_json"])
         context_hint = f"{doc['slug']} ({entry['occurred_start']})"
 
+        allow_ext_dark = bool(self.service.config.allow_external_dark_derivation)
+
         # Compute derived parts OUTSIDE the SQLite write lock.
         derived_specs: list[dict[str, Any]] = []
         for seg in segments:
@@ -294,7 +307,10 @@ class DerivationWorker:
                     }
                 )
             else:
-                if self.llm_provider is not None:
+                if sensitivity == "dark" and not allow_ext_dark:
+                    cleaned_pieces = rule_split_segment(raw_content, context_hint=context_hint) or [raw_content.strip()]
+                    source = "rule_split"
+                elif self.llm_provider is not None:
                     pieces = self.llm_provider.split_segment(raw_content, context_hint=context_hint)
                     cleaned_pieces = [str(p).strip() for p in pieces if isinstance(p, str) and p.strip()]
                     if not cleaned_pieces:
@@ -319,19 +335,30 @@ class DerivationWorker:
                     )
 
         # Compute embeddings outside the write lock if an embedding provider is configured.
-        vectors: list[list[float]] | None = None
+        # When allow_external_dark_derivation is False, never send dark parts to external embeddings.
+        vectors_by_index: dict[int, list[float]] = {}
         embed_model_name: str | None = None
         if (
             derived_specs
             and self.embed_provider is not None
             and getattr(self.embed_provider, "model_name", "").strip()
         ):
-            embed_model_name = self.embed_provider.model_name.strip()
-            vectors = self.embed_provider.embed_texts([spec["content"] for spec in derived_specs])
-            if len(vectors) != len(derived_specs):
-                raise ValueError(
-                    f"Embedding provider returned {len(vectors)} vectors for {len(derived_specs)} parts"
+            eligible_indices = [
+                idx
+                for idx, spec in enumerate(derived_specs)
+                if allow_ext_dark or spec["sensitivity"] == "light"
+            ]
+            if eligible_indices:
+                embed_model_name = self.embed_provider.model_name.strip()
+                embedded_vectors = self.embed_provider.embed_texts(
+                    [derived_specs[idx]["content"] for idx in eligible_indices]
                 )
+                if len(embedded_vectors) != len(eligible_indices):
+                    raise ValueError(
+                        f"Embedding provider returned {len(embedded_vectors)} vectors for {len(eligible_indices)} parts"
+                    )
+                for idx, vec in zip(eligible_indices, embedded_vectors):
+                    vectors_by_index[idx] = vec
 
         # Stale Write Guard inside BEGIN IMMEDIATE: verify version & deleted_at before committing!
         with self.service.db.write_tx() as conn:
@@ -395,8 +422,8 @@ class DerivationWorker:
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part_id, tokens),
                 )
-                if vectors is not None and embed_model_name is not None:
-                    vec = vectors[part_index]
+                if embed_model_name is not None and part_index in vectors_by_index:
+                    vec = vectors_by_index[part_index]
                     conn.execute(
                         """
                         INSERT INTO part_embeddings (part_id, model_name, dim, vector)
@@ -438,6 +465,8 @@ class DerivationWorker:
         today_str = compute_diary_date(now_str, self.service.config.user_tz, self.service.config.day_cutoff)
         today_date = date.fromisoformat(today_str)
 
+        allow_ext_dark = bool(self.service.config.allow_external_dark_derivation)
+
         if granularity == "day":
             target_status = "draft" if period_key >= today_str else "sealed"
             return generate_day_summary(
@@ -448,6 +477,7 @@ class DerivationWorker:
                 now_str=now_str,
                 status=target_status,
                 user_tz=self.service.config.user_tz,
+                allow_external_dark_derivation=allow_ext_dark,
             )
         if granularity == "week":
             return generate_week_summary(
@@ -459,5 +489,6 @@ class DerivationWorker:
                 current_business_date=today_date,
                 auto_seal_days=True,
                 user_tz=self.service.config.user_tz,
+                allow_external_dark_derivation=allow_ext_dark,
             )
         raise ValueError(f"Unsupported summary granularity: {granularity!r}")

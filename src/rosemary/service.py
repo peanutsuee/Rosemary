@@ -1020,6 +1020,7 @@ class RosemaryService:
         summary_hint: str | None = None,
         category: str | None = None,
         idempotency_key: str | None = None,
+        allow_duplicate: bool = False,
         window_id: str | None = None,
         occurred_start: str | datetime | None = None,
         occurred_end: str | datetime | None = None,
@@ -1127,6 +1128,7 @@ class RosemaryService:
                         "created_at": existing_idem["created_at"],
                         "has_dark": bool(existing_idem["has_dark"]),
                         "deduplicated": True,
+                        "dedup_reason": "idempotency_key",
                         "auto_upgraded_segments": [],
                         "reactivated": False,
                     }
@@ -1150,37 +1152,39 @@ class RosemaryService:
                     )
 
                 # Layer-2 dedup: 5-minute window fingerprint match on non-deleted entry
-                recent = conn.execute(
-                    """
-                    SELECT * FROM entries
-                    WHERE doc_id = ? AND content_sha256 = ? AND deleted_at IS NULL
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    (doc["id"], content_sha256),
-                ).fetchone()
-                if recent is not None:
-                    recent_dt = parse_iso(recent["created_at"], default_tz=self.config.user_tz)
-                    delta_sec = (server_now_dt - recent_dt).total_seconds()
-                    if 0 <= delta_sec <= _DEDUP_WINDOW_SECONDS:
-                        return {
-                            "entry_id": recent["id"],
-                            "doc_id": recent["doc_id"],
-                            "doc_slug": doc["slug"],
-                            "doc_type": doc["doc_type"],
-                            "diary_date": doc["diary_date"],
-                            "seq": recent["seq"],
-                            "version": recent["version"],
-                            "occurred_start": recent["occurred_start"],
-                            "occurred_end": recent["occurred_end"],
-                            "recorded_tz": recent["recorded_tz"],
-                            "occurred_display": f"{recent['occurred_start']} ({recent['recorded_tz']})",
-                            "created_at": recent["created_at"],
-                            "has_dark": bool(recent["has_dark"]),
-                            "deduplicated": True,
-                            "auto_upgraded_segments": [],
-                            "reactivated": False,
-                        }
+                if not allow_duplicate:
+                    recent = conn.execute(
+                        """
+                        SELECT * FROM entries
+                        WHERE doc_id = ? AND content_sha256 = ? AND deleted_at IS NULL
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (doc["id"], content_sha256),
+                    ).fetchone()
+                    if recent is not None:
+                        recent_dt = parse_iso(recent["created_at"], default_tz=self.config.user_tz)
+                        delta_sec = (server_now_dt - recent_dt).total_seconds()
+                        if 0 <= delta_sec <= _DEDUP_WINDOW_SECONDS:
+                            return {
+                                "entry_id": recent["id"],
+                                "doc_id": recent["doc_id"],
+                                "doc_slug": doc["slug"],
+                                "doc_type": doc["doc_type"],
+                                "diary_date": doc["diary_date"],
+                                "seq": recent["seq"],
+                                "version": recent["version"],
+                                "occurred_start": recent["occurred_start"],
+                                "occurred_end": recent["occurred_end"],
+                                "recorded_tz": recent["recorded_tz"],
+                                "occurred_display": f"{recent['occurred_start']} ({recent['recorded_tz']})",
+                                "created_at": recent["created_at"],
+                                "has_dark": bool(recent["has_dark"]),
+                                "deduplicated": True,
+                                "dedup_reason": "recent_window",
+                                "auto_upgraded_segments": [],
+                                "reactivated": False,
+                            }
 
                 # Topic auto-reactivation
                 if target_type == "topic" and doc["status"] == "archived":
@@ -1423,6 +1427,7 @@ class RosemaryService:
             "created_at": server_now,
             "has_dark": bool(has_dark),
             "deduplicated": False,
+            "dedup_reason": None,
             "auto_upgraded_segments": auto_upgraded_segments,
             "reactivated": reactivated,
             "part_ids": part_ids,

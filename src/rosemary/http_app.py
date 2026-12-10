@@ -73,6 +73,7 @@ class InkRequest(BaseModel):
     summary_hint: str | None = None
     category: str | None = None
     idempotency_key: str | None = None
+    allow_duplicate: bool = False
     window_id: str | None = None
     occurred_start: str | None = None
     occurred_end: str | None = None
@@ -459,6 +460,7 @@ def create_app(
             summary_hint=payload.summary_hint,
             category=payload.category,
             idempotency_key=payload.idempotency_key,
+            allow_duplicate=payload.allow_duplicate,
             window_id=payload.window_id,
             occurred_start=payload.occurred_start,
             occurred_end=payload.occurred_end,

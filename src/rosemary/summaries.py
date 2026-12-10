@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -286,74 +287,42 @@ def _upsert_summary(
     }
 
 
-def generate_day_summary(
-    db: Database,
+def _fetch_day_summary_source(
+    conn: sqlite3.Connection,
     *,
-    diary_date: str | date,
+    day_str: str,
     track: str,
-    llm_provider: LLMProvider | None = None,
-    now_str: str | None = None,
-    status: str = "sealed",
-    user_tz: str = "Asia/Shanghai",
-) -> dict[str, Any]:
-    """Generate and persist a single-day summary on an independent track ('light' or 'full').
-
-    - Automatically triggers Map-Reduce when total raw text > 10,000 chars.
-    - Enforces length caps: fine_text <= 500, coarse_text <= 180.
-    - Preserves all keep_longer=1 anchors in key_points.
-    - Zero-part days are sealed with zero-trace NULL texts and entry_count=0.
-    """
-    if track not in _VALID_TRACKS:
-        raise ValidationError(f"Invalid track {track!r}; expected 'light' or 'full'", code="invalid_track")
-    if status not in ("draft", "sealed"):
-        raise ValidationError(f"Invalid target summary status {status!r}", code="invalid_status")
-
-    day_str = _coerce_date(diary_date).isoformat()
-    ts = now_str or now_iso(user_tz)
+) -> tuple[list[sqlite3.Row], int, list[dict[str, Any]], list[str], str | None]:
+    """Read current active parts for `(day_str, track)` and compute deterministic source_hash."""
     sens_clause = "AND p.sensitivity = 'light'" if track == "light" else ""
-
-    with db.read_conn() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT
-                p.id AS part_id,
-                p.entry_id,
-                p.content,
-                p.sensitivity,
-                p.keep_longer,
-                p.is_playful,
-                e.seq,
-                e.occurred_start,
-                e.recorded_tz
-            FROM parts p
-            JOIN entries e ON e.id = p.entry_id
-            JOIN documents d ON d.id = e.doc_id
-            WHERE d.doc_type = 'diary'
-              AND d.diary_date = ?
-              AND d.deleted_at IS NULL
-              AND e.deleted_at IS NULL
-              AND p.deleted_at IS NULL
-              {sens_clause}
-            ORDER BY e.seq ASC, p.part_index ASC, p.id ASC
-            """,
-            (day_str,),
-        ).fetchall()
+    rows = conn.execute(
+        f"""
+        SELECT
+            p.id AS part_id,
+            p.entry_id,
+            p.content,
+            p.sensitivity,
+            p.keep_longer,
+            p.is_playful,
+            e.seq,
+            e.occurred_start,
+            e.recorded_tz
+        FROM parts p
+        JOIN entries e ON e.id = p.entry_id
+        JOIN documents d ON d.id = e.doc_id
+        WHERE d.doc_type = 'diary'
+          AND d.diary_date = ?
+          AND d.deleted_at IS NULL
+          AND e.deleted_at IS NULL
+          AND p.deleted_at IS NULL
+          {sens_clause}
+        ORDER BY e.seq ASC, p.part_index ASC, p.id ASC
+        """,
+        (day_str,),
+    ).fetchall()
 
     if not rows:
-        with db.write_tx() as conn:
-            return _upsert_summary(
-                conn,
-                granularity="day",
-                period_key=day_str,
-                track=track,
-                fine_text=None,
-                coarse_text=None,
-                key_points=[],
-                status=status,
-                source_hash=None,
-                entry_count=0,
-                now_str=ts,
-            )
+        return [], 0, [], [], None
 
     entry_count = len({r["entry_id"] for r in rows})
     records: list[dict[str, Any]] = []
@@ -382,9 +351,220 @@ def generate_day_summary(
             }
         )
 
-    entries_text = "\n".join(rec["line"] for rec in records)
     source_hash = _hash_payload({"granularity": "day", "date": day_str, "track": track, "parts": hash_inputs})
-    provider: LLMProvider = llm_provider if llm_provider is not None else RuleBasedLLMProvider()
+    return list(rows), entry_count, records, keep_longer_items, source_hash
+
+
+def _fetch_week_summary_source(
+    conn: sqlite3.Connection,
+    *,
+    week_key: str,
+    day_keys: list[str],
+    track: str,
+) -> tuple[list[dict[str, Any]], list[str], int, str | None]:
+    """Read strictly sealed day summaries for `(week_key, track)` and compute source_hash.
+
+    ARCHITECTURAL INVARIANT: Never queries `entries` or `parts`.
+    """
+    placeholders = ",".join("?" for _ in day_keys)
+    sealed_day_rows = conn.execute(
+        f"""
+        SELECT period_key, coarse_text, key_points_json, entry_count, source_hash
+        FROM summaries
+        WHERE granularity = 'day'
+          AND track = ?
+          AND status = 'sealed'
+          AND period_key IN ({placeholders})
+        ORDER BY period_key ASC
+        """,
+        [track, *day_keys],
+    ).fetchall()
+
+    daily_coarses: list[dict[str, Any]] = []
+    all_keep_points: list[str] = []
+    total_entry_count = 0
+    hash_inputs: list[dict[str, Any]] = []
+
+    for r in sealed_day_rows:
+        e_cnt = int(r["entry_count"])
+        c_text = (r["coarse_text"] or "").strip()
+        try:
+            kps = json.loads(r["key_points_json"]) if r["key_points_json"] else []
+        except json.JSONDecodeError:
+            kps = []
+        kps_clean = [str(kp).strip() for kp in kps if isinstance(kp, str) and kp.strip()]
+
+        total_entry_count += e_cnt
+        if e_cnt > 0 and (c_text or kps_clean):
+            daily_coarses.append(
+                {
+                    "date": r["period_key"],
+                    "coarse_text": c_text,
+                    "key_points": kps_clean,
+                }
+            )
+            all_keep_points.extend(kps_clean)
+            hash_inputs.append(
+                {
+                    "date": r["period_key"],
+                    "coarse_text": c_text,
+                    "key_points": kps_clean,
+                    "source_hash": r["source_hash"],
+                }
+            )
+
+    if total_entry_count == 0 or not daily_coarses:
+        return [], [], 0, None
+
+    source_hash = _hash_payload({"granularity": "week", "week_key": week_key, "track": track, "days": hash_inputs})
+    return daily_coarses, all_keep_points, total_entry_count, source_hash
+
+
+def _discard_stale_and_requeue(
+    conn: sqlite3.Connection,
+    *,
+    granularity: str,
+    period_key: str,
+    track: str,
+    current_entry_count: int,
+    now_str: str,
+) -> None:
+    """Atomically wipe stale summary text to dirty and requeue refresh_summary inside BEGIN IMMEDIATE."""
+    conn.execute(
+        """
+        INSERT INTO summaries (
+            granularity, period_key, track, fine_text, coarse_text,
+            key_points_json, status, source_hash, entry_count, updated_at
+        )
+        VALUES (?, ?, ?, NULL, NULL, NULL, 'dirty', NULL, ?, ?)
+        ON CONFLICT(granularity, period_key, track) DO UPDATE SET
+            fine_text       = NULL,
+            coarse_text     = NULL,
+            key_points_json = NULL,
+            status          = 'dirty',
+            source_hash     = NULL,
+            entry_count     = excluded.entry_count,
+            updated_at      = excluded.updated_at
+        """,
+        (granularity, period_key, track, current_entry_count, now_str),
+    )
+    dedup_key = f"refresh_summary:{granularity}:{period_key}:{track}"
+    payload_json = json.dumps(
+        {
+            "granularity": granularity,
+            "period_key": period_key,
+            "track": track,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    job_id = f"job_{uuid.uuid4().hex[:16]}"
+    conn.execute(
+        """
+        INSERT INTO jobs (
+            id, job_type, dedup_key, payload_json, priority,
+            status, attempts, max_attempts, next_run_at, last_error,
+            created_at, updated_at
+        )
+        VALUES (?, 'refresh_summary', ?, ?, 1, 'pending', 0, 3, ?, NULL, ?, ?)
+        ON CONFLICT(dedup_key) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            priority     = MIN(jobs.priority, excluded.priority),
+            status       = 'pending',
+            attempts     = 0,
+            last_error   = NULL,
+            next_run_at  = excluded.next_run_at,
+            updated_at   = excluded.updated_at
+        """,
+        (job_id, dedup_key, payload_json, now_str, now_str, now_str),
+    )
+
+
+def generate_day_summary(
+    db: Database,
+    *,
+    diary_date: str | date,
+    track: str,
+    llm_provider: LLMProvider | None = None,
+    now_str: str | None = None,
+    status: str = "sealed",
+    user_tz: str = "Asia/Shanghai",
+    allow_external_dark_derivation: bool = True,
+) -> dict[str, Any]:
+    """Generate and persist a single-day summary on an independent track ('light' or 'full').
+
+    - Automatically triggers Map-Reduce when total raw text > 10,000 chars.
+    - Enforces length caps: fine_text <= 500, coarse_text <= 180.
+    - Preserves all keep_longer=1 anchors in key_points.
+    - Re-verifies `source_hash` inside BEGIN IMMEDIATE before committing; discards stale
+      computations, wipes to dirty, and re-enqueues `refresh_summary` on any mismatch.
+    - Respects `allow_external_dark_derivation`: forces local `RuleBasedLLMProvider` on `full`
+      track when disabled.
+    """
+    if track not in _VALID_TRACKS:
+        raise ValidationError(f"Invalid track {track!r}; expected 'light' or 'full'", code="invalid_track")
+    if status not in ("draft", "sealed"):
+        raise ValidationError(f"Invalid target summary status {status!r}", code="invalid_status")
+
+    day_str = _coerce_date(diary_date).isoformat()
+    ts = now_str or now_iso(user_tz)
+
+    with db.read_conn() as conn:
+        rows, entry_count, records, keep_longer_items, initial_source_hash = _fetch_day_summary_source(
+            conn,
+            day_str=day_str,
+            track=track,
+        )
+
+    if not rows:
+        with db.write_tx() as conn:
+            _, current_entry_count, _, _, current_source_hash = _fetch_day_summary_source(
+                conn,
+                day_str=day_str,
+                track=track,
+            )
+            if current_source_hash != initial_source_hash:
+                _discard_stale_and_requeue(
+                    conn,
+                    granularity="day",
+                    period_key=day_str,
+                    track=track,
+                    current_entry_count=current_entry_count,
+                    now_str=ts,
+                )
+                return {
+                    "granularity": "day",
+                    "period_key": day_str,
+                    "track": track,
+                    "status": "dirty",
+                    "stale_discarded": True,
+                    "requeued": True,
+                    "expected_source_hash": initial_source_hash,
+                    "actual_source_hash": current_source_hash,
+                    "entry_count": current_entry_count,
+                    "updated_at": ts,
+                }
+            result = _upsert_summary(
+                conn,
+                granularity="day",
+                period_key=day_str,
+                track=track,
+                fine_text=None,
+                coarse_text=None,
+                key_points=[],
+                status=status,
+                source_hash=None,
+                entry_count=0,
+                now_str=ts,
+            )
+            result["stale_discarded"] = False
+            return result
+
+    entries_text = "\n".join(rec["line"] for rec in records)
+    if track == "full" and not allow_external_dark_derivation:
+        provider: LLMProvider = RuleBasedLLMProvider()
+    else:
+        provider = llm_provider if llm_provider is not None else RuleBasedLLMProvider()
 
     used_map_reduce = len(entries_text) > MAP_REDUCE_CHAR_THRESHOLD
     if used_map_reduce:
@@ -412,6 +592,33 @@ def generate_day_summary(
     key_points = _preserve_keep_longer_points(raw_summary.get("key_points") or [], keep_longer_items)
 
     with db.write_tx() as conn:
+        _, current_entry_count, _, _, current_source_hash = _fetch_day_summary_source(
+            conn,
+            day_str=day_str,
+            track=track,
+        )
+        if current_source_hash != initial_source_hash:
+            _discard_stale_and_requeue(
+                conn,
+                granularity="day",
+                period_key=day_str,
+                track=track,
+                current_entry_count=current_entry_count,
+                now_str=ts,
+            )
+            return {
+                "granularity": "day",
+                "period_key": day_str,
+                "track": track,
+                "status": "dirty",
+                "stale_discarded": True,
+                "requeued": True,
+                "expected_source_hash": initial_source_hash,
+                "actual_source_hash": current_source_hash,
+                "entry_count": current_entry_count,
+                "updated_at": ts,
+            }
+
         result = _upsert_summary(
             conn,
             granularity="day",
@@ -421,11 +628,12 @@ def generate_day_summary(
             coarse_text=coarse_text,
             key_points=key_points,
             status=status,
-            source_hash=source_hash,
+            source_hash=initial_source_hash,
             entry_count=entry_count,
             now_str=ts,
         )
     result["used_map_reduce"] = used_map_reduce
+    result["stale_discarded"] = False
     return result
 
 
@@ -439,13 +647,15 @@ def generate_week_summary(
     current_business_date: date | str | None = None,
     auto_seal_days: bool = True,
     user_tz: str = "Asia/Shanghai",
+    allow_external_dark_derivation: bool = True,
 ) -> dict[str, Any]:
     """Generate and seal a natural-week summary strictly from the 7 days' sealed summaries.
 
     ARCHITECTURAL INVARIANT:
     Never queries raw `entries` or `parts` when rolling up a week!
     Reads ONLY sealed `summaries` rows (`granularity='day'`, `status='sealed'`)
-    for that week's 7 days (auto-sealing overdue days first only when requested and unsealed).
+    for that week's 7 days (auto-sealing overdue days first only when requested and unsealed),
+    and re-verifies `source_hash` inside BEGIN IMMEDIATE before committing.
     """
     if track not in _VALID_TRACKS:
         raise ValidationError(f"Invalid track {track!r}; expected 'light' or 'full'", code="invalid_track")
@@ -483,60 +693,48 @@ def generate_week_summary(
                     now_str=ts,
                     status="sealed",
                     user_tz=user_tz,
+                    allow_external_dark_derivation=allow_external_dark_derivation,
                 )
 
     # STRICT READ: ONLY `summaries` table (NEVER `entries` or `parts`).
-    placeholders = ",".join("?" for _ in day_keys)
     with db.read_conn() as conn:
-        sealed_day_rows = conn.execute(
-            f"""
-            SELECT period_key, coarse_text, key_points_json, entry_count, source_hash
-            FROM summaries
-            WHERE granularity = 'day'
-              AND track = ?
-              AND status = 'sealed'
-              AND period_key IN ({placeholders})
-            ORDER BY period_key ASC
-            """,
-            [track, *day_keys],
-        ).fetchall()
-
-    daily_coarses: list[dict[str, Any]] = []
-    all_keep_points: list[str] = []
-    total_entry_count = 0
-    hash_inputs: list[dict[str, Any]] = []
-
-    for r in sealed_day_rows:
-        e_cnt = int(r["entry_count"])
-        c_text = (r["coarse_text"] or "").strip()
-        try:
-            kps = json.loads(r["key_points_json"]) if r["key_points_json"] else []
-        except json.JSONDecodeError:
-            kps = []
-        kps_clean = [str(kp).strip() for kp in kps if isinstance(kp, str) and kp.strip()]
-
-        total_entry_count += e_cnt
-        if e_cnt > 0 and (c_text or kps_clean):
-            daily_coarses.append(
-                {
-                    "date": r["period_key"],
-                    "coarse_text": c_text,
-                    "key_points": kps_clean,
-                }
-            )
-            all_keep_points.extend(kps_clean)
-            hash_inputs.append(
-                {
-                    "date": r["period_key"],
-                    "coarse_text": c_text,
-                    "key_points": kps_clean,
-                    "source_hash": r["source_hash"],
-                }
-            )
+        daily_coarses, all_keep_points, total_entry_count, initial_source_hash = _fetch_week_summary_source(
+            conn,
+            week_key=week_key,
+            day_keys=day_keys,
+            track=track,
+        )
 
     if total_entry_count == 0 or not daily_coarses:
         with db.write_tx() as conn:
-            return _upsert_summary(
+            _, _, current_entry_count, current_source_hash = _fetch_week_summary_source(
+                conn,
+                week_key=week_key,
+                day_keys=day_keys,
+                track=track,
+            )
+            if current_source_hash != initial_source_hash:
+                _discard_stale_and_requeue(
+                    conn,
+                    granularity="week",
+                    period_key=week_key,
+                    track=track,
+                    current_entry_count=current_entry_count,
+                    now_str=ts,
+                )
+                return {
+                    "granularity": "week",
+                    "period_key": week_key,
+                    "track": track,
+                    "status": "dirty",
+                    "stale_discarded": True,
+                    "requeued": True,
+                    "expected_source_hash": initial_source_hash,
+                    "actual_source_hash": current_source_hash,
+                    "entry_count": current_entry_count,
+                    "updated_at": ts,
+                }
+            result = _upsert_summary(
                 conn,
                 granularity="week",
                 period_key=week_key,
@@ -549,9 +747,13 @@ def generate_week_summary(
                 entry_count=0,
                 now_str=ts,
             )
+            result["stale_discarded"] = False
+            return result
 
-    source_hash = _hash_payload({"granularity": "week", "week_key": week_key, "track": track, "days": hash_inputs})
-    provider: LLMProvider = llm_provider if llm_provider is not None else RuleBasedLLMProvider()
+    if track == "full" and not allow_external_dark_derivation:
+        provider: LLMProvider = RuleBasedLLMProvider()
+    else:
+        provider = llm_provider if llm_provider is not None else RuleBasedLLMProvider()
 
     raw_week = provider.summarize_week(
         daily_coarses,
@@ -563,7 +765,35 @@ def generate_week_summary(
     key_points = _preserve_keep_longer_points(raw_week.get("key_points") or [], all_keep_points)
 
     with db.write_tx() as conn:
-        return _upsert_summary(
+        _, _, current_entry_count, current_source_hash = _fetch_week_summary_source(
+            conn,
+            week_key=week_key,
+            day_keys=day_keys,
+            track=track,
+        )
+        if current_source_hash != initial_source_hash:
+            _discard_stale_and_requeue(
+                conn,
+                granularity="week",
+                period_key=week_key,
+                track=track,
+                current_entry_count=current_entry_count,
+                now_str=ts,
+            )
+            return {
+                "granularity": "week",
+                "period_key": week_key,
+                "track": track,
+                "status": "dirty",
+                "stale_discarded": True,
+                "requeued": True,
+                "expected_source_hash": initial_source_hash,
+                "actual_source_hash": current_source_hash,
+                "entry_count": current_entry_count,
+                "updated_at": ts,
+            }
+
+        result = _upsert_summary(
             conn,
             granularity="week",
             period_key=week_key,
@@ -572,10 +802,12 @@ def generate_week_summary(
             coarse_text=coarse_text,
             key_points=key_points,
             status="sealed",
-            source_hash=source_hash,
+            source_hash=initial_source_hash,
             entry_count=total_entry_count,
             now_str=ts,
         )
+    result["stale_discarded"] = False
+    return result
 
 
 def seal_overdue_summaries(
@@ -649,7 +881,7 @@ def seal_overdue_summaries(
                 continue
             if cur_status == "dirty" and not include_dirty:
                 continue
-            generate_day_summary(
+            day_res = generate_day_summary(
                 db,
                 diary_date=day_str,
                 track=track,
@@ -657,10 +889,12 @@ def seal_overdue_summaries(
                 now_str=ts,
                 status="sealed",
                 user_tz=config.user_tz,
+                allow_external_dark_derivation=config.allow_external_dark_derivation,
             )
-            sealed_days.append((day_str, track))
-            days_updated_for_weeks.add(iso_week_key(day_str))
-            existing_status[("day", day_str, track)] = "sealed"
+            if not day_res.get("stale_discarded"):
+                sealed_days.append((day_str, track))
+                days_updated_for_weeks.add(iso_week_key(day_str))
+                existing_status[("day", day_str, track)] = "sealed"
 
         # Seal the 3 completed past natural weeks in the wake window (plus any dirty past weeks)
         target_weeks: list[str] = [w.week_key for w in windows.weeks]
@@ -680,7 +914,7 @@ def seal_overdue_summaries(
                 continue
             if cur_status == "dirty" and not include_dirty:
                 continue
-            generate_week_summary(
+            week_res = generate_week_summary(
                 db,
                 week_key=wk,
                 track=track,
@@ -689,8 +923,11 @@ def seal_overdue_summaries(
                 current_business_date=today_date,
                 auto_seal_days=True,
                 user_tz=config.user_tz,
+                allow_external_dark_derivation=config.allow_external_dark_derivation,
             )
-            sealed_weeks.append((wk, track))
+            if not week_res.get("stale_discarded"):
+                sealed_weeks.append((wk, track))
+                existing_status[("week", wk, track)] = "sealed"
 
     return {
         "current_business_date": today_str,

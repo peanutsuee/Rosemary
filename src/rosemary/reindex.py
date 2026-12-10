@@ -34,9 +34,12 @@ def reindex_embeddings(
         raise ValidationError("embed_provider must expose a non-empty model_name", code="invalid_embed_model")
     model_name = model_name.strip()
 
+    allow_ext_dark = bool(service.config.allow_external_dark_derivation)
+    sens_clause = "" if allow_ext_dark else "AND p.sensitivity = 'light'"
+
     with service.db.read_conn() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT p.id AS part_id, p.content
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
@@ -44,6 +47,7 @@ def reindex_embeddings(
             WHERE p.deleted_at IS NULL
               AND e.deleted_at IS NULL
               AND d.deleted_at IS NULL
+              {sens_clause}
             ORDER BY p.created_at ASC, p.id ASC
             """
         ).fetchall()
@@ -74,11 +78,12 @@ def reindex_embeddings(
         batch_ids = [pid for pid, _ in batch]
         placeholders = ",".join("?" for _ in batch_ids)
 
+        active_sens_clause = "" if allow_ext_dark else "AND sensitivity = 'light'"
         with service.db.write_tx() as conn:
             still_active = {
                 row["id"]
                 for row in conn.execute(
-                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND deleted_at IS NULL {active_sens_clause}",
                     batch_ids,
                 ).fetchall()
             }
