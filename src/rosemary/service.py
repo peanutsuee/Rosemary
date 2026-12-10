@@ -1,11 +1,13 @@
-"""Core domain service layer for Rosemary (wake, ink, leaf, recall, mend, backup, trash & purge)."""
+"""Core domain service layer for Rosemary (wake, ink, leaf, recall, mend, bookmark, remind, postcard, backup, trash & purge)."""
 
 from __future__ import annotations
 
+import calendar
 import copy
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import uuid
 from collections import deque
@@ -54,6 +56,13 @@ _VALID_MEND_ACTIONS = frozenset(
         "retry_derivation",
     }
 )
+_VALID_BOOKMARK_ACTIONS = frozenset({"list", "upsert", "append_log", "close"})
+_VALID_BOOKMARK_KINDS = frozenset({"since", "countdown", "ongoing"})
+_VALID_BOOKMARK_SCOPES = frozenset({"global", "talk", "code"})
+_VALID_REMIND_ACTIONS = frozenset({"list", "upsert", "complete", "snooze", "delete"})
+_VALID_RECURRENCES = frozenset({"daily", "weekly", "monthly", "yearly", "every_n_days"})
+_VALID_POSTCARD_ACTIONS = frozenset({"write", "list", "archive"})
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _NORMAL_REVISION_LIMIT = 5
 _BOOT_MIN_REVISIONS = 30
@@ -148,26 +157,77 @@ class RosemaryService:
         return cleaned
 
     @staticmethod
-    def _upgrade_topic_dark_if_needed(
+    def _merge_ratcheted(target: dict[str, list[str]], addition: dict[str, list[str]]) -> None:
+        for key in ("bookmarks", "reminders", "postcards", "conflicts", "parts"):
+            bucket = target.setdefault(key, [])
+            for item_id in addition.get(key, ()):
+                if item_id not in bucket:
+                    bucket.append(item_id)
+
+    def _ratchet_topic_entries_dark(
+        self,
         conn: sqlite3.Connection,
         *,
-        doc: sqlite3.Row,
+        doc_id: str,
         now_str: str,
-    ) -> bool:
-        """One-way ratchet: atomically upgrade a topic document to fixed_sensitivity='dark'."""
-        if doc["doc_type"] != "topic":
-            return False
-        if doc["fixed_sensitivity"] == "dark":
-            return False
+    ) -> dict[str, list[str]]:
+        """Ratchet all auxiliary items linked to any entry of a topic transitioning to dark."""
+        combined: dict[str, list[str]] = {
+            "bookmarks": [],
+            "reminders": [],
+            "postcards": [],
+            "conflicts": [],
+            "parts": [],
+        }
+        entry_rows = conn.execute("SELECT id FROM entries WHERE doc_id = ?", (doc_id,)).fetchall()
+        for entry_row in entry_rows:
+            eid = entry_row["id"]
+            part_ids = [
+                r["id"]
+                for r in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (eid,)).fetchall()
+            ]
+            sub = self._ratchet_sensitivity_dark(
+                conn,
+                entry_id=eid,
+                affected_part_ids=part_ids,
+                now_str=now_str,
+            )
+            self._merge_ratcheted(combined, sub)
+        return combined
+
+    def _upgrade_topic_dark_if_needed(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        doc: sqlite3.Row | None = None,
+        doc_id: str | None = None,
+        now_str: str,
+    ) -> dict[str, list[str]] | None:
+        """One-way ratchet: atomically upgrade a topic document to fixed_sensitivity='dark'
+        and ratchet all existing entries of that topic via _ratchet_sensitivity_dark.
+        """
+        if doc is not None:
+            if doc["doc_type"] != "topic":
+                return None
+            if doc["fixed_sensitivity"] == "dark":
+                return None
+            target_doc_id = doc["id"]
+        elif doc_id is not None:
+            target_doc_id = doc_id
+        else:
+            return None
+
         cur = conn.execute(
             """
             UPDATE documents
             SET fixed_sensitivity = 'dark', updated_at = ?
-            WHERE id = ? AND COALESCE(fixed_sensitivity, 'light') != 'dark'
+            WHERE id = ? AND doc_type = 'topic' AND COALESCE(fixed_sensitivity, 'light') != 'dark'
             """,
-            (now_str, doc["id"]),
+            (now_str, target_doc_id),
         )
-        return cur.rowcount > 0
+        if cur.rowcount <= 0:
+            return None
+        return self._ratchet_topic_entries_dark(conn, doc_id=target_doc_id, now_str=now_str)
 
     @staticmethod
     def _normalize_slug(doc_type: str, target_id: str | None) -> str:
@@ -1146,10 +1206,7 @@ class RosemaryService:
                 doc_fixed_sens = doc["fixed_sensitivity"]
                 if target_type == "topic":
                     if doc_fixed_sens != "dark" and fixed_sensitivity == "dark":
-                        conn.execute(
-                            "UPDATE documents SET fixed_sensitivity = 'dark', updated_at = ? WHERE id = ?",
-                            (server_now, doc_id),
-                        )
+                        self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=server_now)
                         doc_fixed_sens = "dark"
                     elif doc_fixed_sens is None:
                         conn.execute(
@@ -1228,10 +1285,7 @@ class RosemaryService:
 
             # One-way topic sensitivity ratchet: any dark/auto-upgraded segment upgrades topic to dark atomically.
             if target_type == "topic" and has_dark and doc_fixed_sens != "dark":
-                conn.execute(
-                    "UPDATE documents SET fixed_sensitivity = 'dark', updated_at = ? WHERE id = ?",
-                    (server_now, doc_id),
-                )
+                self._upgrade_topic_dark_if_needed(conn, doc_id=doc_id, now_str=server_now)
                 doc_fixed_sens = "dark"
 
             # 4. Allocate seq atomically inside BEGIN IMMEDIATE & persist entry + initial revision
@@ -1614,7 +1668,9 @@ class RosemaryService:
                 now_str=now_str,
             )
             if doc["doc_type"] == "topic" and new_has_dark:
-                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                if topic_ratcheted:
+                    self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -1795,7 +1851,9 @@ class RosemaryService:
                 now_str=now_str,
             )
             if doc["doc_type"] == "topic" and new_has_dark:
-                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                if topic_ratcheted:
+                    self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -1981,7 +2039,9 @@ class RosemaryService:
                 now_str=now_str,
             )
             if doc["doc_type"] == "topic" and restored_has_dark:
-                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                if topic_ratcheted:
+                    self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if doc["doc_type"] == "diary" and doc["diary_date"]:
@@ -2144,10 +2204,6 @@ class RosemaryService:
                 f"UPDATE parts SET sensitivity = ? WHERE entry_id = ? AND seg_id IN ({placeholders})",
                 [sensitivity, entry_id, *target_seg_ids],
             )
-            if doc["doc_type"] == "topic" and (sensitivity == "dark" or new_has_dark):
-                self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
-            conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
-
             ratcheted: dict[str, list[str]] = {
                 "bookmarks": [],
                 "reminders": [],
@@ -2155,6 +2211,11 @@ class RosemaryService:
                 "conflicts": [],
                 "parts": [],
             }
+            if doc["doc_type"] == "topic" and (sensitivity == "dark" or new_has_dark):
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                if topic_ratcheted:
+                    self._merge_ratcheted(ratcheted, topic_ratcheted)
+            conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if sensitivity == "dark":
                 # ZERO-WINDOW ATOMIC SEAL + ONE-WAY RATCHET in ONE BEGIN IMMEDIATE transaction.
@@ -2171,12 +2232,13 @@ class RosemaryService:
                         now_str=now_str,
                     )
 
-                ratcheted = self._ratchet_sensitivity_dark(
+                entry_ratcheted = self._ratchet_sensitivity_dark(
                     conn,
                     entry_id=entry_id,
                     affected_part_ids=affected_part_ids,
                     now_str=now_str,
                 )
+                self._merge_ratcheted(ratcheted, entry_ratcheted)
             else:
                 # Declassification (dark -> light): NEVER auto-declassify linked items!
                 if doc["doc_type"] == "diary" and doc["diary_date"] and changed_to_light_seg_ids:
@@ -3152,7 +3214,7 @@ class RosemaryService:
         track = "full" if include_dark else "light"
         effective_profile = profile.strip() if isinstance(profile, str) and profile.strip() else mode
         effective_channel = (
-            channel.strip()
+            channel.strip().lower()
             if isinstance(channel, str) and channel.strip()
             else ("code" if mode == "code" else "talk")
         )
@@ -3740,39 +3802,10 @@ class RosemaryService:
 
         items: list[dict[str, Any]] = []
         for r in rows:
-            if r["expires_at"]:
-                exp_dt = parse_iso(r["expires_at"], default_tz=self.config.user_tz)
-                if exp_dt < now_dt:
-                    continue
-            logs = json.loads(r["logs_json"]) if r["logs_json"] else []
-            summary_label = r["title"]
-            if r["kind"] == "since" and r["anchor_date"]:
-                try:
-                    anchor = date.fromisoformat(str(r["anchor_date"])[:10])
-                    elapsed = max(1, (today_date - anchor).days + 1)
-                    summary_label = f"{r['title']}（第 {elapsed} 天）"
-                except ValueError:
-                    pass
-            elif r["kind"] == "countdown" and r["anchor_date"]:
-                try:
-                    target = date.fromisoformat(str(r["anchor_date"])[:10])
-                    rem = (target - today_date).days
-                    summary_label = f"{r['title']}（目标 {r['anchor_date']}，余 {rem} 天）"
-                except ValueError:
-                    pass
-            items.append(
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "kind": r["kind"],
-                    "scope": r["scope"],
-                    "anchor_date": r["anchor_date"],
-                    "expires_at": r["expires_at"],
-                    "sensitivity": r["sensitivity"],
-                    "recent_logs": logs[-5:] if isinstance(logs, list) else [],
-                    "display": summary_label,
-                }
-            )
+            item = self._serialize_bookmark(r, today_date=today_date, now_dt=now_dt)
+            if item["is_expired"]:
+                continue
+            items.append(item)
         return items
 
     def _wake_load_due_reminders(
@@ -3796,24 +3829,10 @@ class RosemaryService:
 
         due_items: list[dict[str, Any]] = []
         for r in rows:
-            if r["snoozed_until"]:
-                snooze_dt = parse_iso(r["snoozed_until"], default_tz=self.config.user_tz)
-                if snooze_dt > now_dt:
-                    continue
-            if r["due_at"]:
-                due_dt = parse_iso(r["due_at"], default_tz=self.config.user_tz)
-                if due_dt > now_dt:
-                    continue
-            due_items.append(
-                {
-                    "id": r["id"],
-                    "title": r["title"],
-                    "notes": r["notes"],
-                    "due_at": r["due_at"],
-                    "recurrence": r["recurrence"],
-                    "sensitivity": r["sensitivity"],
-                }
-            )
+            item = self._serialize_reminder(r, now_dt=now_dt)
+            if not item["is_due"]:
+                continue
+            due_items.append(item)
         return due_items
 
     @staticmethod
@@ -3996,12 +4015,18 @@ class RosemaryService:
         # 6. Bookmarks + Reminders
         br_lines: list[str] = []
         for bm in bookmarks:
+            logs_tail = ""
+            if bm["recent_logs"]:
+                formatted_logs = " / ".join(
+                    RosemaryService._format_bookmark_log_item(x) for x in bm["recent_logs"]
+                )
+                logs_tail = f" | 近期记录: {formatted_logs}"
             if mode == "code":
-                br_lines.append(f"- [{bm['scope']}] {bm['display']}")
+                if bm["scope"] == "global":
+                    br_lines.append(f"- [global] {bm['display']}")
+                else:
+                    br_lines.append(f"- [{bm['scope']}] {bm['display']}{logs_tail}")
             else:
-                logs_tail = ""
-                if bm["recent_logs"]:
-                    logs_tail = f" | 近期记录: {' / '.join(str(x) for x in bm['recent_logs'])}"
                 br_lines.append(f"- [{bm['kind']}/{bm['scope']}] {bm['display']}{logs_tail}")
         for rem in reminders:
             due_hint = f" (截止: {rem['due_at']})" if rem["due_at"] else ""
@@ -4024,3 +4049,1343 @@ class RosemaryService:
         blocks.append("## 状态与提示\n" + "\n".join(meta_lines))
 
         return "\n\n".join(blocks)
+
+    # ------------------------------------------------------------------
+    # Phase 1.5 Helpers: Auxiliary Sensitivity, Dates, Recurrence & Serialization
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_date_only(value: Any, *, field_name: str = "anchor_date") -> str:
+        if not isinstance(value, str):
+            raise ValidationError(
+                f"Invalid {field_name} {value!r}; expected strict YYYY-MM-DD",
+                code=f"invalid_{field_name}",
+            )
+        cleaned = value.strip()
+        if not _DATE_ONLY_RE.match(cleaned):
+            raise ValidationError(
+                f"Invalid {field_name} {value!r}; expected strict YYYY-MM-DD",
+                code=f"invalid_{field_name}",
+            )
+        try:
+            date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValidationError(
+                f"Invalid {field_name} {value!r}; expected strict YYYY-MM-DD",
+                code=f"invalid_{field_name}",
+            ) from exc
+        return cleaned
+
+    def _normalize_date_or_iso(
+        self,
+        value: str | datetime,
+        *,
+        date_only_time: str,
+        field_name: str,
+    ) -> str:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValidationError(
+                    f"Invalid {field_name}: cannot be empty",
+                    code=f"invalid_{field_name}",
+                )
+            if _DATE_ONLY_RE.match(cleaned):
+                try:
+                    date.fromisoformat(cleaned)
+                except ValueError as exc:
+                    raise ValidationError(
+                        f"Invalid {field_name}: {value!r}",
+                        code=f"invalid_{field_name}",
+                    ) from exc
+                dt = parse_iso(f"{cleaned}T{date_only_time}", default_tz=self.config.user_tz)
+                return dt.isoformat(timespec="seconds")
+            try:
+                return self._normalize_timestamp_preserve_offset(cleaned)
+            except ValidationError as exc:
+                raise ValidationError(
+                    f"Invalid {field_name}: {value!r}",
+                    code=f"invalid_{field_name}",
+                ) from exc
+        if isinstance(value, datetime):
+            try:
+                return self._normalize_timestamp_preserve_offset(value)
+            except ValidationError as exc:
+                raise ValidationError(
+                    f"Invalid {field_name}: {value!r}",
+                    code=f"invalid_{field_name}",
+                ) from exc
+        raise ValidationError(
+            f"Invalid {field_name}: {value!r}",
+            code=f"invalid_{field_name}",
+        )
+
+    def _parse_reminder_ts(self, value: str) -> datetime:
+        cleaned = str(value).strip()
+        if _DATE_ONLY_RE.match(cleaned):
+            cleaned = f"{cleaned}T{self.config.day_cutoff}:00"
+        return parse_iso(cleaned, default_tz=self.config.user_tz)
+
+    @staticmethod
+    def _normalize_channel(channel: str | None, *, default: str | None = None) -> str | None:
+        if channel is None:
+            return default
+        if not isinstance(channel, str):
+            raise ValidationError("channel must be a string", code="invalid_channel")
+        cleaned = channel.strip().lower()
+        if not cleaned:
+            raise ValidationError("channel must be a non-empty string", code="invalid_channel")
+        return cleaned
+
+    @staticmethod
+    def _validate_pagination(limit: int, offset: int) -> None:
+        if not _is_strict_int(limit) or limit < 1:
+            raise ValidationError("limit must be an integer >= 1", code="invalid_limit")
+        if not _is_strict_int(offset) or offset < 0:
+            raise ValidationError("offset must be an integer >= 0", code="invalid_offset")
+
+    @staticmethod
+    def _validate_recurrence(
+        recurrence: str | None,
+        recurrence_interval: int | None,
+    ) -> tuple[str | None, int | None]:
+        if recurrence is None:
+            if recurrence_interval is not None:
+                raise ValidationError(
+                    "recurrence_interval cannot be specified when recurrence is None",
+                    code="invalid_recurrence_interval",
+                )
+            return None, None
+        if not isinstance(recurrence, str) or recurrence not in _VALID_RECURRENCES:
+            raise ValidationError(
+                f"Invalid recurrence {recurrence!r}; expected one of {sorted(_VALID_RECURRENCES)}",
+                code="invalid_recurrence",
+            )
+        if recurrence == "every_n_days":
+            if not _is_strict_int(recurrence_interval) or recurrence_interval < 1:
+                raise ValidationError(
+                    "recurrence='every_n_days' requires recurrence_interval to be an integer >= 1",
+                    code="invalid_recurrence_interval",
+                )
+            return recurrence, recurrence_interval
+        if recurrence_interval is None:
+            return recurrence, 1
+        if not _is_strict_int(recurrence_interval) or recurrence_interval < 1:
+            raise ValidationError(
+                "recurrence_interval must be an integer >= 1",
+                code="invalid_recurrence_interval",
+            )
+        return recurrence, recurrence_interval
+
+    @staticmethod
+    def _add_recurrence_steps(base_dt: datetime, recurrence: str, interval: int, steps: int) -> datetime:
+        total = interval * steps
+        if recurrence in ("daily", "every_n_days"):
+            return base_dt + timedelta(days=total)
+        if recurrence == "weekly":
+            return base_dt + timedelta(weeks=total)
+        if recurrence == "monthly":
+            total_months = (base_dt.year * 12 + (base_dt.month - 1)) + total
+            new_year, zero_month = divmod(total_months, 12)
+            new_month = zero_month + 1
+            max_day = calendar.monthrange(new_year, new_month)[1]
+            new_day = min(base_dt.day, max_day)
+            return base_dt.replace(year=new_year, month=new_month, day=new_day)
+        if recurrence == "yearly":
+            new_year = base_dt.year + total
+            max_day = calendar.monthrange(new_year, base_dt.month)[1]
+            new_day = min(base_dt.day, max_day)
+            return base_dt.replace(year=new_year, day=new_day)
+        raise ValidationError(f"Unsupported recurrence: {recurrence!r}", code="invalid_recurrence")
+
+    @classmethod
+    def _compute_next_recurrence(
+        cls,
+        *,
+        base_dt: datetime,
+        now_dt: datetime,
+        recurrence: str,
+        interval: int,
+    ) -> datetime:
+        eff_interval = max(1, int(interval))
+        now_in_base_tz = now_dt.astimezone(base_dt.tzinfo) if base_dt.tzinfo is not None else now_dt
+
+        if recurrence in ("daily", "every_n_days"):
+            diff_days = (now_dt - base_dt).total_seconds() / 86400.0
+            step = max(1, int(diff_days // eff_interval))
+        elif recurrence == "weekly":
+            diff_days = (now_dt - base_dt).total_seconds() / 86400.0
+            step = max(1, int(diff_days // (7 * eff_interval)))
+        elif recurrence == "monthly":
+            months_diff = (now_in_base_tz.year - base_dt.year) * 12 + (now_in_base_tz.month - base_dt.month)
+            step = max(1, months_diff // eff_interval)
+        elif recurrence == "yearly":
+            years_diff = now_in_base_tz.year - base_dt.year
+            step = max(1, years_diff // eff_interval)
+        else:
+            raise ValidationError(f"Unsupported recurrence: {recurrence!r}", code="invalid_recurrence")
+
+        candidate = cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step)
+        while candidate <= now_dt:
+            step += 1
+            candidate = cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step)
+        return candidate
+
+    def _resolve_aux_sensitivity(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        requested_sensitivity: str | None,
+        existing_sensitivity: str | None,
+        texts_to_scan: Iterable[str],
+        source_entry_id: str | None,
+        target_type: str,
+        target_id: str,
+    ) -> tuple[str, bool, bool, list[str]]:
+        """Enforce Phase 1.5 dark-attribute inheritance, one-way ratchet, and wordlist hard floor."""
+        if requested_sensitivity is not None and requested_sensitivity not in _VALID_SENSITIVITIES:
+            raise ValidationError(
+                f"Invalid sensitivity {requested_sensitivity!r}; expected 'light' or 'dark'",
+                code="invalid_sensitivity",
+            )
+        if existing_sensitivity == "dark" and requested_sensitivity == "light":
+            raise PermissionDeniedError(
+                "Cannot declassify a dark item back to light (one-way sensitivity ratchet).",
+                code="declassify_not_allowed",
+            )
+
+        final_sensitivity = (
+            "dark" if (existing_sensitivity == "dark" or requested_sensitivity == "dark") else "light"
+        )
+        inherited_dark = False
+
+        if source_entry_id is not None:
+            if not isinstance(source_entry_id, str) or not source_entry_id.strip():
+                raise ValidationError(
+                    "source_entry_id must be a non-empty string",
+                    code="invalid_source_entry_id",
+                )
+            cleaned_source_id = source_entry_id.strip()
+            entry, doc = self._find_entry_with_doc(conn, cleaned_source_id)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sensitivity_links (source_type, source_id, target_type, target_id)
+                VALUES ('entry', ?, ?, ?)
+                """,
+                (cleaned_source_id, target_type, target_id),
+            )
+            if int(entry["has_dark"]) == 1 or doc["fixed_sensitivity"] == "dark":
+                final_sensitivity = "dark"
+                inherited_dark = True
+
+        auto_upgraded = False
+        matched_terms: list[str] = []
+        if final_sensitivity == "light":
+            seen_terms: set[str] = set()
+            for text in texts_to_scan:
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                for term in self.scanner.scan(text):
+                    if term not in seen_terms:
+                        seen_terms.add(term)
+                        matched_terms.append(term)
+            if matched_terms:
+                final_sensitivity = "dark"
+                auto_upgraded = True
+
+        return final_sensitivity, inherited_dark, auto_upgraded, matched_terms
+
+    @staticmethod
+    def _format_bookmark_log_item(item: Any) -> str:
+        if isinstance(item, dict):
+            ts = str(item.get("ts") or "")
+            date_part = ts[:10] if len(ts) >= 10 else ts
+            text = str(item.get("text") or "")
+            wid = str(item.get("window_id") or "").strip()
+            prefix = f"[{date_part}] " if date_part else ""
+            suffix = f" ({wid})" if wid else ""
+            return f"{prefix}{text}{suffix}".strip()
+        return str(item)
+
+    def _serialize_bookmark(
+        self,
+        row: sqlite3.Row,
+        *,
+        today_date: date,
+        now_dt: datetime,
+    ) -> dict[str, Any]:
+        raw_logs = json.loads(row["logs_json"]) if row["logs_json"] else []
+        logs: list[Any] = raw_logs if isinstance(raw_logs, list) else []
+
+        elapsed_days: int | None = None
+        days_remaining: int | None = None
+        if row["kind"] == "since" and row["anchor_date"]:
+            try:
+                anchor = date.fromisoformat(str(row["anchor_date"])[:10])
+                elapsed_days = max(1, (today_date - anchor).days + 1)
+            except ValueError:
+                elapsed_days = None
+        elif row["kind"] == "countdown" and row["anchor_date"]:
+            try:
+                target = date.fromisoformat(str(row["anchor_date"])[:10])
+                days_remaining = (target - today_date).days
+            except ValueError:
+                days_remaining = None
+
+        expires_expired = False
+        if row["expires_at"]:
+            raw_exp = str(row["expires_at"]).strip()
+            if _DATE_ONLY_RE.match(raw_exp):
+                raw_exp = f"{raw_exp}T23:59:59"
+            exp_dt = parse_iso(raw_exp, default_tz=self.config.user_tz)
+            expires_expired = exp_dt < now_dt
+        countdown_expired = row["kind"] == "countdown" and days_remaining is not None and days_remaining < 0
+        is_expired = bool(expires_expired or countdown_expired)
+
+        updated_dt = parse_iso(row["updated_at"], default_tz=self.config.user_tz)
+        delta = now_dt - updated_dt
+        days_since_update = max(0, int(delta.total_seconds() // 86400))
+        is_stale = bool(
+            row["kind"] == "since" and row["closed_at"] is None and delta > timedelta(days=30)
+        )
+        stale_reminder = (
+            f"已超过 {days_since_update} 天未更新，确认是否仍在持续或可以关闭" if is_stale else None
+        )
+
+        if row["kind"] == "since":
+            base_label = (
+                f"{row['title']}（第 {elapsed_days} 天）" if elapsed_days is not None else row["title"]
+            )
+            display = f"{base_label}（{stale_reminder}）" if is_stale else base_label
+        elif row["kind"] == "countdown":
+            display = (
+                f"{row['title']}（目标 {row['anchor_date']}，余 {days_remaining} 天）"
+                if days_remaining is not None
+                else row["title"]
+            )
+        else:
+            display = row["title"]
+
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "kind": row["kind"],
+            "scope": row["scope"],
+            "anchor_date": row["anchor_date"],
+            "expires_at": row["expires_at"],
+            "sensitivity": row["sensitivity"],
+            "source_entry_id": row["source_entry_id"],
+            "closed_at": row["closed_at"],
+            "updated_at": row["updated_at"],
+            "elapsed_days": elapsed_days,
+            "days_remaining": days_remaining,
+            "is_expired": is_expired,
+            "days_since_update": days_since_update,
+            "is_stale": is_stale,
+            "stale_reminder": stale_reminder,
+            "recent_logs": logs[-5:],
+            "log_count": len(logs),
+            "display": display,
+        }
+
+    def _serialize_reminder(
+        self,
+        row: sqlite3.Row,
+        *,
+        now_dt: datetime,
+    ) -> dict[str, Any]:
+        is_snoozed = bool(row["snoozed_until"] and self._parse_reminder_ts(row["snoozed_until"]) > now_dt)
+        if row["deleted_at"] is not None or row["completed_at"] is not None or is_snoozed:
+            is_due = False
+        elif row["due_at"]:
+            is_due = self._parse_reminder_ts(row["due_at"]) <= now_dt
+        else:
+            is_due = True
+
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "notes": row["notes"],
+            "due_at": row["due_at"],
+            "recurrence": row["recurrence"],
+            "recurrence_interval": row["recurrence_interval"],
+            "sensitivity": row["sensitivity"],
+            "source_entry_id": row["source_entry_id"],
+            "completed_at": row["completed_at"],
+            "snoozed_until": row["snoozed_until"],
+            "deleted_at": row["deleted_at"],
+            "updated_at": row["updated_at"],
+            "is_due": is_due,
+            "is_snoozed": is_snoozed,
+        }
+
+    @staticmethod
+    def _serialize_postcard(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "channel": row["channel"],
+            "content": row["content"],
+            "sensitivity": row["sensitivity"],
+            "source_entry_id": row["source_entry_id"],
+            "archived_at": row["archived_at"],
+            "created_at": row["created_at"],
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 1.5 Public Tools: bookmark, remind, postcard
+    # ------------------------------------------------------------------
+
+    def bookmark(
+        self,
+        action: str,
+        *,
+        bookmark_id: str | None = None,
+        title: str | None = None,
+        kind: str | None = None,
+        scope: str | None = None,
+        anchor_date: str | None = None,
+        expires_at: str | datetime | None = None,
+        sensitivity: str | None = None,
+        source_entry_id: str | None = None,
+        log_text: str | None = None,
+        window_id: str | None = None,
+        include_dark: bool = False,
+        include_closed: bool = False,
+        now: str | datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Manage living status bookmarks (since / countdown / ongoing) with strict sensitivity isolation."""
+        if action not in _VALID_BOOKMARK_ACTIONS:
+            raise ValidationError(
+                f"Invalid bookmark action {action!r}; expected one of {sorted(_VALID_BOOKMARK_ACTIONS)}",
+                code="invalid_bookmark_action",
+            )
+        if kind is not None and kind not in _VALID_BOOKMARK_KINDS:
+            raise ValidationError(
+                f"Invalid bookmark kind {kind!r}; expected one of {sorted(_VALID_BOOKMARK_KINDS)}",
+                code="invalid_bookmark_kind",
+            )
+        if scope is not None and scope not in _VALID_BOOKMARK_SCOPES:
+            raise ValidationError(
+                f"Invalid bookmark scope {scope!r}; expected one of {sorted(_VALID_BOOKMARK_SCOPES)}",
+                code="invalid_bookmark_scope",
+            )
+        validated_anchor_date = (
+            self._validate_date_only(anchor_date, field_name="anchor_date")
+            if anchor_date is not None
+            else None
+        )
+        normalized_expires_at = (
+            self._normalize_date_or_iso(expires_at, date_only_time="23:59:59", field_name="expires_at")
+            if expires_at is not None
+            else None
+        )
+        self._validate_pagination(limit, offset)
+
+        cleaned_bookmark_id: str | None = None
+        if bookmark_id is not None:
+            if not isinstance(bookmark_id, str) or not bookmark_id.strip():
+                raise ValidationError("bookmark_id must be a non-empty string", code="invalid_bookmark_id")
+            cleaned_bookmark_id = bookmark_id.strip()
+
+        cleaned_source_entry_id: str | None = None
+        if source_entry_id is not None:
+            if not isinstance(source_entry_id, str) or not source_entry_id.strip():
+                raise ValidationError(
+                    "source_entry_id must be a non-empty string",
+                    code="invalid_source_entry_id",
+                )
+            cleaned_source_entry_id = source_entry_id.strip()
+
+        now_dt, now_str = self._resolve_now(now)
+        today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
+
+        if action == "list":
+            clauses = ["1 = 1"]
+            params: list[Any] = []
+            if not include_dark:
+                clauses.append("sensitivity = 'light'")
+            if not include_closed:
+                clauses.append("closed_at IS NULL")
+            if scope is not None:
+                clauses.append("scope = ?")
+                params.append(scope)
+            if kind is not None:
+                clauses.append("kind = ?")
+                params.append(kind)
+            where_sql = " AND ".join(clauses)
+
+            with self.db.read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM bookmarks
+                    WHERE {where_sql}
+                    ORDER BY updated_at DESC, id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+            all_items: list[dict[str, Any]] = []
+            for r in rows:
+                item = self._serialize_bookmark(r, today_date=today_date, now_dt=now_dt)
+                if not include_closed and item["is_expired"]:
+                    continue
+                all_items.append(item)
+
+            paged = all_items[offset : offset + limit]
+            return {
+                "action": "list",
+                "bookmarks": paged,
+                "total": len(all_items),
+                "limit": limit,
+                "offset": offset,
+            }
+
+        if action == "upsert":
+            cleaned_title: str | None = None
+            if title is not None:
+                if not isinstance(title, str) or not title.strip():
+                    raise ValidationError("title must be a non-empty string", code="invalid_title")
+                cleaned_title = title.strip()
+
+            with self.db.write_tx() as conn:
+                effective_id = cleaned_bookmark_id if cleaned_bookmark_id is not None else _new_id("bm")
+                existing = conn.execute(
+                    "SELECT * FROM bookmarks WHERE id = ?",
+                    (effective_id,),
+                ).fetchone()
+
+                if existing is None:
+                    if cleaned_title is None:
+                        raise ValidationError(
+                            "title is required when creating a bookmark",
+                            code="missing_title",
+                        )
+                    if kind is None:
+                        raise ValidationError(
+                            "kind is required when creating a bookmark",
+                            code="missing_bookmark_kind",
+                        )
+                    effective_title = cleaned_title
+                    effective_kind = kind
+                    effective_scope = scope if scope is not None else "global"
+                    effective_anchor_date = validated_anchor_date
+                    if effective_kind == "since" and effective_anchor_date is None:
+                        effective_anchor_date = today_str
+                    if effective_kind == "countdown" and effective_anchor_date is None:
+                        raise ValidationError(
+                            "countdown bookmark requires anchor_date (YYYY-MM-DD)",
+                            code="missing_anchor_date",
+                        )
+                    effective_expires_at = normalized_expires_at
+
+                    final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        existing_sensitivity=None,
+                        texts_to_scan=[effective_title],
+                        source_entry_id=cleaned_source_entry_id,
+                        target_type="bookmark",
+                        target_id=effective_id,
+                    )
+
+                    conn.execute(
+                        """
+                        INSERT INTO bookmarks (
+                            id, title, kind, scope, anchor_date, expires_at,
+                            sensitivity, source_entry_id, logs_json, closed_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?)
+                        """,
+                        (
+                            effective_id,
+                            effective_title,
+                            effective_kind,
+                            effective_scope,
+                            effective_anchor_date,
+                            effective_expires_at,
+                            final_sens,
+                            cleaned_source_entry_id,
+                            now_str,
+                        ),
+                    )
+                    created = True
+                else:
+                    effective_title = cleaned_title if cleaned_title is not None else existing["title"]
+                    effective_kind = kind if kind is not None else existing["kind"]
+                    effective_scope = scope if scope is not None else existing["scope"]
+                    effective_anchor_date = (
+                        validated_anchor_date if anchor_date is not None else existing["anchor_date"]
+                    )
+                    if effective_kind == "since" and effective_anchor_date is None:
+                        effective_anchor_date = today_str
+                    if effective_kind == "countdown" and effective_anchor_date is None:
+                        raise ValidationError(
+                            "countdown bookmark requires anchor_date (YYYY-MM-DD)",
+                            code="missing_anchor_date",
+                        )
+                    effective_expires_at = (
+                        normalized_expires_at if expires_at is not None else existing["expires_at"]
+                    )
+                    effective_source_entry_id = (
+                        existing["source_entry_id"]
+                        if existing["source_entry_id"] is not None
+                        else cleaned_source_entry_id
+                    )
+
+                    final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        existing_sensitivity=existing["sensitivity"],
+                        texts_to_scan=[effective_title],
+                        source_entry_id=cleaned_source_entry_id,
+                        target_type="bookmark",
+                        target_id=effective_id,
+                    )
+
+                    conn.execute(
+                        """
+                        UPDATE bookmarks
+                        SET title = ?,
+                            kind = ?,
+                            scope = ?,
+                            anchor_date = ?,
+                            expires_at = ?,
+                            sensitivity = ?,
+                            source_entry_id = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            effective_title,
+                            effective_kind,
+                            effective_scope,
+                            effective_anchor_date,
+                            effective_expires_at,
+                            final_sens,
+                            effective_source_entry_id,
+                            now_str,
+                            effective_id,
+                        ),
+                    )
+                    created = False
+
+                row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (effective_id,)).fetchone()
+                assert row is not None
+                serialized = self._serialize_bookmark(row, today_date=today_date, now_dt=now_dt)
+
+            return {
+                "action": "upsert",
+                "created": created,
+                "bookmark": serialized,
+                "inherited_dark": inherited_dark,
+                "auto_upgraded": auto_upgraded,
+                "matched_terms": matched_terms,
+            }
+
+        if action == "append_log":
+            if cleaned_bookmark_id is None:
+                raise ValidationError("bookmark_id is required for append_log", code="missing_bookmark_id")
+            if not isinstance(log_text, str) or not log_text.strip():
+                raise ValidationError("log_text must be a non-empty string", code="missing_log_text")
+            if window_id is not None and not isinstance(window_id, str):
+                raise ValidationError("window_id must be a string", code="invalid_window_id")
+
+            with self.db.write_tx() as conn:
+                row = conn.execute(
+                    "SELECT * FROM bookmarks WHERE id = ?",
+                    (cleaned_bookmark_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(
+                        f"Bookmark not found: {cleaned_bookmark_id}",
+                        code="bookmark_not_found",
+                    )
+                if row["closed_at"] is not None:
+                    raise ConflictError(
+                        f"Bookmark is already closed: {cleaned_bookmark_id}",
+                        code="bookmark_closed",
+                    )
+
+                raw_logs = json.loads(row["logs_json"]) if row["logs_json"] else []
+                logs: list[Any] = list(raw_logs) if isinstance(raw_logs, list) else []
+                entry: dict[str, Any] = {"ts": now_str, "text": log_text.strip()}
+                if isinstance(window_id, str) and window_id.strip():
+                    entry["window_id"] = window_id.strip()
+                logs.append(entry)
+
+                final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                    conn,
+                    requested_sensitivity=sensitivity,
+                    existing_sensitivity=row["sensitivity"],
+                    texts_to_scan=[log_text],
+                    source_entry_id=cleaned_source_entry_id,
+                    target_type="bookmark",
+                    target_id=cleaned_bookmark_id,
+                )
+                effective_source_entry_id = (
+                    row["source_entry_id"]
+                    if row["source_entry_id"] is not None
+                    else cleaned_source_entry_id
+                )
+
+                conn.execute(
+                    """
+                    UPDATE bookmarks
+                    SET logs_json = ?,
+                        sensitivity = ?,
+                        source_entry_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        json.dumps(logs, ensure_ascii=False),
+                        final_sens,
+                        effective_source_entry_id,
+                        now_str,
+                        cleaned_bookmark_id,
+                    ),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM bookmarks WHERE id = ?",
+                    (cleaned_bookmark_id,),
+                ).fetchone()
+                assert updated_row is not None
+                serialized = self._serialize_bookmark(updated_row, today_date=today_date, now_dt=now_dt)
+
+            return {
+                "action": "append_log",
+                "bookmark": serialized,
+                "appended_log": entry,
+                "log_count": len(logs),
+                "inherited_dark": inherited_dark,
+                "auto_upgraded": auto_upgraded,
+                "matched_terms": matched_terms,
+            }
+
+        # action == "close"
+        if cleaned_bookmark_id is None:
+            raise ValidationError("bookmark_id is required for close", code="missing_bookmark_id")
+
+        with self.db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM bookmarks WHERE id = ?",
+                (cleaned_bookmark_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"Bookmark not found: {cleaned_bookmark_id}",
+                    code="bookmark_not_found",
+                )
+            if row["closed_at"] is not None:
+                serialized = self._serialize_bookmark(row, today_date=today_date, now_dt=now_dt)
+                return {
+                    "action": "close",
+                    "already_closed": True,
+                    "bookmark": serialized,
+                }
+
+            conn.execute(
+                "UPDATE bookmarks SET closed_at = ?, updated_at = ? WHERE id = ?",
+                (now_str, now_str, cleaned_bookmark_id),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM bookmarks WHERE id = ?",
+                (cleaned_bookmark_id,),
+            ).fetchone()
+            assert updated_row is not None
+            serialized = self._serialize_bookmark(updated_row, today_date=today_date, now_dt=now_dt)
+
+        return {
+            "action": "close",
+            "already_closed": False,
+            "bookmark": serialized,
+        }
+
+    def remind(
+        self,
+        action: str,
+        *,
+        reminder_id: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
+        due_at: str | datetime | None = None,
+        recurrence: str | None = None,
+        recurrence_interval: int | None = None,
+        sensitivity: str | None = None,
+        source_entry_id: str | None = None,
+        snoozed_until: str | datetime | None = None,
+        snooze_minutes: int | None = None,
+        snooze_hours: int | None = None,
+        snooze_days: int | None = None,
+        include_dark: bool = False,
+        include_completed: bool = False,
+        include_deleted: bool = False,
+        only_due: bool = False,
+        now: str | datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Manage independent todos and scheduled/recurring reminders with strict sensitivity isolation."""
+        if action not in _VALID_REMIND_ACTIONS:
+            raise ValidationError(
+                f"Invalid remind action {action!r}; expected one of {sorted(_VALID_REMIND_ACTIONS)}",
+                code="invalid_remind_action",
+            )
+        self._validate_pagination(limit, offset)
+
+        cleaned_reminder_id: str | None = None
+        if reminder_id is not None:
+            if not isinstance(reminder_id, str) or not reminder_id.strip():
+                raise ValidationError("reminder_id must be a non-empty string", code="invalid_reminder_id")
+            cleaned_reminder_id = reminder_id.strip()
+
+        cleaned_source_entry_id: str | None = None
+        if source_entry_id is not None:
+            if not isinstance(source_entry_id, str) or not source_entry_id.strip():
+                raise ValidationError(
+                    "source_entry_id must be a non-empty string",
+                    code="invalid_source_entry_id",
+                )
+            cleaned_source_entry_id = source_entry_id.strip()
+
+        now_dt, now_str = self._resolve_now(now)
+        date_only_time = f"{self.config.day_cutoff}:00"
+
+        if action == "list":
+            clauses = ["1 = 1"]
+            if not include_dark:
+                clauses.append("sensitivity = 'light'")
+            if not include_deleted:
+                clauses.append("deleted_at IS NULL")
+            if not include_completed:
+                clauses.append("completed_at IS NULL")
+            where_sql = " AND ".join(clauses)
+
+            with self.db.read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM reminders
+                    WHERE {where_sql}
+                    ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC, due_at ASC, id ASC
+                    """
+                ).fetchall()
+
+            all_items: list[dict[str, Any]] = []
+            for r in rows:
+                item = self._serialize_reminder(r, now_dt=now_dt)
+                if only_due and not item["is_due"]:
+                    continue
+                all_items.append(item)
+
+            paged = all_items[offset : offset + limit]
+            return {
+                "action": "list",
+                "reminders": paged,
+                "total": len(all_items),
+                "limit": limit,
+                "offset": offset,
+            }
+
+        if action == "upsert":
+            cleaned_title: str | None = None
+            if title is not None:
+                if not isinstance(title, str) or not title.strip():
+                    raise ValidationError("title must be a non-empty string", code="invalid_title")
+                cleaned_title = title.strip()
+            if notes is not None and not isinstance(notes, str):
+                raise ValidationError("notes must be a string", code="invalid_notes")
+            normalized_due_at = (
+                self._normalize_date_or_iso(due_at, date_only_time=date_only_time, field_name="due_at")
+                if due_at is not None
+                else None
+            )
+
+            with self.db.write_tx() as conn:
+                effective_id = cleaned_reminder_id if cleaned_reminder_id is not None else _new_id("rem")
+                existing = conn.execute(
+                    "SELECT * FROM reminders WHERE id = ?",
+                    (effective_id,),
+                ).fetchone()
+
+                if existing is None:
+                    if cleaned_title is None:
+                        raise ValidationError(
+                            "title is required when creating a reminder",
+                            code="missing_title",
+                        )
+                    eff_recurrence, eff_interval = self._validate_recurrence(recurrence, recurrence_interval)
+                    effective_title = cleaned_title
+                    effective_notes = notes
+                    effective_due_at = normalized_due_at
+                    if eff_recurrence is not None and effective_due_at is None:
+                        effective_due_at = now_str
+
+                    final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        existing_sensitivity=None,
+                        texts_to_scan=[effective_title, effective_notes or ""],
+                        source_entry_id=cleaned_source_entry_id,
+                        target_type="reminder",
+                        target_id=effective_id,
+                    )
+
+                    conn.execute(
+                        """
+                        INSERT INTO reminders (
+                            id, title, notes, due_at, recurrence, recurrence_interval,
+                            sensitivity, source_entry_id, completed_at, snoozed_until,
+                            deleted_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+                        """,
+                        (
+                            effective_id,
+                            effective_title,
+                            effective_notes,
+                            effective_due_at,
+                            eff_recurrence,
+                            eff_interval,
+                            final_sens,
+                            cleaned_source_entry_id,
+                            now_str,
+                        ),
+                    )
+                    created = True
+                else:
+                    if existing["deleted_at"] is not None:
+                        raise NotFoundError(
+                            f"Reminder has been deleted: {effective_id}",
+                            code="reminder_deleted",
+                        )
+                    effective_title = cleaned_title if cleaned_title is not None else existing["title"]
+                    effective_notes = notes if notes is not None else existing["notes"]
+                    effective_due_at = (
+                        normalized_due_at if due_at is not None else existing["due_at"]
+                    )
+                    if recurrence is not None:
+                        eff_recurrence, eff_interval = self._validate_recurrence(
+                            recurrence, recurrence_interval
+                        )
+                    elif recurrence_interval is not None:
+                        eff_recurrence, eff_interval = self._validate_recurrence(
+                            existing["recurrence"], recurrence_interval
+                        )
+                    else:
+                        eff_recurrence = existing["recurrence"]
+                        eff_interval = existing["recurrence_interval"]
+
+                    if eff_recurrence is not None and effective_due_at is None:
+                        effective_due_at = now_str
+
+                    effective_source_entry_id = (
+                        existing["source_entry_id"]
+                        if existing["source_entry_id"] is not None
+                        else cleaned_source_entry_id
+                    )
+                    final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        existing_sensitivity=existing["sensitivity"],
+                        texts_to_scan=[effective_title, effective_notes or ""],
+                        source_entry_id=cleaned_source_entry_id,
+                        target_type="reminder",
+                        target_id=effective_id,
+                    )
+
+                    conn.execute(
+                        """
+                        UPDATE reminders
+                        SET title = ?,
+                            notes = ?,
+                            due_at = ?,
+                            recurrence = ?,
+                            recurrence_interval = ?,
+                            sensitivity = ?,
+                            source_entry_id = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            effective_title,
+                            effective_notes,
+                            effective_due_at,
+                            eff_recurrence,
+                            eff_interval,
+                            final_sens,
+                            effective_source_entry_id,
+                            now_str,
+                            effective_id,
+                        ),
+                    )
+                    created = False
+
+                row = conn.execute("SELECT * FROM reminders WHERE id = ?", (effective_id,)).fetchone()
+                assert row is not None
+                serialized = self._serialize_reminder(row, now_dt=now_dt)
+
+            return {
+                "action": "upsert",
+                "created": created,
+                "reminder": serialized,
+                "inherited_dark": inherited_dark,
+                "auto_upgraded": auto_upgraded,
+                "matched_terms": matched_terms,
+            }
+
+        if action == "complete":
+            if cleaned_reminder_id is None:
+                raise ValidationError("reminder_id is required for complete", code="missing_reminder_id")
+
+            with self.db.write_tx() as conn:
+                row = conn.execute(
+                    "SELECT * FROM reminders WHERE id = ?",
+                    (cleaned_reminder_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(
+                        f"Reminder not found: {cleaned_reminder_id}",
+                        code="reminder_not_found",
+                    )
+                if row["deleted_at"] is not None:
+                    raise NotFoundError(
+                        f"Reminder has been deleted: {cleaned_reminder_id}",
+                        code="reminder_deleted",
+                    )
+
+                if row["recurrence"] is None:
+                    if row["completed_at"] is not None:
+                        raise ConflictError(
+                            f"Reminder is already completed: {cleaned_reminder_id}",
+                            code="reminder_already_completed",
+                        )
+                    conn.execute(
+                        """
+                        UPDATE reminders
+                        SET completed_at = ?, snoozed_until = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now_str, now_str, cleaned_reminder_id),
+                    )
+                    updated_row = conn.execute(
+                        "SELECT * FROM reminders WHERE id = ?",
+                        (cleaned_reminder_id,),
+                    ).fetchone()
+                    assert updated_row is not None
+                    serialized = self._serialize_reminder(updated_row, now_dt=now_dt)
+                    return {
+                        "action": "complete",
+                        "recurred": False,
+                        "completed_at": now_str,
+                        "reminder": serialized,
+                    }
+
+                prev_due = row["due_at"]
+                base_dt = self._parse_reminder_ts(prev_due) if prev_due else now_dt
+                interval = int(row["recurrence_interval"]) if row["recurrence_interval"] else 1
+                next_due_dt = self._compute_next_recurrence(
+                    base_dt=base_dt,
+                    now_dt=now_dt,
+                    recurrence=row["recurrence"],
+                    interval=interval,
+                )
+                next_due_str = next_due_dt.isoformat(timespec="seconds")
+
+                conn.execute(
+                    """
+                    UPDATE reminders
+                    SET due_at = ?, completed_at = NULL, snoozed_until = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_due_str, now_str, cleaned_reminder_id),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM reminders WHERE id = ?",
+                    (cleaned_reminder_id,),
+                ).fetchone()
+                assert updated_row is not None
+                serialized = self._serialize_reminder(updated_row, now_dt=now_dt)
+
+            return {
+                "action": "complete",
+                "recurred": True,
+                "previous_due_at": prev_due,
+                "next_due_at": next_due_str,
+                "reminder": serialized,
+            }
+
+        if action == "snooze":
+            if cleaned_reminder_id is None:
+                raise ValidationError("reminder_id is required for snooze", code="missing_reminder_id")
+
+            relative_values = (snooze_minutes, snooze_hours, snooze_days)
+            has_relative = any(v is not None for v in relative_values)
+            if snoozed_until is not None and has_relative:
+                raise ValidationError(
+                    "Provide either snoozed_until or relative snooze_minutes/snooze_hours/snooze_days, not both",
+                    code="ambiguous_snooze_target",
+                )
+
+            if snoozed_until is not None:
+                target_iso = self._normalize_date_or_iso(
+                    snoozed_until,
+                    date_only_time=date_only_time,
+                    field_name="snoozed_until",
+                )
+            elif has_relative:
+                for field_name, val in (
+                    ("snooze_minutes", snooze_minutes),
+                    ("snooze_hours", snooze_hours),
+                    ("snooze_days", snooze_days),
+                ):
+                    if val is not None and (not _is_strict_int(val) or val < 1):
+                        raise ValidationError(
+                            f"{field_name} must be an integer >= 1",
+                            code="invalid_snooze_duration",
+                        )
+                delta = timedelta(
+                    minutes=snooze_minutes or 0,
+                    hours=snooze_hours or 0,
+                    days=snooze_days or 0,
+                )
+                target_iso = (now_dt + delta).isoformat(timespec="seconds")
+            else:
+                raise ValidationError(
+                    "snooze requires snoozed_until or at least one positive snooze_minutes/snooze_hours/snooze_days",
+                    code="missing_snooze_target",
+                )
+
+            with self.db.write_tx() as conn:
+                row = conn.execute(
+                    "SELECT * FROM reminders WHERE id = ?",
+                    (cleaned_reminder_id,),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError(
+                        f"Reminder not found: {cleaned_reminder_id}",
+                        code="reminder_not_found",
+                    )
+                if row["deleted_at"] is not None:
+                    raise NotFoundError(
+                        f"Reminder has been deleted: {cleaned_reminder_id}",
+                        code="reminder_deleted",
+                    )
+                if row["completed_at"] is not None:
+                    raise ConflictError(
+                        f"Cannot snooze completed reminder: {cleaned_reminder_id}",
+                        code="reminder_already_completed",
+                    )
+                conn.execute(
+                    "UPDATE reminders SET snoozed_until = ?, updated_at = ? WHERE id = ?",
+                    (target_iso, now_str, cleaned_reminder_id),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM reminders WHERE id = ?",
+                    (cleaned_reminder_id,),
+                ).fetchone()
+                assert updated_row is not None
+                serialized = self._serialize_reminder(updated_row, now_dt=now_dt)
+
+            return {
+                "action": "snooze",
+                "snoozed_until": target_iso,
+                "reminder": serialized,
+            }
+
+        # action == "delete"
+        if cleaned_reminder_id is None:
+            raise ValidationError("reminder_id is required for delete", code="missing_reminder_id")
+
+        with self.db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM reminders WHERE id = ?",
+                (cleaned_reminder_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"Reminder not found: {cleaned_reminder_id}",
+                    code="reminder_not_found",
+                )
+            if row["deleted_at"] is not None:
+                raise ConflictError(
+                    f"Reminder is already deleted: {cleaned_reminder_id}",
+                    code="reminder_already_deleted",
+                )
+            conn.execute(
+                "UPDATE reminders SET deleted_at = ?, updated_at = ? WHERE id = ?",
+                (now_str, now_str, cleaned_reminder_id),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM reminders WHERE id = ?",
+                (cleaned_reminder_id,),
+            ).fetchone()
+            assert updated_row is not None
+            serialized = self._serialize_reminder(updated_row, now_dt=now_dt)
+
+        return {
+            "action": "delete",
+            "deleted_at": now_str,
+            "reminder": serialized,
+        }
+
+    def postcard(
+        self,
+        action: str,
+        *,
+        postcard_id: str | None = None,
+        channel: str | None = None,
+        content: str | None = None,
+        sensitivity: str | None = None,
+        source_entry_id: str | None = None,
+        include_dark: bool = False,
+        include_archived: bool = False,
+        now: str | datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Manage channel-isolated cross-window handoff postcards with history preservation."""
+        if action not in _VALID_POSTCARD_ACTIONS:
+            raise ValidationError(
+                f"Invalid postcard action {action!r}; expected one of {sorted(_VALID_POSTCARD_ACTIONS)}",
+                code="invalid_postcard_action",
+            )
+        self._validate_pagination(limit, offset)
+
+        cleaned_postcard_id: str | None = None
+        if postcard_id is not None:
+            if not isinstance(postcard_id, str) or not postcard_id.strip():
+                raise ValidationError("postcard_id must be a non-empty string", code="invalid_postcard_id")
+            cleaned_postcard_id = postcard_id.strip()
+
+        cleaned_source_entry_id: str | None = None
+        if source_entry_id is not None:
+            if not isinstance(source_entry_id, str) or not source_entry_id.strip():
+                raise ValidationError(
+                    "source_entry_id must be a non-empty string",
+                    code="invalid_source_entry_id",
+                )
+            cleaned_source_entry_id = source_entry_id.strip()
+
+        _, now_str = self._resolve_now(now)
+
+        if action == "list":
+            effective_channel = self._normalize_channel(channel, default=None)
+            clauses = ["1 = 1"]
+            params: list[Any] = []
+            if not include_dark:
+                clauses.append("sensitivity = 'light'")
+            if not include_archived:
+                clauses.append("archived_at IS NULL")
+            if effective_channel is not None:
+                clauses.append("channel = ?")
+                params.append(effective_channel)
+            where_sql = " AND ".join(clauses)
+
+            with self.db.read_conn() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM postcards
+                    WHERE {where_sql}
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+            all_items = [self._serialize_postcard(r) for r in rows]
+            paged = all_items[offset : offset + limit]
+            return {
+                "action": "list",
+                "postcards": paged,
+                "total": len(all_items),
+                "limit": limit,
+                "offset": offset,
+            }
+
+        if action == "write":
+            if not isinstance(content, str) or not content.strip():
+                raise ValidationError("content must be a non-empty string", code="missing_content")
+            effective_channel = self._normalize_channel(channel, default="talk")
+            assert effective_channel is not None
+            pc_id = _new_id("pc")
+
+            with self.db.write_tx() as conn:
+                final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
+                    conn,
+                    requested_sensitivity=sensitivity,
+                    existing_sensitivity=None,
+                    texts_to_scan=[content],
+                    source_entry_id=cleaned_source_entry_id,
+                    target_type="postcard",
+                    target_id=pc_id,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO postcards (
+                        id, channel, content, sensitivity, source_entry_id, archived_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        pc_id,
+                        effective_channel,
+                        content,
+                        final_sens,
+                        cleaned_source_entry_id,
+                        now_str,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM postcards WHERE id = ?", (pc_id,)).fetchone()
+                assert row is not None
+                serialized = self._serialize_postcard(row)
+
+            return {
+                "action": "write",
+                "postcard": serialized,
+                "inherited_dark": inherited_dark,
+                "auto_upgraded": auto_upgraded,
+                "matched_terms": matched_terms,
+            }
+
+        # action == "archive"
+        if cleaned_postcard_id is None:
+            raise ValidationError("postcard_id is required for archive", code="missing_postcard_id")
+
+        with self.db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM postcards WHERE id = ?",
+                (cleaned_postcard_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"Postcard not found: {cleaned_postcard_id}",
+                    code="postcard_not_found",
+                )
+            if row["archived_at"] is not None:
+                return {
+                    "action": "archive",
+                    "already_archived": True,
+                    "postcard": self._serialize_postcard(row),
+                }
+
+            conn.execute(
+                "UPDATE postcards SET archived_at = ? WHERE id = ?",
+                (now_str, cleaned_postcard_id),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM postcards WHERE id = ?",
+                (cleaned_postcard_id,),
+            ).fetchone()
+            assert updated_row is not None
+            serialized = self._serialize_postcard(updated_row)
+
+        return {
+            "action": "archive",
+            "already_archived": False,
+            "postcard": serialized,
+        }
