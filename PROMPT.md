@@ -1,50 +1,61 @@
-# Rosemary 操作手册（PROMPT.md · 初版 v1.0）
+# Rosemary 操作手册（PROMPT.md · v1.5）
 
-> 本手册面向接入 Rosemary MCP 的大模型，类比 `ob-guide`，约定工具调用规范、明暗隔离红线与防呆规则。
-
----
-
-## 一、五把核心工具速览（一期封顶 5 个）
-
-Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topic`) + 常驻开机底色本 (`boot`)** 三类本子，一期暴露且仅暴露以下 5 个 MCP 工具：
-
-| 工具 | 职责 | 关键默认与约束 |
-|---|---|---|
-| **`wake`** | 开机只读加载视图 | `mode`: `"day"`（**默认，白昼明聊，零暗区泄露**） / `"night"`（夜色完整视图：明+暗摘要 + `boot:intimate` + 活跃暗区主题本目录） / `"code"`（清净写代码视图：`boot:profile` + `boot:rules` + `boot:code_rules` + 活跃明区 `code` 主题本，不塞日常流水账）；可选 `profile`、`channel`、`token_budget`。 |
-| **`ink`** | 落墨写入 / 追加原文 | `target_type`: `"diary"` / `"topic"` / `"boot"`；`topic` 支持轻分类 `category`（默认 `"code"`，可选 `"idea"` / `"personal"` 等）与 `fixed_sensitivity`（`"light"` / `"dark"`）；`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`；秒落盘并立即可被关键词检索。 |
-| **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"`；`list_docs` 支持可选 `category` 过滤；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`。 |
-| **`recall`** | 混合检索旧记忆（BM25 + 向量 RRF） | `mode`: `"hybrid"`（默认） / `"exact"` / `"flashback"`；默认 `include_dark=False`、`include_superseded=False`、`include_archived=True`、`context_window=1`、`limit=8`。 |
-| **`mend`** | 修补 / 撤回 / 调密级 / 软删 / 恢复 / 结项 / 重试 | `action`: `"patch_entry"` / `"edit_entry"` / `"undo_entry"` / `"set_sensitivity"` / `"soft_delete"` / `"restore"` / `"set_doc_status"` / `"retry_derivation"`。**绝不提供 `purge`**。 |
+> 本手册面向接入 Rosemary MCP 的大模型，类比 `ob-guide`，约定完整 8 个工具的调用规范、1.5 期陪伴协作用法、明暗隔离红线与防呆规则。
 
 ---
 
-## 二、铁律：时间归属与隔天补归档
+## 一、八把核心工具速览（一期 5 个 + 1.5 期 3 个，封顶 8 个）
+
+Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topic`) + 常驻开机底色本 (`boot`)** 三类本子，并配套**书签 (`bookmark`) + 提醒 (`remind`) + 明信片 (`postcard`)** 三个协作工具。MCP 服务严格暴露且仅暴露以下 **8 个工具**（不可逆物理删除 **`purge` 绝不向 MCP 暴露**）：
+
+| 阶段 | 工具 | 职责 | 关键默认与约束 |
+|---|---|---|---|
+| **1 期** | **`wake`** | 开机只读加载视图 | `mode`: `"day"`（**默认，白昼明聊，零暗区泄露**） / `"night"`（夜色完整视图：明+暗摘要 + `boot:intimate` + 活跃暗区主题本目录） / `"code"`（清净写代码视图：`boot:profile` + `boot:rules` + `boot:code_rules` + 活跃明区 `code` 主题本 + 代码频道明信片，不塞日常流水账）；可选 `profile`、`channel`、`token_budget`。 |
+| **1 期** | **`ink`** | 落墨写入 / 追加原文 | `target_type`: `"diary"` / `"topic"` / `"boot"`；`topic` 支持轻分类 `category`（默认 `"code"`，可选 `"idea"` / `"personal"` 等）与 `fixed_sensitivity`（`"light"` / `"dark"`）；支持 `idempotency_key`、`allow_duplicate=False`（默认 5 分钟防重并回执 `dedup_reason`）；`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`；秒落盘并立即可被关键词检索。 |
+| **1 期** | **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"`；`list_docs` 支持可选 `category` 过滤；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`；固定返回 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`。 |
+| **1 期** | **`recall`** | 混合检索旧记忆（BM25 + 向量 RRF） | `mode`: `"hybrid"`（默认） / `"exact"` / `"flashback"`；默认 `include_dark=False`、`include_superseded=False`、`include_archived=True`、`context_window=1`、`limit=8`；`date_from`/`date_to` 对日记严格按 `diary_date` 过滤。 |
+| **1 期** | **`mend`** | 修补 / 撤回 / 调密级 / 软删 / 恢复 / 结项 / 重试 | `action`: `"patch_entry"` / `"edit_entry"` / `"undo_entry"` / `"set_sensitivity"` / `"soft_delete"` / `"restore"` / `"set_doc_status"` / `"retry_derivation"`。**绝不提供 `purge`**。 |
+| **1.5 期** | **`bookmark`** | 活状态书签与多窗接力打卡 | `action`: `"list"` / `"upsert"` / `"append_log"` / `"close"`；`kind`: `"since"`（过切天自动 `+1`，超 30 天未更新温和提醒） / `"countdown"`（截止日锚点，到期自动收起） / `"ongoing"`；`append_log` 写入独立 `bookmark_logs` 表防多窗并发覆盖；`upsert`/`append_log` 支持 `idempotency_key`（同 key 不同内容 409 拒收）；默认 `include_dark=False`。 |
+| **1.5 期** | **`remind`** | 独立待办与定时 / 周期提醒 | `action`: `"list"` / `"upsert"` / `"complete"` / `"snooze"` / `"delete"`；支持 `due_at` 与 `recurrence`（`"daily"` / `"weekly"` / `"monthly"` / `"yearly"` / `"every_n_days"`）；未到期或延后中的提醒不占 `wake` 视野；`upsert` 支持 `idempotency_key`（409 冲突保护）；默认 `include_dark=False`。 |
+| **1.5 期** | **`postcard`** | 分频道留历史跨窗交接明信片 | `action`: `"write"` / `"list"` / `"archive"`；按 `channel`（如 `"talk"` / `"code"` / 自定义频道，不区分大小写）隔离；`write` 永远新增不互顶并支持 `idempotency_key`；`list`/`wake` 严格只读（绝不阅后即焚）；`archive` 归档但保留历史；默认 `include_dark=False`。 |
+
+---
+
+## 二、铁律：时间归属、隔天补归档与返回时间契约
 
 1. **隔天补归档必须显式传入 `occurred_start`（强制规则）**：
    - `ink` 的 `occurred_start` 为选填参数；**如果不传，服务端会按收到归档的当前时间落盘**。
    - **如果聊的是昨晚（或更早）发生的事、今天上午/下午才补归档，调用 `ink` 时 MUST 显式传入昨晚发生时的 ISO8601 时间戳（带时区偏移，例如 `"2026-12-08T23:40:00+08:00"`）**。
    - 否则该条记忆会被错误归到今天的日记里；正确传入昨晚 `occurred_start` 后，服务端会准确归回昨天并自动定点重算昨天的日摘要与对应周摘要。
-2. **以发生时间（`occurred_start` + `recorded_tz`）为主时间阅读与引用**：
-   - 无论通过 `leaf`、`recall` 还是 `/recall-hook` 读到的记忆，**每一条都以 `occurred_start` + `recorded_tz`（`occurred_display`）作为事件实际发生时间**。
-   - `created_at` 仅表示归档写入时间（次要信息），切勿把隔天补归档的 `created_at` 误说成事件发生日期。
-3. **改时区不回溯过去**：每条记录永久锁定写入时的 `recorded_tz` 与业务日 `diary_date`，引用历史记录时尊重其原本的当地日期。
+2. **完整时间字段契约（以发生时间为主）**：
+   - 无论通过 **`leaf`**、**`recall`** 还是 **`/recall-hook`** 读到的记忆，**每一条都固定同时包含 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`**（以及组合展示字段 `occurred_display`）。
+   - **阅读与引用时一律以 `occurred_start` + `recorded_tz` 作为事件实际发生时间**；`created_at` 仅表示归档写入时间（次要信息），切勿把隔天补归档的 `created_at` 误说成事件发生日期。
+3. **日期范围过滤口径与改时区不回溯**：
+   - `recall` 的 `date_from` / `date_to` 参数对 **`diary` 明确按业务日 `diary_date` 过滤**；无 `diary_date` 的 `topic` / `boot` 自动回退按 `occurred_start` 的日期前缀过滤。
+   - 每条记录永久锁定写入时的 `recorded_tz` 与 `diary_date`，用户日后切换时区只影响新写入记忆与新的切天计算，绝不追溯改写过去。
 
 ---
 
-## 三、明暗隔离与 `boot:intimate` 红线
+## 三、明暗隔离、单向棘轮与外发隐私边界
 
 1. **默认明区，暗区必须显式开启**：
    - 日常对话默认调用 `wake(mode="day")`（白昼明聊）；只有在明确进入私密/亲密语境且模型支持时，才调用 `wake(mode="night")`（夜色完整聊）。
-   - `leaf` 与 `recall` 默认 `include_dark=False`；**严禁在明聊窗口无故开启 `include_dark=True`**。
-   - 明区视图（`day` / `code` / `include_dark=False`）中连暗区的日期戳、暗区主题本名字、条数、回收站暗区数量、派生报错数都不会出现（零存在性泄露）。
+   - `leaf`、`recall`、`bookmark(list)`、`remind(list)`、`postcard(list)` 均默认 `include_dark=False`；**严禁在明聊窗口无故开启 `include_dark=True`**。
+   - 明区视图（`day` / `code` / `include_dark=False`）下零存在性泄露：连暗区日期戳、暗区主题本名字、暗区条数（含列表 `total`）、回收站暗区条数、暗区派生报错数与暗区裁剪 ID 都不会透出一个字。
 2. **明暗分段提交，不要混写**：
    - 一个对话窗口里若同时包含日常明区内容和私密暗区内容，调用 `ink` 时务必将明/暗拆成不同的 `segments`（分别标 `sensitivity: "light"` 和 `sensitivity: "dark"`），或分两次提交；不要把明暗混在同一段文字里让程序猜测。
-3. **服务端露骨词表硬底线**：
-   - 若粗心把露骨/亲密内容标为 `light`，落盘瞬间会被服务端硬底线强制升暗并在回执 `auto_upgraded_segments` 里警告。
-   - 若误杀确需降密，必须显式调用 `mend(action="set_sensitivity", sensitivity="light", confirm_declassify=True, reason="...")`；**单向棘轮机制下，暗改明不会自动降密关联过的书签/提醒/明信片，也不会把已升暗的主题本降回明区**。
-4. **`boot:intimate` 严格单密级隔离**：
+3. **服务端露骨词表硬底线（全写入面覆盖）**：
+   - 不仅是 `ink` / `mend`，**1.5 期工具的 `bookmark(upsert)` 标题、`bookmark(append_log)` 日志正文、`remind(upsert)` 标题与备注、`postcard(write)` 正文同样受服务端露骨词表硬底线保护**。
+   - 凡标为 `light` 却命中词表的内容，落盘同一事务内强制升暗并在回执中返回 `auto_upgraded=True` / `matched_terms`（`ink` 返回 `auto_upgraded_segments`）。
+4. **暗属性自动继承与单向棘轮（绝不自动降密）**：
+   - 调用 `bookmark` / `remind` / `postcard` 时若传 `source_entry_id`，服务端会自动记录 `sensitivity_links` 血缘：只要来源条目 `has_dark=1` 或所属 `topic` 为暗区主题本，新建对象与日志自动继承 `sensitivity="dark"`（回执 `inherited_dark=True`）；向暗区书签追加的 `bookmark_logs` 同样自动继承 `dark`，向明区书签追加暗日志则会同步把父书签升暗。
+   - **追溯联动升暗**：当旧明区条目被 `mend(set_sensitivity, sensitivity="dark")` 或 `mend(patch_entry)` 改暗，或整个明区 `topic` 因写入暗段升暗时，历史上所有直接/间接关联过它的 `bookmark`、`bookmark_logs`、`remind`、`postcard`、`conflicts` 会在同一事务内原子升暗，立刻从 `wake(day/code)` 和明区列表中消失。
+   - **严格单向棘轮**：尝试把已有暗区 `bookmark` / `remind` 通过 `upsert(sensitivity="light")` 降密会被直接拒收（`403 declassify_not_allowed`）；即使人工确认对源条目执行 `mend(set_sensitivity, sensitivity="light", confirm_declassify=True, reason="...")`，也**绝不会自动降密任何关联过的书签、书签日志、提醒、明信片或已升暗的主题本**。
+5. **`boot:intimate` 严格单密级隔离**：
    - 默认 4 个开机底色小节：`boot:profile`（明，适用 `day/night/code`）、`boot:rules`（明，适用 `day/night/code`）、`boot:code_rules`（明，适用 `code`）、**`boot:intimate`（暗，仅在 `night` 加载）**。
    - 严禁把私密/亲密偏好写入 `boot:profile`、`boot:rules` 或 `boot:code_rules`（服务端会直接拒绝）。
+6. **暗区外部派生边界 (`ALLOW_EXTERNAL_DARK_DERIVATION`)**：
+   - 默认 `true` 时，已配置的外部便宜模型/向量服务会参与暗区拆段与 `full` 轨摘要；若自托管环境将其设为 `false`，暗区原文绝不离开本机，自动降级为本地 `rule_split` 切段、跳过外部向量（保留 FTS5 + LIKE 精准检索）并改用本地规则生成 `full` 轨摘要。
 
 ---
 
@@ -80,22 +91,57 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
   - `ink(target_type="topic")` 支持可选 `category`（默认 `"code"`，常用 `"code"` 代码项目 / `"idea"` 灵感仓库 / `"personal"` 私人专题）与 `fixed_sensitivity`（`"light"` / `"dark"`）。
   - 一旦某个 `topic` 在创建时标为 `fixed_sensitivity="dark"`，或任何写入/修补（`ink`、词表强升暗、`mend`）使其包含暗段，整本即单向锁定为暗区主题本：在 `day`、`code` 和所有 `include_dark=False` 调用下彻底隐形（连名字和条数都不露），**仅在 `wake(mode="night")` 静态目录中顺手列出标题与简介**，或显式传 `include_dark=True` 翻搜。
 - **写代码模式 (`wake(mode="code")`)**：
-  - 自动加载 **`boot:profile` + `boot:rules` + `boot:code_rules`**（称呼、相处底线与写代码规矩全部带齐），外加**活跃明区 `category="code"` 主题本清单**与代码频道明信片；自动隐藏 `idea`/`personal`、已结项和所有暗区主题本，不灌入近一个月的日常流水账。
+  - 自动加载 **`boot:profile` + `boot:rules` + `boot:code_rules`**（称呼、相处底线与写代码规矩全部带齐），外加**活跃明区 `category="code"` 主题本清单**、明区 `global` 书签（精简单行）与 `code` 书签（带近期打卡记录）、以及代码频道明信片；自动隐藏 `idea`/`personal`、已结项、日常提醒与所有暗区内容。
 - **结项与复活**：
   - 项目做完后可用 `mend(action="set_doc_status", doc_id="topic:<slug>", status="archived")` 标为已结项（不再挤占 `wake(code)` 列表，但 `recall` 默认仍可搜到）。
   - 若之后再次往已结项的 `topic` 调用 `ink`，服务端会自动重新激活并在回执 `notice` 中提醒。
 
 ---
 
-## 七、防重键、30 天回收站与「彻底删除仅限人类」
+## 七、1.5 期陪伴与多窗协作工具指南
 
-1. **幂等防重 (`idempotency_key`)**：
-   - 网络不稳定或重试写入时建议传稳定的 `idempotency_key`。
-   - 同 key 同内容会安全幂等返回原 `entry_id`；**同 key 不同内容会直接返回 409 冲突拒绝，绝不静默吞数据**。
+### 1. `bookmark`（活状态书签 + 多窗接力锚点）
+- **三种类型 (`kind`)**：
+  - **`since`（自动 `+1` 近况）**：如感冒恢复第几天、出差第几天、几天没亲密。未传 `anchor_date` 时默认取当前业务日；每次越过 `DAY_CUTOFF` 自动 `+1`；若持续超过 **30 天** 未更新，系统会在 `bookmark(list)` 和 `wake` 中附一句温和提醒，确认仍在持续或可以关闭（调用一次 `append_log` 即刷新计时并消除陈旧提醒）。
+  - **`countdown`（截止日倒计时锚点）**：如筹备生日、发版上线，**必填 `anchor_date`（严格 `YYYY-MM-DD`）**。到期当天仍可见，过期后自动从 `wake` 与默认列表收起（`include_closed=True` 仍可回看）。
+  - **`ongoing`（长期进行态）**：无强制日期锚点，可选配 `expires_at` 自动到期收起。
+- **独立纯追加打卡 (`action="append_log"`)**：
+  - 多窗口并行筹备同一件事时，**切勿反复 `upsert` 覆盖正文**；请调用 `bookmark(action="append_log", bookmark_id=..., content=..., window_id=..., idempotency_key=...)`。
+  - 每次追加写入独立 **`bookmark_logs`** 表，天然并发安全零覆盖；`wake` 自动展示最近 **5 条**打卡记录。
+- **作用域 (`scope`: `"global"` | `"talk"` | `"code"`)**：
+  - `wake(day)` 加载明区 `global` + `talk`；`wake(night)` 加载明+暗 `global` + `talk`；`wake(code)` 仅加载明区 `global`（极简一行不刷屏）+ 明区 `code`（附带最近打卡记录）。
+- **收尾与防重**：结束近况调用 `bookmark(action="close", bookmark_id=...)`（幂等；关闭后拒绝继续 `append_log`）；`upsert` 与 `append_log` 均支持可选 `idempotency_key`（同 key 不同内容报 409）。
+
+### 2. `remind`（独立待办与定时 / 周期提醒）
+- **五种动作 (`action`)**：`"list"` / `"upsert"` / `"complete"` / `"snooze"` / `"delete"`。
+- **定时浮现不扰民**：
+  - 不填 `due_at` 为即时待办（出现在 `wake(day/night)`，不打扰 `wake(code)`）；
+  - 填了未来 `due_at`（支持纯日期 `YYYY-MM-DD`，按 `DAY_CUTOFF` 对齐，或完整带时区 ISO8601）的提醒在到期前**绝不占开机视野**，到期才自动浮现。
+- **周期重复 (`recurrence`)**：
+  - 支持 `"daily"` / `"weekly"` / `"monthly"` / `"yearly"` / `"every_n_days"`（`every_n_days` 必填正整数 `recurrence_interval`）。
+  - 对周期提醒调用 `complete` 不会终结它，而是按日历规则（如 1 月 31 日 → 2 月 28 日 / 闰年 2 月 29 日妥善截断，逾期直接推进到严格大于当前时间的下一次触发点）自动滚动到下一期；对一次性提醒调用 `complete` 则标记完成并从活跃视图隐藏。
+- **延后与软删**：
+  - 暂时不想处理时调用 `snooze`（传绝对时间 `snoozed_until` 或相对 `snooze_minutes` / `snooze_hours` / `snooze_days` 之一），延后期内从 `wake` 隐身，到点自动重新出现；
+  - 不再需要时调用 `delete` 软删除（`include_deleted=True` 可查）；`upsert` 支持可选 `idempotency_key`（409 冲突保护）。
+
+### 3. `postcard`（分频道留历史跨窗交接明信片）
+- **三种动作 (`action`)**：`"write"` / `"list"` / `"archive"`。
+- **分频道隔离、不阅后即焚、不互顶**：
+  - `channel` 默认 `"talk"`（常用 `"talk"` / `"code"` 或自定义频道名，服务端统一转小写归一化）。
+  - 每次 `write` 总是新增一条独立明信片，多窗口同时留话绝不互相覆盖（支持可选 `idempotency_key` 防重）。
+  - `list` 与 `wake` 均为严格只读，**反复查看绝不会自动销毁明信片**；确认已交接完毕后，由模型显式调用 `postcard(action="archive", postcard_id=...)` 归档（归档后不再占开机视野，传 `include_archived=True` 仍可回翻历史）。
+
+---
+
+## 八、防重回执、30 天回收站与「彻底删除仅限人类」
+
+1. **双保险防重与透明回执（绝不静默吞数据）**：
+   - **`idempotency_key`**（适用于 `ink`、`bookmark(upsert/append_log)`、`remind(upsert)`、`postcard(write)`）：网络抖动重试时传稳定 key；同 key 同内容幂等返回原对象并标 `deduplicated=True, dedup_reason="idempotency_key"`；**同 key 不同内容直接报 409 (`idempotency_conflict`) 拒绝**。
+   - **`ink` 5 分钟窗口防重与 `allow_duplicate`**：未传 `idempotency_key` 时，5 分钟内向同一文档重复写入完全相同的内容会命中窗口防重并返回 `deduplicated=True, dedup_reason="recent_window"`；若确实需要短时间内重复落盘，可显式传 **`allow_duplicate=True`** 跳过时间窗口（注意：`idempotency_key` 仍始终生效）。
 2. **30 天回收站**：
-   - 模型删除记忆只能调用 `mend(action="soft_delete", entry_id=..., reason="...")`（**必填 `reason`**），进入 30 天回收站。
+   - 模型删除记忆只能调用 `mend(action="soft_delete", entry_id=..., reason="...")`（**必填 `reason`**），进入 30 天回收站（满 30 天由后台定时任务自动到期清理）。
    - 删错随时用 `mend(action="restore", entry_id=...)` 瞬间还原（零向量重算费用）。
    - 若回收站非空，`wake` 动态区会提醒剩余条数与最早清理天数（明聊仅统计明区）。
-3. **彻底删除 (`purge`) 仅限人类**：
+3. **立即彻底删除 (`purge`) 仅限人类**：
    - 立即不可逆清空原文、修订历史、切片、FTS 与向量的 `purge` **绝不向 MCP 暴露**。
-   - 如有彻底物理删除需求，请告知用户由人类在命令行执行 `rosemary purge --entry-id <id> --yes`。
+   - 如有立即物理删除需求，请告知用户由人类在命令行执行 `rosemary purge --entry-id <id> --yes`。
