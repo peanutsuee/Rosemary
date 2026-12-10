@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from rosemary.time_utils import DEFAULT_TZ, now_iso
+
+CURRENT_SCHEMA_VERSION = 2
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. documents
@@ -131,6 +134,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS bookmarks (
         id              TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
         title           TEXT NOT NULL,
         kind            TEXT NOT NULL CHECK (kind IN ('since', 'countdown', 'ongoing')),
         scope           TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'talk', 'code')),
@@ -138,15 +142,28 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         expires_at      TEXT,
         sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
         source_entry_id TEXT REFERENCES entries(id),
-        logs_json       TEXT NOT NULL DEFAULT '[]',
         closed_at       TEXT,
         updated_at      TEXT NOT NULL
+    )
+    """,
+    # 7a-2. bookmark_logs (append-only progress logs for multi-window bookmarks)
+    """
+    CREATE TABLE IF NOT EXISTS bookmark_logs (
+        id              TEXT PRIMARY KEY,
+        bookmark_id     TEXT NOT NULL REFERENCES bookmarks(id),
+        idempotency_key TEXT UNIQUE,
+        content         TEXT NOT NULL,
+        sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        source_entry_id TEXT REFERENCES entries(id),
+        window_id       TEXT,
+        created_at      TEXT NOT NULL
     )
     """,
     # 7b. reminders
     """
     CREATE TABLE IF NOT EXISTS reminders (
         id                  TEXT PRIMARY KEY,
+        idempotency_key     TEXT UNIQUE,
         title               TEXT NOT NULL,
         notes               TEXT,
         due_at              TEXT,
@@ -164,6 +181,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS postcards (
         id              TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
         channel         TEXT NOT NULL,
         content         TEXT NOT NULL,
         sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
@@ -235,6 +253,8 @@ INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_parts_keep_longer ON parts(keep_longer, deleted_at)",
     "CREATE INDEX IF NOT EXISTS idx_summaries_lookup ON summaries(granularity, track, status, period_key)",
     "CREATE INDEX IF NOT EXISTS idx_bookmarks_active ON bookmarks(closed_at, scope, sensitivity)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_logs_bm_created ON bookmark_logs(bookmark_id, created_at, id)",
+    "CREATE INDEX IF NOT EXISTS idx_bookmark_logs_source ON bookmark_logs(source_entry_id)",
     "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(deleted_at, completed_at, due_at)",
     "CREATE INDEX IF NOT EXISTS idx_postcards_channel ON postcards(channel, archived_at, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_conflicts_status ON conflicts(status, sensitivity)",
@@ -385,18 +405,136 @@ class Database:
         finally:
             conn.close()
 
+    @staticmethod
+    def _check_fts5_available(conn: sqlite3.Connection) -> None:
+        """Explicitly probe SQLite FTS5 availability; raise a clear RuntimeError if missing."""
+        try:
+            conn.execute("CREATE VIRTUAL TABLE temp._rosemary_fts5_probe USING fts5(x)")
+            conn.execute("DROP TABLE temp._rosemary_fts5_probe")
+        except sqlite3.Error as exc:
+            raise RuntimeError(
+                "SQLite FTS5 extension is required by Rosemary but is not available "
+                "in this Python/SQLite runtime."
+            ) from exc
+
+    @staticmethod
+    def _migrate_to_v2(conn: sqlite3.Connection, *, now_str: str) -> None:
+        """Migrate legacy Phase-1 schema (v0/v1) to v2: bookmark_logs split + 1.5 idempotency_key."""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bookmark_logs (
+                id              TEXT PRIMARY KEY,
+                bookmark_id     TEXT NOT NULL REFERENCES bookmarks(id),
+                idempotency_key TEXT UNIQUE,
+                content         TEXT NOT NULL,
+                sensitivity     TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+                source_entry_id TEXT REFERENCES entries(id),
+                window_id       TEXT,
+                created_at      TEXT NOT NULL
+            )
+            """
+        )
+
+        bm_cols = {row["name"] for row in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
+        if "logs_json" in bm_cols:
+            bm_rows = conn.execute(
+                """
+                SELECT id, sensitivity, source_entry_id, logs_json, updated_at
+                FROM bookmarks
+                WHERE logs_json IS NOT NULL
+                  AND TRIM(logs_json) != ''
+                  AND TRIM(logs_json) != '[]'
+                """
+            ).fetchall()
+            for row in bm_rows:
+                try:
+                    parsed = json.loads(row["logs_json"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(parsed, list):
+                    continue
+                for item in parsed:
+                    if isinstance(item, dict):
+                        content = str(item.get("content") or item.get("text") or "").strip()
+                        if not content:
+                            continue
+                        created_at = str(
+                            item.get("created_at") or item.get("ts") or row["updated_at"] or now_str
+                        )
+                        raw_wid = item.get("window_id")
+                        window_id = str(raw_wid).strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+                        item_sens = item.get("sensitivity")
+                        log_sens = "dark" if (row["sensitivity"] == "dark" or item_sens == "dark") else "light"
+                    else:
+                        content = str(item).strip()
+                        if not content:
+                            continue
+                        created_at = str(row["updated_at"] or now_str)
+                        window_id = None
+                        log_sens = "dark" if row["sensitivity"] == "dark" else "light"
+
+                    log_id = f"bml_{uuid.uuid4().hex[:16]}"
+                    conn.execute(
+                        """
+                        INSERT INTO bookmark_logs (
+                            id, bookmark_id, idempotency_key, content, sensitivity,
+                            source_entry_id, window_id, created_at
+                        )
+                        VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            log_id,
+                            row["id"],
+                            content,
+                            log_sens,
+                            row["source_entry_id"],
+                            window_id,
+                            created_at,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sensitivity_links (source_type, source_id, target_type, target_id)
+                        VALUES ('bookmark', ?, 'bookmark_log', ?)
+                        """,
+                        (row["id"], log_id),
+                    )
+            conn.execute("ALTER TABLE bookmarks DROP COLUMN logs_json")
+
+        for table in ("bookmarks", "reminders", "postcards"):
+            cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "idempotency_key" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN idempotency_key TEXT")
+                conn.execute(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_idempotency_key "
+                    f"ON {table}(idempotency_key) WHERE idempotency_key IS NOT NULL"
+                )
+
     def init_db(self) -> None:
-        """Idempotently initialize schema, migrations, indexes, and the 4 default boot documents."""
+        """Idempotently probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
         ts = now_iso(self.user_tz)
         with self.write_tx() as conn:
-            for stmt in SCHEMA_STATEMENTS:
-                conn.execute(stmt)
+            self._check_fts5_available(conn)
 
-            # Idempotent migration for existing databases missing documents.category
-            doc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
-            if "category" not in doc_cols:
-                conn.execute("ALTER TABLE documents ADD COLUMN category TEXT DEFAULT 'code'")
-                conn.execute("UPDATE documents SET category = NULL WHERE doc_type IN ('diary', 'boot')")
+            current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+            if current_version < 1:
+                for stmt in SCHEMA_STATEMENTS:
+                    conn.execute(stmt)
+
+                # Idempotent migration for existing databases missing documents.category
+                doc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+                if "category" not in doc_cols:
+                    conn.execute("ALTER TABLE documents ADD COLUMN category TEXT DEFAULT 'code'")
+                    conn.execute("UPDATE documents SET category = NULL WHERE doc_type IN ('diary', 'boot')")
+
+                conn.execute("PRAGMA user_version = 1")
+                current_version = 1
+
+            if current_version < 2:
+                self._migrate_to_v2(conn, now_str=ts)
+                conn.execute("PRAGMA user_version = 2")
+                current_version = 2
 
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)

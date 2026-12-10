@@ -1,4 +1,4 @@
-"""MCP server (stdio + Streamable HTTP) exposing strictly the 5 Phase-1 Rosemary tools."""
+"""MCP server (stdio + Streamable HTTP) exposing strictly the 8 Rosemary tools."""
 
 from __future__ import annotations
 
@@ -14,11 +14,14 @@ from rosemary.errors import RosemaryError
 from rosemary.service import RosemaryService
 
 PHASE1_MCP_TOOL_NAMES: tuple[str, ...] = ("wake", "ink", "leaf", "recall", "mend")
+PHASE15_MCP_TOOL_NAMES: tuple[str, ...] = ("bookmark", "remind", "postcard")
+MCP_TOOL_NAMES: tuple[str, ...] = PHASE1_MCP_TOOL_NAMES + PHASE15_MCP_TOOL_NAMES
 
 _MCP_INSTRUCTIONS = (
-    "Rosemary local-first memory library. Exposes strictly 5 Phase-1 tools: "
-    "wake, ink, leaf, recall, mend. Default views are light-only; dark memories require "
-    "explicit opt-in. Irreversible purge is never exposed via MCP."
+    "Rosemary local-first memory library. Exposes strictly 8 tools: "
+    "wake, ink, leaf, recall, mend (Phase 1) and bookmark, remind, postcard (Phase 1.5). "
+    "Default views are light-only; dark memories require explicit opt-in and follow a "
+    "strict one-way sensitivity ratchet. Irreversible purge is never exposed via MCP."
 )
 
 
@@ -27,7 +30,7 @@ def create_mcp_server(
     *,
     name: str = "rosemary",
 ) -> MCPServer[Any]:
-    """Build an `MCPServer` exposing strictly the 5 Phase-1 tools delegated to `RosemaryService`."""
+    """Build an `MCPServer` exposing strictly the 8 Rosemary tools delegated to `RosemaryService`."""
     mcp = MCPServer(
         name=name,
         instructions=_MCP_INSTRUCTIONS,
@@ -224,6 +227,158 @@ def create_mcp_server(
                 status=status,
                 reason=reason,
                 now=now,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="bookmark",
+        description=(
+            "Manage living status bookmarks ('since' auto +1 across DAY_CUTOFF with >30d stale reminder, "
+            "'countdown' target-date anchor that auto-collapses after expiry, 'ongoing'). "
+            "Actions: 'list', 'upsert', 'append_log' (concurrency-safe append for multi-window handoffs), 'close'. "
+            "Defaults to light-only (`include_dark=False`) and inherits dark sensitivity from linked entries."
+        ),
+    )
+    def bookmark(
+        action: Literal["list", "upsert", "append_log", "close"],
+        bookmark_id: str | None = None,
+        idempotency_key: str | None = None,
+        title: str | None = None,
+        kind: Literal["since", "countdown", "ongoing"] | None = None,
+        scope: Literal["global", "talk", "code"] | None = None,
+        anchor_date: str | None = None,
+        expires_at: str | None = None,
+        sensitivity: Literal["light", "dark"] | None = None,
+        source_entry_id: str | None = None,
+        content: str | None = None,
+        log_text: str | None = None,
+        window_id: str | None = None,
+        include_dark: bool = False,
+        include_closed: bool = False,
+        now: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            return service.bookmark(
+                action=action,
+                bookmark_id=bookmark_id,
+                idempotency_key=idempotency_key,
+                title=title,
+                kind=kind,
+                scope=scope,
+                anchor_date=anchor_date,
+                expires_at=expires_at,
+                sensitivity=sensitivity,
+                source_entry_id=source_entry_id,
+                content=content,
+                log_text=log_text,
+                window_id=window_id,
+                include_dark=include_dark,
+                include_closed=include_closed,
+                now=now,
+                limit=limit,
+                offset=offset,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="remind",
+        description=(
+            "Manage independent todos and scheduled/recurring reminders. "
+            "Actions: 'list', 'upsert', 'complete', 'snooze', 'delete'. "
+            "Supports `due_at` and `recurrence` ('daily', 'weekly', 'monthly', 'yearly', 'every_n_days'). "
+            "Future or snoozed reminders stay out of `wake` until due. Defaults to light-only (`include_dark=False`)."
+        ),
+    )
+    def remind(
+        action: Literal["list", "upsert", "complete", "snooze", "delete"],
+        reminder_id: str | None = None,
+        idempotency_key: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
+        due_at: str | None = None,
+        recurrence: Literal["daily", "weekly", "monthly", "yearly", "every_n_days"] | None = None,
+        recurrence_interval: int | None = None,
+        sensitivity: Literal["light", "dark"] | None = None,
+        source_entry_id: str | None = None,
+        snoozed_until: str | None = None,
+        snooze_minutes: int | None = None,
+        snooze_hours: int | None = None,
+        snooze_days: int | None = None,
+        include_dark: bool = False,
+        include_completed: bool = False,
+        include_deleted: bool = False,
+        only_due: bool = False,
+        now: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            return service.remind(
+                action=action,
+                reminder_id=reminder_id,
+                idempotency_key=idempotency_key,
+                title=title,
+                notes=notes,
+                due_at=due_at,
+                recurrence=recurrence,
+                recurrence_interval=recurrence_interval,
+                sensitivity=sensitivity,
+                source_entry_id=source_entry_id,
+                snoozed_until=snoozed_until,
+                snooze_minutes=snooze_minutes,
+                snooze_hours=snooze_hours,
+                snooze_days=snooze_days,
+                include_dark=include_dark,
+                include_completed=include_completed,
+                include_deleted=include_deleted,
+                only_due=only_due,
+                now=now,
+                limit=limit,
+                offset=offset,
+            )
+        except RosemaryError as exc:
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    @mcp.tool(
+        name="postcard",
+        description=(
+            "Channel-isolated cross-window handoff postcards with history preservation (never burn-after-read). "
+            "Actions: 'write' (always appends a new postcard), 'list' (read-only), 'archive'. "
+            "Channels (e.g. 'talk', 'code') are normalized to lowercase. Defaults to light-only (`include_dark=False`)."
+        ),
+    )
+    def postcard(
+        action: Literal["write", "list", "archive"],
+        postcard_id: str | None = None,
+        idempotency_key: str | None = None,
+        channel: str | None = None,
+        content: str | None = None,
+        sensitivity: Literal["light", "dark"] | None = None,
+        source_entry_id: str | None = None,
+        include_dark: bool = False,
+        include_archived: bool = False,
+        now: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            return service.postcard(
+                action=action,
+                postcard_id=postcard_id,
+                idempotency_key=idempotency_key,
+                channel=channel,
+                content=content,
+                sensitivity=sensitivity,
+                source_entry_id=source_entry_id,
+                include_dark=include_dark,
+                include_archived=include_archived,
+                now=now,
+                limit=limit,
+                offset=offset,
             )
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc

@@ -30,7 +30,7 @@ from rosemary.auth import (
 from rosemary.backup import BackupError, HotBackupManager, verify_sqlite_integrity
 from rosemary.config import RosemaryConfig
 from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
-from rosemary.mcp_server import PHASE1_MCP_TOOL_NAMES, create_mcp_server
+from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
 from rosemary.service import RosemaryService
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -96,8 +96,8 @@ async def test_mcp_tool_registry_and_end_to_end_calls(tmp_path: Path) -> None:
 
     tools = await mcp.list_tools()
     tool_names = [t.name for t in tools]
-    assert set(tool_names) == set(PHASE1_MCP_TOOL_NAMES)
-    assert len(tool_names) == 5
+    assert set(tool_names) == set(MCP_TOOL_NAMES)
+    assert len(tool_names) == 8
     assert "purge" not in tool_names
 
     # ink via MCP
@@ -192,7 +192,7 @@ def test_mcp_streamable_http_mount_auth_and_tools(tmp_path: Path) -> None:
             headers=session_headers,
         )
 
-        # tools/list returns strictly the 5 Phase-1 tools
+        # tools/list returns strictly the 8 Rosemary tools
         list_resp = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -201,8 +201,8 @@ def test_mcp_streamable_http_mount_auth_and_tools(tmp_path: Path) -> None:
         assert list_resp.status_code == 200
         tools_payload = list_resp.json()["result"]["tools"]
         names = [t["name"] for t in tools_payload]
-        assert set(names) == set(PHASE1_MCP_TOOL_NAMES)
-        assert len(names) == 5
+        assert set(names) == set(MCP_TOOL_NAMES)
+        assert len(names) == 8
         assert "purge" not in names
 
         # tools/call mend(action="purge") returns isError=True

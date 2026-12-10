@@ -132,6 +132,66 @@ class MendRequest(BaseModel):
     now: str | None = None
 
 
+class BookmarkRequest(BaseModel):
+    action: Literal["list", "upsert", "append_log", "close"]
+    bookmark_id: str | None = None
+    idempotency_key: str | None = None
+    title: str | None = None
+    kind: Literal["since", "countdown", "ongoing"] | None = None
+    scope: Literal["global", "talk", "code"] | None = None
+    anchor_date: str | None = None
+    expires_at: str | None = None
+    sensitivity: Literal["light", "dark"] | None = None
+    source_entry_id: str | None = None
+    content: str | None = None
+    log_text: str | None = None
+    window_id: str | None = None
+    include_dark: bool = False
+    include_closed: bool = False
+    now: str | None = None
+    limit: int = 50
+    offset: int = 0
+
+
+class RemindRequest(BaseModel):
+    action: Literal["list", "upsert", "complete", "snooze", "delete"]
+    reminder_id: str | None = None
+    idempotency_key: str | None = None
+    title: str | None = None
+    notes: str | None = None
+    due_at: str | None = None
+    recurrence: Literal["daily", "weekly", "monthly", "yearly", "every_n_days"] | None = None
+    recurrence_interval: int | None = None
+    sensitivity: Literal["light", "dark"] | None = None
+    source_entry_id: str | None = None
+    snoozed_until: str | None = None
+    snooze_minutes: int | None = None
+    snooze_hours: int | None = None
+    snooze_days: int | None = None
+    include_dark: bool = False
+    include_completed: bool = False
+    include_deleted: bool = False
+    only_due: bool = False
+    now: str | None = None
+    limit: int = 50
+    offset: int = 0
+
+
+class PostcardRequest(BaseModel):
+    action: Literal["write", "list", "archive"]
+    postcard_id: str | None = None
+    idempotency_key: str | None = None
+    channel: str | None = None
+    content: str | None = None
+    sensitivity: Literal["light", "dark"] | None = None
+    source_entry_id: str | None = None
+    include_dark: bool = False
+    include_archived: bool = False
+    now: str | None = None
+    limit: int = 50
+    offset: int = 0
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -462,6 +522,72 @@ def create_app(
             status=payload.status,
             reason=payload.reason,
             now=payload.now,
+        )
+
+    @app.post("/api/v1/bookmark", dependencies=[Depends(require_main_auth)])
+    def api_bookmark(payload: BookmarkRequest) -> dict[str, Any]:
+        return service.bookmark(
+            action=payload.action,
+            bookmark_id=payload.bookmark_id,
+            idempotency_key=payload.idempotency_key,
+            title=payload.title,
+            kind=payload.kind,
+            scope=payload.scope,
+            anchor_date=payload.anchor_date,
+            expires_at=payload.expires_at,
+            sensitivity=payload.sensitivity,
+            source_entry_id=payload.source_entry_id,
+            content=payload.content,
+            log_text=payload.log_text,
+            window_id=payload.window_id,
+            include_dark=payload.include_dark,
+            include_closed=payload.include_closed,
+            now=payload.now,
+            limit=payload.limit,
+            offset=payload.offset,
+        )
+
+    @app.post("/api/v1/remind", dependencies=[Depends(require_main_auth)])
+    def api_remind(payload: RemindRequest) -> dict[str, Any]:
+        return service.remind(
+            action=payload.action,
+            reminder_id=payload.reminder_id,
+            idempotency_key=payload.idempotency_key,
+            title=payload.title,
+            notes=payload.notes,
+            due_at=payload.due_at,
+            recurrence=payload.recurrence,
+            recurrence_interval=payload.recurrence_interval,
+            sensitivity=payload.sensitivity,
+            source_entry_id=payload.source_entry_id,
+            snoozed_until=payload.snoozed_until,
+            snooze_minutes=payload.snooze_minutes,
+            snooze_hours=payload.snooze_hours,
+            snooze_days=payload.snooze_days,
+            include_dark=payload.include_dark,
+            include_completed=payload.include_completed,
+            include_deleted=payload.include_deleted,
+            only_due=payload.only_due,
+            now=payload.now,
+            limit=payload.limit,
+            offset=payload.offset,
+        )
+
+    @app.post("/api/v1/postcard", dependencies=[Depends(require_main_auth)])
+    def api_postcard(payload: PostcardRequest) -> dict[str, Any]:
+        return service.postcard(
+            action=payload.action,
+            postcard_id=payload.postcard_id,
+            idempotency_key=payload.idempotency_key,
+            channel=payload.channel,
+            content=payload.content,
+            sensitivity=payload.sensitivity,
+            source_entry_id=payload.source_entry_id,
+            include_dark=payload.include_dark,
+            include_archived=payload.include_archived,
+            now=payload.now,
+            limit=payload.limit,
+            offset=payload.offset,
         )
 
     # ------------------------------------------------------------------

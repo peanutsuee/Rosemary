@@ -25,7 +25,7 @@ from rosemary.cli import main as cli_main
 from rosemary.config import RosemaryConfig
 from rosemary.exporter import export_markdown
 from rosemary.http_app import create_app
-from rosemary.mcp_server import PHASE1_MCP_TOOL_NAMES, create_mcp_server
+from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
 from rosemary.migrate_ob import run_ob_migration
 from rosemary.providers import EmbeddingProvider, LLMProvider, RuleBasedLLMProvider
 from rosemary.service import RosemaryService
@@ -225,10 +225,12 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
     app = create_app(service)
     auth_headers = {"Authorization": f"Bearer {auth_token}"}
 
-    # Verify MCP exposes strictly the 5 Phase-1 tools
+    # Verify MCP exposes strictly the 8 Rosemary tools (never purge)
     tools = await mcp.list_tools()
-    assert set(t.name for t in tools) == set(PHASE1_MCP_TOOL_NAMES)
-    assert len(tools) == 5
+    tool_names = [t.name for t in tools]
+    assert set(tool_names) == set(MCP_TOOL_NAMES)
+    assert len(tool_names) == 8
+    assert "purge" not in tool_names
 
     # Anchor "today" as Wednesday 2026-12-16 -> 40 days cover 2026-11-07 .. 2026-12-16
     today = date(2026, 12, 16)
@@ -911,9 +913,9 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         with service.db.write_tx() as conn:
             conn.execute(
                 """
-                INSERT INTO bookmarks (id, title, kind, scope, anchor_date, sensitivity, source_entry_id, logs_json, updated_at)
-                VALUES ('bm_direct', '直连书签', 'since', 'talk', '2026-12-10', 'light', ?, '[]', ?),
-                       ('bm_trans',  '传递书签', 'ongoing', 'talk', NULL, 'light', NULL, '[]', ?)
+                INSERT INTO bookmarks (id, title, kind, scope, anchor_date, sensitivity, source_entry_id, updated_at)
+                VALUES ('bm_direct', '直连书签', 'since', 'talk', '2026-12-10', 'light', ?, ?),
+                       ('bm_trans',  '传递书签', 'ongoing', 'talk', NULL, 'light', NULL, ?)
                 """,
                 (e_solo["entry_id"], now_str, now_str),
             )

@@ -157,8 +157,19 @@ class RosemaryService:
         return cleaned
 
     @staticmethod
+    def _empty_ratcheted() -> dict[str, list[str]]:
+        return {
+            "bookmarks": [],
+            "bookmark_logs": [],
+            "reminders": [],
+            "postcards": [],
+            "conflicts": [],
+            "parts": [],
+        }
+
+    @staticmethod
     def _merge_ratcheted(target: dict[str, list[str]], addition: dict[str, list[str]]) -> None:
-        for key in ("bookmarks", "reminders", "postcards", "conflicts", "parts"):
+        for key in ("bookmarks", "bookmark_logs", "reminders", "postcards", "conflicts", "parts"):
             bucket = target.setdefault(key, [])
             for item_id in addition.get(key, ()):
                 if item_id not in bucket:
@@ -172,13 +183,7 @@ class RosemaryService:
         now_str: str,
     ) -> dict[str, list[str]]:
         """Ratchet all auxiliary items linked to any entry of a topic transitioning to dark."""
-        combined: dict[str, list[str]] = {
-            "bookmarks": [],
-            "reminders": [],
-            "postcards": [],
-            "conflicts": [],
-            "parts": [],
-        }
+        combined = self._empty_ratcheted()
         entry_rows = conn.execute("SELECT id FROM entries WHERE doc_id = ?", (doc_id,)).fetchall()
         for entry_row in entry_rows:
             eid = entry_row["id"]
@@ -800,13 +805,7 @@ class RosemaryService:
         - Direct conflicts referencing any affected part_id
         - Transitive closure across sensitivity_links (BFS)
         """
-        ratcheted: dict[str, list[str]] = {
-            "bookmarks": [],
-            "reminders": [],
-            "postcards": [],
-            "conflicts": [],
-            "parts": [],
-        }
+        ratcheted = self._empty_ratcheted()
 
         queue: deque[tuple[str, str]] = deque()
         visited: set[tuple[str, str]] = set()
@@ -825,6 +824,32 @@ class RosemaryService:
                 )
                 if cur.rowcount > 0 and target_id not in ratcheted["bookmarks"]:
                     ratcheted["bookmarks"].append(target_id)
+                for log_row in conn.execute(
+                    "SELECT id FROM bookmark_logs WHERE bookmark_id = ?",
+                    (target_id,),
+                ).fetchall():
+                    lcur = conn.execute(
+                        "UPDATE bookmark_logs SET sensitivity = 'dark' WHERE id = ? AND sensitivity != 'dark'",
+                        (log_row["id"],),
+                    )
+                    if lcur.rowcount > 0 and log_row["id"] not in ratcheted["bookmark_logs"]:
+                        ratcheted["bookmark_logs"].append(log_row["id"])
+                    _push("bookmark_log", log_row["id"])
+            elif target_type == "bookmark_log":
+                cur = conn.execute(
+                    "UPDATE bookmark_logs SET sensitivity = 'dark' WHERE id = ? AND sensitivity != 'dark'",
+                    (target_id,),
+                )
+                if cur.rowcount > 0 and target_id not in ratcheted["bookmark_logs"]:
+                    ratcheted["bookmark_logs"].append(target_id)
+                parent_row = conn.execute(
+                    "SELECT bookmark_id FROM bookmark_logs WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
+                if parent_row is not None:
+                    parent_bm_id = parent_row["bookmark_id"]
+                    _upgrade_target("bookmark", parent_bm_id)
+                    _push("bookmark", parent_bm_id)
             elif target_type == "reminder":
                 cur = conn.execute(
                     "UPDATE reminders SET sensitivity = 'dark', updated_at = ? WHERE id = ? AND sensitivity != 'dark'",
@@ -874,6 +899,7 @@ class RosemaryService:
         # Direct source_entry_id references
         for table, t_type in (
             ("bookmarks", "bookmark"),
+            ("bookmark_logs", "bookmark_log"),
             ("reminders", "reminder"),
             ("postcards", "postcard"),
         ):
@@ -1600,13 +1626,7 @@ class RosemaryService:
             )
 
             upgraded_to_dark = bool(auto_upgraded_segments)
-            ratcheted: dict[str, list[str]] = {
-                "bookmarks": [],
-                "reminders": [],
-                "postcards": [],
-                "conflicts": [],
-                "parts": [],
-            }
+            ratcheted = self._empty_ratcheted()
             if upgraded_to_dark:
                 upgraded_seg_ids = {item["seg_id"] for item in auto_upgraded_segments}
                 affected_part_ids = [
@@ -1785,13 +1805,7 @@ class RosemaryService:
                 or len(new_dark_segs) > len(old_dark)
             )
 
-            ratcheted: dict[str, list[str]] = {
-                "bookmarks": [],
-                "reminders": [],
-                "postcards": [],
-                "conflicts": [],
-                "parts": [],
-            }
+            ratcheted = self._empty_ratcheted()
             if light_became_dark:
                 old_part_ids = [
                     r["id"]
@@ -1975,13 +1989,7 @@ class RosemaryService:
                 restored_dark_count > old_dark_count
             )
 
-            ratcheted: dict[str, list[str]] = {
-                "bookmarks": [],
-                "reminders": [],
-                "postcards": [],
-                "conflicts": [],
-                "parts": [],
-            }
+            ratcheted = self._empty_ratcheted()
             if light_to_dark:
                 old_part_ids = [
                     r["id"]
@@ -2204,13 +2212,7 @@ class RosemaryService:
                 f"UPDATE parts SET sensitivity = ? WHERE entry_id = ? AND seg_id IN ({placeholders})",
                 [sensitivity, entry_id, *target_seg_ids],
             )
-            ratcheted: dict[str, list[str]] = {
-                "bookmarks": [],
-                "reminders": [],
-                "postcards": [],
-                "conflicts": [],
-                "parts": [],
-            }
+            ratcheted = self._empty_ratcheted()
             if doc["doc_type"] == "topic" and (sensitivity == "dark" or new_has_dark):
                 topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
                 if topic_ratcheted:
@@ -2983,6 +2985,7 @@ class RosemaryService:
 
         # Detach FK references on independent 1.5-phase tables without downgrading their sensitivity
         conn.execute("UPDATE bookmarks SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
+        conn.execute("UPDATE bookmark_logs SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
         conn.execute("UPDATE reminders SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
         conn.execute("UPDATE postcards SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
 
@@ -3802,7 +3805,8 @@ class RosemaryService:
 
         items: list[dict[str, Any]] = []
         for r in rows:
-            item = self._serialize_bookmark(r, today_date=today_date, now_dt=now_dt)
+            logs = self._load_bookmark_logs(conn, bookmark_id=r["id"], include_dark=include_dark)
+            item = self._serialize_bookmark(r, logs=logs, today_date=today_date, now_dt=now_dt)
             if item["is_expired"]:
                 continue
             items.append(item)
@@ -3823,7 +3827,7 @@ class RosemaryService:
             WHERE deleted_at IS NULL
               AND completed_at IS NULL
               {sens_clause}
-            ORDER BY due_at ASC, id ASC
+            ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC, due_at ASC, id ASC
             """
         ).fetchall()
 
@@ -4298,25 +4302,56 @@ class RosemaryService:
     @staticmethod
     def _format_bookmark_log_item(item: Any) -> str:
         if isinstance(item, dict):
-            ts = str(item.get("ts") or "")
+            ts = str(item.get("created_at") or item.get("ts") or "")
             date_part = ts[:10] if len(ts) >= 10 else ts
-            text = str(item.get("text") or "")
+            text = str(item.get("content") or item.get("text") or "")
             wid = str(item.get("window_id") or "").strip()
             prefix = f"[{date_part}] " if date_part else ""
             suffix = f" ({wid})" if wid else ""
             return f"{prefix}{text}{suffix}".strip()
         return str(item)
 
+    @staticmethod
+    def _serialize_bookmark_log(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "bookmark_id": row["bookmark_id"],
+            "content": row["content"],
+            "sensitivity": row["sensitivity"],
+            "source_entry_id": row["source_entry_id"],
+            "window_id": row["window_id"],
+            "created_at": row["created_at"],
+        }
+
+    @classmethod
+    def _load_bookmark_logs(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        bookmark_id: str,
+        include_dark: bool,
+    ) -> list[dict[str, Any]]:
+        sens_clause = "" if include_dark else "AND sensitivity = 'light'"
+        rows = conn.execute(
+            f"""
+            SELECT id, bookmark_id, content, sensitivity, source_entry_id, window_id, created_at
+            FROM bookmark_logs
+            WHERE bookmark_id = ?
+              {sens_clause}
+            ORDER BY created_at ASC, id ASC
+            """,
+            (bookmark_id,),
+        ).fetchall()
+        return [cls._serialize_bookmark_log(r) for r in rows]
+
     def _serialize_bookmark(
         self,
         row: sqlite3.Row,
         *,
+        logs: list[dict[str, Any]],
         today_date: date,
         now_dt: datetime,
     ) -> dict[str, Any]:
-        raw_logs = json.loads(row["logs_json"]) if row["logs_json"] else []
-        logs: list[Any] = raw_logs if isinstance(raw_logs, list) else []
-
         elapsed_days: int | None = None
         days_remaining: int | None = None
         if row["kind"] == "since" and row["anchor_date"]:
@@ -4368,6 +4403,7 @@ class RosemaryService:
 
         return {
             "id": row["id"],
+            "idempotency_key": row["idempotency_key"],
             "title": row["title"],
             "kind": row["kind"],
             "scope": row["scope"],
@@ -4404,6 +4440,7 @@ class RosemaryService:
 
         return {
             "id": row["id"],
+            "idempotency_key": row["idempotency_key"],
             "title": row["title"],
             "notes": row["notes"],
             "due_at": row["due_at"],
@@ -4423,6 +4460,7 @@ class RosemaryService:
     def _serialize_postcard(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": row["id"],
+            "idempotency_key": row["idempotency_key"],
             "channel": row["channel"],
             "content": row["content"],
             "sensitivity": row["sensitivity"],
@@ -4430,6 +4468,17 @@ class RosemaryService:
             "archived_at": row["archived_at"],
             "created_at": row["created_at"],
         }
+
+    @staticmethod
+    def _clean_optional_idempotency_key(idempotency_key: str | None) -> str | None:
+        if idempotency_key is None:
+            return None
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValidationError(
+                "idempotency_key must be a non-empty string",
+                code="invalid_idempotency_key",
+            )
+        return idempotency_key.strip()
 
     # ------------------------------------------------------------------
     # Phase 1.5 Public Tools: bookmark, remind, postcard
@@ -4440,6 +4489,7 @@ class RosemaryService:
         action: str,
         *,
         bookmark_id: str | None = None,
+        idempotency_key: str | None = None,
         title: str | None = None,
         kind: str | None = None,
         scope: str | None = None,
@@ -4447,6 +4497,7 @@ class RosemaryService:
         expires_at: str | datetime | None = None,
         sensitivity: str | None = None,
         source_entry_id: str | None = None,
+        content: str | None = None,
         log_text: str | None = None,
         window_id: str | None = None,
         include_dark: bool = False,
@@ -4482,6 +4533,7 @@ class RosemaryService:
             else None
         )
         self._validate_pagination(limit, offset)
+        cleaned_idempotency_key = self._clean_optional_idempotency_key(idempotency_key)
 
         cleaned_bookmark_id: str | None = None
         if bookmark_id is not None:
@@ -4517,6 +4569,7 @@ class RosemaryService:
                 params.append(kind)
             where_sql = " AND ".join(clauses)
 
+            all_items: list[dict[str, Any]] = []
             with self.db.read_conn() as conn:
                 rows = conn.execute(
                     f"""
@@ -4528,12 +4581,12 @@ class RosemaryService:
                     params,
                 ).fetchall()
 
-            all_items: list[dict[str, Any]] = []
-            for r in rows:
-                item = self._serialize_bookmark(r, today_date=today_date, now_dt=now_dt)
-                if not include_closed and item["is_expired"]:
-                    continue
-                all_items.append(item)
+                for r in rows:
+                    logs = self._load_bookmark_logs(conn, bookmark_id=r["id"], include_dark=include_dark)
+                    item = self._serialize_bookmark(r, logs=logs, today_date=today_date, now_dt=now_dt)
+                    if not include_closed and item["is_expired"]:
+                        continue
+                    all_items.append(item)
 
             paged = all_items[offset : offset + limit]
             return {
@@ -4552,6 +4605,59 @@ class RosemaryService:
                 cleaned_title = title.strip()
 
             with self.db.write_tx() as conn:
+                if cleaned_idempotency_key is not None:
+                    existing_idem = conn.execute(
+                        "SELECT * FROM bookmarks WHERE idempotency_key = ?",
+                        (cleaned_idempotency_key,),
+                    ).fetchone()
+                    if existing_idem is not None:
+                        exp_scope = scope if scope is not None else "global"
+                        anchor_matches = (
+                            validated_anchor_date == existing_idem["anchor_date"]
+                            if validated_anchor_date is not None
+                            else (existing_idem["kind"] == "since" or existing_idem["anchor_date"] is None)
+                        )
+                        same_payload = (
+                            (cleaned_bookmark_id is None or cleaned_bookmark_id == existing_idem["id"])
+                            and cleaned_title == existing_idem["title"]
+                            and (kind is None or kind == existing_idem["kind"])
+                            and (
+                                (scope is None and cleaned_bookmark_id is not None)
+                                or exp_scope == existing_idem["scope"]
+                            )
+                            and anchor_matches
+                            and normalized_expires_at == existing_idem["expires_at"]
+                            and cleaned_source_entry_id == existing_idem["source_entry_id"]
+                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                        )
+                        if not same_payload:
+                            raise ConflictError(
+                                f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark payload.",
+                                code="idempotency_conflict",
+                                details={
+                                    "idempotency_key": cleaned_idempotency_key,
+                                    "existing_bookmark_id": existing_idem["id"],
+                                },
+                            )
+                        logs = self._load_bookmark_logs(
+                            conn,
+                            bookmark_id=existing_idem["id"],
+                            include_dark=(existing_idem["sensitivity"] == "dark"),
+                        )
+                        serialized = self._serialize_bookmark(
+                            existing_idem, logs=logs, today_date=today_date, now_dt=now_dt
+                        )
+                        return {
+                            "action": "upsert",
+                            "created": False,
+                            "deduplicated": True,
+                            "dedup_reason": "idempotency_key",
+                            "bookmark": serialized,
+                            "inherited_dark": False,
+                            "auto_upgraded": False,
+                            "matched_terms": [],
+                        }
+
                 effective_id = cleaned_bookmark_id if cleaned_bookmark_id is not None else _new_id("bm")
                 existing = conn.execute(
                     "SELECT * FROM bookmarks WHERE id = ?",
@@ -4595,13 +4701,14 @@ class RosemaryService:
                     conn.execute(
                         """
                         INSERT INTO bookmarks (
-                            id, title, kind, scope, anchor_date, expires_at,
-                            sensitivity, source_entry_id, logs_json, closed_at, updated_at
+                            id, idempotency_key, title, kind, scope, anchor_date, expires_at,
+                            sensitivity, source_entry_id, closed_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                         """,
                         (
                             effective_id,
+                            cleaned_idempotency_key,
                             effective_title,
                             effective_kind,
                             effective_scope,
@@ -4635,6 +4742,11 @@ class RosemaryService:
                         if existing["source_entry_id"] is not None
                         else cleaned_source_entry_id
                     )
+                    effective_idem_key = (
+                        existing["idempotency_key"]
+                        if existing["idempotency_key"] is not None
+                        else cleaned_idempotency_key
+                    )
 
                     final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                         conn,
@@ -4649,7 +4761,8 @@ class RosemaryService:
                     conn.execute(
                         """
                         UPDATE bookmarks
-                        SET title = ?,
+                        SET idempotency_key = ?,
+                            title = ?,
                             kind = ?,
                             scope = ?,
                             anchor_date = ?,
@@ -4660,6 +4773,7 @@ class RosemaryService:
                         WHERE id = ?
                         """,
                         (
+                            effective_idem_key,
                             effective_title,
                             effective_kind,
                             effective_scope,
@@ -4671,15 +4785,27 @@ class RosemaryService:
                             effective_id,
                         ),
                     )
+                    if existing["sensitivity"] != "dark" and final_sens == "dark":
+                        conn.execute(
+                            "UPDATE bookmark_logs SET sensitivity = 'dark' WHERE bookmark_id = ? AND sensitivity != 'dark'",
+                            (effective_id,),
+                        )
                     created = False
 
                 row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (effective_id,)).fetchone()
                 assert row is not None
-                serialized = self._serialize_bookmark(row, today_date=today_date, now_dt=now_dt)
+                logs = self._load_bookmark_logs(
+                    conn,
+                    bookmark_id=effective_id,
+                    include_dark=(row["sensitivity"] == "dark"),
+                )
+                serialized = self._serialize_bookmark(row, logs=logs, today_date=today_date, now_dt=now_dt)
 
             return {
                 "action": "upsert",
                 "created": created,
+                "deduplicated": False,
+                "dedup_reason": None,
                 "bookmark": serialized,
                 "inherited_dark": inherited_dark,
                 "auto_upgraded": auto_upgraded,
@@ -4689,12 +4815,65 @@ class RosemaryService:
         if action == "append_log":
             if cleaned_bookmark_id is None:
                 raise ValidationError("bookmark_id is required for append_log", code="missing_bookmark_id")
-            if not isinstance(log_text, str) or not log_text.strip():
-                raise ValidationError("log_text must be a non-empty string", code="missing_log_text")
+            raw_log_content = content if content is not None else log_text
+            if not isinstance(raw_log_content, str) or not raw_log_content.strip():
+                raise ValidationError(
+                    "content (or log_text) must be a non-empty string for append_log",
+                    code="missing_log_text",
+                )
+            cleaned_log_content = raw_log_content.strip()
             if window_id is not None and not isinstance(window_id, str):
                 raise ValidationError("window_id must be a string", code="invalid_window_id")
+            cleaned_window_id = window_id.strip() if isinstance(window_id, str) and window_id.strip() else None
 
             with self.db.write_tx() as conn:
+                if cleaned_idempotency_key is not None:
+                    existing_log = conn.execute(
+                        "SELECT * FROM bookmark_logs WHERE idempotency_key = ?",
+                        (cleaned_idempotency_key,),
+                    ).fetchone()
+                    if existing_log is not None:
+                        same_payload = (
+                            existing_log["bookmark_id"] == cleaned_bookmark_id
+                            and existing_log["content"] == cleaned_log_content
+                            and existing_log["window_id"] == cleaned_window_id
+                            and existing_log["source_entry_id"] == cleaned_source_entry_id
+                            and not (sensitivity == "dark" and existing_log["sensitivity"] != "dark")
+                        )
+                        if not same_payload:
+                            raise ConflictError(
+                                f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark log.",
+                                code="idempotency_conflict",
+                                details={
+                                    "idempotency_key": cleaned_idempotency_key,
+                                    "existing_log_id": existing_log["id"],
+                                },
+                            )
+                        parent_row = conn.execute(
+                            "SELECT * FROM bookmarks WHERE id = ?",
+                            (existing_log["bookmark_id"],),
+                        ).fetchone()
+                        assert parent_row is not None
+                        logs = self._load_bookmark_logs(
+                            conn,
+                            bookmark_id=parent_row["id"],
+                            include_dark=(parent_row["sensitivity"] == "dark"),
+                        )
+                        serialized = self._serialize_bookmark(
+                            parent_row, logs=logs, today_date=today_date, now_dt=now_dt
+                        )
+                        return {
+                            "action": "append_log",
+                            "deduplicated": True,
+                            "dedup_reason": "idempotency_key",
+                            "bookmark": serialized,
+                            "appended_log": self._serialize_bookmark_log(existing_log),
+                            "log_count": len(logs),
+                            "inherited_dark": False,
+                            "auto_upgraded": False,
+                            "matched_terms": [],
+                        }
+
                 row = conn.execute(
                     "SELECT * FROM bookmarks WHERE id = ?",
                     (cleaned_bookmark_id,),
@@ -4710,22 +4889,57 @@ class RosemaryService:
                         code="bookmark_closed",
                     )
 
-                raw_logs = json.loads(row["logs_json"]) if row["logs_json"] else []
-                logs: list[Any] = list(raw_logs) if isinstance(raw_logs, list) else []
-                entry: dict[str, Any] = {"ts": now_str, "text": log_text.strip()}
-                if isinstance(window_id, str) and window_id.strip():
-                    entry["window_id"] = window_id.strip()
-                logs.append(entry)
-
+                log_id = _new_id("bml")
                 final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                     conn,
                     requested_sensitivity=sensitivity,
                     existing_sensitivity=row["sensitivity"],
-                    texts_to_scan=[log_text],
+                    texts_to_scan=[cleaned_log_content],
                     source_entry_id=cleaned_source_entry_id,
-                    target_type="bookmark",
-                    target_id=cleaned_bookmark_id,
+                    target_type="bookmark_log",
+                    target_id=log_id,
                 )
+                if row["sensitivity"] == "dark" and sensitivity != "dark":
+                    inherited_dark = True
+
+                # Record bidirectional/lineage sensitivity links
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO sensitivity_links (source_type, source_id, target_type, target_id)
+                    VALUES ('bookmark', ?, 'bookmark_log', ?)
+                    """,
+                    (cleaned_bookmark_id, log_id),
+                )
+                if cleaned_source_entry_id is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sensitivity_links (source_type, source_id, target_type, target_id)
+                        VALUES ('entry', ?, 'bookmark', ?)
+                        """,
+                        (cleaned_source_entry_id, cleaned_bookmark_id),
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO bookmark_logs (
+                        id, bookmark_id, idempotency_key, content, sensitivity,
+                        source_entry_id, window_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        log_id,
+                        cleaned_bookmark_id,
+                        cleaned_idempotency_key,
+                        cleaned_log_content,
+                        final_sens,
+                        cleaned_source_entry_id,
+                        cleaned_window_id,
+                        now_str,
+                    ),
+                )
+
+                parent_sens = "dark" if (row["sensitivity"] == "dark" or final_sens == "dark") else "light"
                 effective_source_entry_id = (
                     row["source_entry_id"]
                     if row["source_entry_id"] is not None
@@ -4735,31 +4949,46 @@ class RosemaryService:
                 conn.execute(
                     """
                     UPDATE bookmarks
-                    SET logs_json = ?,
-                        sensitivity = ?,
+                    SET sensitivity = ?,
                         source_entry_id = ?,
                         updated_at = ?
                     WHERE id = ?
                     """,
                     (
-                        json.dumps(logs, ensure_ascii=False),
-                        final_sens,
+                        parent_sens,
                         effective_source_entry_id,
                         now_str,
                         cleaned_bookmark_id,
                     ),
                 )
+                if row["sensitivity"] != "dark" and parent_sens == "dark":
+                    conn.execute(
+                        "UPDATE bookmark_logs SET sensitivity = 'dark' WHERE bookmark_id = ? AND sensitivity != 'dark'",
+                        (cleaned_bookmark_id,),
+                    )
+
                 updated_row = conn.execute(
                     "SELECT * FROM bookmarks WHERE id = ?",
                     (cleaned_bookmark_id,),
                 ).fetchone()
-                assert updated_row is not None
-                serialized = self._serialize_bookmark(updated_row, today_date=today_date, now_dt=now_dt)
+                log_row = conn.execute("SELECT * FROM bookmark_logs WHERE id = ?", (log_id,)).fetchone()
+                assert updated_row is not None and log_row is not None
+                logs = self._load_bookmark_logs(
+                    conn,
+                    bookmark_id=cleaned_bookmark_id,
+                    include_dark=(updated_row["sensitivity"] == "dark"),
+                )
+                serialized = self._serialize_bookmark(
+                    updated_row, logs=logs, today_date=today_date, now_dt=now_dt
+                )
+                appended_log = self._serialize_bookmark_log(log_row)
 
             return {
                 "action": "append_log",
+                "deduplicated": False,
+                "dedup_reason": None,
                 "bookmark": serialized,
-                "appended_log": entry,
+                "appended_log": appended_log,
                 "log_count": len(logs),
                 "inherited_dark": inherited_dark,
                 "auto_upgraded": auto_upgraded,
@@ -4781,7 +5010,12 @@ class RosemaryService:
                     code="bookmark_not_found",
                 )
             if row["closed_at"] is not None:
-                serialized = self._serialize_bookmark(row, today_date=today_date, now_dt=now_dt)
+                logs = self._load_bookmark_logs(
+                    conn,
+                    bookmark_id=cleaned_bookmark_id,
+                    include_dark=(row["sensitivity"] == "dark"),
+                )
+                serialized = self._serialize_bookmark(row, logs=logs, today_date=today_date, now_dt=now_dt)
                 return {
                     "action": "close",
                     "already_closed": True,
@@ -4797,7 +5031,14 @@ class RosemaryService:
                 (cleaned_bookmark_id,),
             ).fetchone()
             assert updated_row is not None
-            serialized = self._serialize_bookmark(updated_row, today_date=today_date, now_dt=now_dt)
+            logs = self._load_bookmark_logs(
+                conn,
+                bookmark_id=cleaned_bookmark_id,
+                include_dark=(updated_row["sensitivity"] == "dark"),
+            )
+            serialized = self._serialize_bookmark(
+                updated_row, logs=logs, today_date=today_date, now_dt=now_dt
+            )
 
         return {
             "action": "close",
@@ -4810,6 +5051,7 @@ class RosemaryService:
         action: str,
         *,
         reminder_id: str | None = None,
+        idempotency_key: str | None = None,
         title: str | None = None,
         notes: str | None = None,
         due_at: str | datetime | None = None,
@@ -4836,6 +5078,7 @@ class RosemaryService:
                 code="invalid_remind_action",
             )
         self._validate_pagination(limit, offset)
+        cleaned_idempotency_key = self._clean_optional_idempotency_key(idempotency_key)
 
         cleaned_reminder_id: str | None = None
         if reminder_id is not None:
@@ -4906,6 +5149,48 @@ class RosemaryService:
             )
 
             with self.db.write_tx() as conn:
+                if cleaned_idempotency_key is not None:
+                    existing_idem = conn.execute(
+                        "SELECT * FROM reminders WHERE idempotency_key = ?",
+                        (cleaned_idempotency_key,),
+                    ).fetchone()
+                    if existing_idem is not None:
+                        exp_rec, exp_int = self._validate_recurrence(recurrence, recurrence_interval)
+                        due_matches = (
+                            normalized_due_at == existing_idem["due_at"]
+                            if normalized_due_at is not None
+                            else (existing_idem["recurrence"] is not None or existing_idem["due_at"] is None)
+                        )
+                        same_payload = (
+                            (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
+                            and cleaned_title == existing_idem["title"]
+                            and notes == existing_idem["notes"]
+                            and due_matches
+                            and exp_rec == existing_idem["recurrence"]
+                            and exp_int == existing_idem["recurrence_interval"]
+                            and cleaned_source_entry_id == existing_idem["source_entry_id"]
+                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                        )
+                        if not same_payload:
+                            raise ConflictError(
+                                f"Idempotency key {cleaned_idempotency_key!r} was already used for a different reminder payload.",
+                                code="idempotency_conflict",
+                                details={
+                                    "idempotency_key": cleaned_idempotency_key,
+                                    "existing_reminder_id": existing_idem["id"],
+                                },
+                            )
+                        return {
+                            "action": "upsert",
+                            "created": False,
+                            "deduplicated": True,
+                            "dedup_reason": "idempotency_key",
+                            "reminder": self._serialize_reminder(existing_idem, now_dt=now_dt),
+                            "inherited_dark": False,
+                            "auto_upgraded": False,
+                            "matched_terms": [],
+                        }
+
                 effective_id = cleaned_reminder_id if cleaned_reminder_id is not None else _new_id("rem")
                 existing = conn.execute(
                     "SELECT * FROM reminders WHERE id = ?",
@@ -4938,14 +5223,15 @@ class RosemaryService:
                     conn.execute(
                         """
                         INSERT INTO reminders (
-                            id, title, notes, due_at, recurrence, recurrence_interval,
+                            id, idempotency_key, title, notes, due_at, recurrence, recurrence_interval,
                             sensitivity, source_entry_id, completed_at, snoozed_until,
                             deleted_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
                         """,
                         (
                             effective_id,
+                            cleaned_idempotency_key,
                             effective_title,
                             effective_notes,
                             effective_due_at,
@@ -4988,6 +5274,11 @@ class RosemaryService:
                         if existing["source_entry_id"] is not None
                         else cleaned_source_entry_id
                     )
+                    effective_idem_key = (
+                        existing["idempotency_key"]
+                        if existing["idempotency_key"] is not None
+                        else cleaned_idempotency_key
+                    )
                     final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                         conn,
                         requested_sensitivity=sensitivity,
@@ -5001,7 +5292,8 @@ class RosemaryService:
                     conn.execute(
                         """
                         UPDATE reminders
-                        SET title = ?,
+                        SET idempotency_key = ?,
+                            title = ?,
                             notes = ?,
                             due_at = ?,
                             recurrence = ?,
@@ -5012,6 +5304,7 @@ class RosemaryService:
                         WHERE id = ?
                         """,
                         (
+                            effective_idem_key,
                             effective_title,
                             effective_notes,
                             effective_due_at,
@@ -5032,6 +5325,8 @@ class RosemaryService:
             return {
                 "action": "upsert",
                 "created": created,
+                "deduplicated": False,
+                "dedup_reason": None,
                 "reminder": serialized,
                 "inherited_dark": inherited_dark,
                 "auto_upgraded": auto_upgraded,
@@ -5238,6 +5533,7 @@ class RosemaryService:
         action: str,
         *,
         postcard_id: str | None = None,
+        idempotency_key: str | None = None,
         channel: str | None = None,
         content: str | None = None,
         sensitivity: str | None = None,
@@ -5255,6 +5551,7 @@ class RosemaryService:
                 code="invalid_postcard_action",
             )
         self._validate_pagination(limit, offset)
+        cleaned_idempotency_key = self._clean_optional_idempotency_key(idempotency_key)
 
         cleaned_postcard_id: str | None = None
         if postcard_id is not None:
@@ -5315,6 +5612,37 @@ class RosemaryService:
             pc_id = _new_id("pc")
 
             with self.db.write_tx() as conn:
+                if cleaned_idempotency_key is not None:
+                    existing_idem = conn.execute(
+                        "SELECT * FROM postcards WHERE idempotency_key = ?",
+                        (cleaned_idempotency_key,),
+                    ).fetchone()
+                    if existing_idem is not None:
+                        same_payload = (
+                            existing_idem["channel"] == effective_channel
+                            and existing_idem["content"] == content
+                            and existing_idem["source_entry_id"] == cleaned_source_entry_id
+                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                        )
+                        if not same_payload:
+                            raise ConflictError(
+                                f"Idempotency key {cleaned_idempotency_key!r} was already used for a different postcard payload.",
+                                code="idempotency_conflict",
+                                details={
+                                    "idempotency_key": cleaned_idempotency_key,
+                                    "existing_postcard_id": existing_idem["id"],
+                                },
+                            )
+                        return {
+                            "action": "write",
+                            "deduplicated": True,
+                            "dedup_reason": "idempotency_key",
+                            "postcard": self._serialize_postcard(existing_idem),
+                            "inherited_dark": False,
+                            "auto_upgraded": False,
+                            "matched_terms": [],
+                        }
+
                 final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                     conn,
                     requested_sensitivity=sensitivity,
@@ -5327,12 +5655,14 @@ class RosemaryService:
                 conn.execute(
                     """
                     INSERT INTO postcards (
-                        id, channel, content, sensitivity, source_entry_id, archived_at, created_at
+                        id, idempotency_key, channel, content, sensitivity,
+                        source_entry_id, archived_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, NULL, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         pc_id,
+                        cleaned_idempotency_key,
                         effective_channel,
                         content,
                         final_sens,
@@ -5346,6 +5676,8 @@ class RosemaryService:
 
             return {
                 "action": "write",
+                "deduplicated": False,
+                "dedup_reason": None,
                 "postcard": serialized,
                 "inherited_dark": inherited_dark,
                 "auto_upgraded": auto_upgraded,

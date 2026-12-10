@@ -19,7 +19,7 @@ from rosemary.backup import (
     verify_sqlite_integrity,
 )
 from rosemary.config import RosemaryConfig
-from rosemary.db import DEFAULT_BOOT_DOCS, Database
+from rosemary.db import CURRENT_SCHEMA_VERSION, DEFAULT_BOOT_DOCS, Database
 from rosemary.errors import (
     ConflictError,
     NotFoundError,
@@ -30,7 +30,9 @@ from rosemary.errors import (
 from rosemary.exporter import export_markdown
 from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
 from rosemary.mcp_server import (
+    MCP_TOOL_NAMES,
     PHASE1_MCP_TOOL_NAMES,
+    PHASE15_MCP_TOOL_NAMES,
     create_mcp_server,
     create_mcp_streamable_http_app,
     run_stdio,
@@ -91,6 +93,7 @@ __all__ = [
     "__version__",
     "RosemaryConfig",
     "Database",
+    "CURRENT_SCHEMA_VERSION",
     "DEFAULT_BOOT_DOCS",
     "SensitivityScanner",
     "RosemaryService",
@@ -136,6 +139,8 @@ __all__ = [
     "redact_query_string",
     "redact_text",
     "PHASE1_MCP_TOOL_NAMES",
+    "PHASE15_MCP_TOOL_NAMES",
+    "MCP_TOOL_NAMES",
     "create_mcp_server",
     "create_mcp_streamable_http_app",
     "run_stdio",

@@ -320,6 +320,7 @@ def test_schema_pragmas_and_boot_idempotency(tmp_path: Path) -> None:
             "part_embeddings",
             "summaries",
             "bookmarks",
+            "bookmark_logs",
             "reminders",
             "postcards",
             "conflicts",
