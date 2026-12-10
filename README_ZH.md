@@ -23,8 +23,8 @@
     - `wake`：只读 Prompt-Cache 友好开机视图（严格静态前缀 → `---动态区---` → 动态后缀）。
     - `ink`：秒落盘写入并同步建立 FTS5 索引；支持 `idempotency_key`（同 key 不同内容报 409）、透明防重回执 `dedup_reason`（`"idempotency_key"` | `"recent_window"`）以及 `allow_duplicate=False`（需要时显式强写）。
     - `leaf`：精确翻页读取原文、文档目录与派生状态（每条固定返回 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`）。
-    - `recall`：中文 BM25 + 向量 RRF 混合检索（日记按 `diary_date` 过滤，默认 `include_dark=False`）。
-    - `mend`：严格匹配的 `patch_entry`、`edit_entry`、`undo_entry`、`set_sensitivity`、30 天回收站 `soft_delete`、`restore`、`set_doc_status` 与 `retry_derivation`。
+    - `recall`：中文 BM25 + 向量 RRF 混合检索，支持加权随机旧回忆 `mode="flashback"`（日记按 `diary_date` 过滤，默认 `include_dark=False`，自动排除 `boot` 与沉底片段）。
+    - `mend`：严格匹配的 `patch_entry`、`edit_entry`、`undo_entry`、`set_sensitivity`、30 天回收站 `soft_delete`、`restore`、`set_doc_status`、冲突治理 `supersede_part`（重拆片段自动保留过期沉底标记）/`dismiss_conflict` 与 `retry_derivation`。
   - **1.5 期（3 个陪伴与多窗协作工具）**：
     - `bookmark`：活状态书签（`since` 过切天自动 `+1` 且超 30 天未动温和提醒、`countdown` 截止日锚点到期自动收起、`ongoing`），独立 `bookmark_logs` 表实现多窗并发安全 `append_log`（开机展示最近 5 条），支持 `scope`（`global` | `talk` | `code`）隔离与 `idempotency_key` 409 防重。
     - `remind`：独立待办与定时/周期提醒（`daily` / `weekly` / `monthly` / `yearly` / `every_n_days`，含月末/闰日日历截断），未到期或延后（`snooze`）期间不占 `wake` 视野，支持软删除与 `idempotency_key` 409 防重。
@@ -54,7 +54,7 @@ rosemary serve --host 0.0.0.0 --port 8000
 HTTP 与 MCP 接口（支持 `Authorization: Bearer <token>` 或 `?token=<token>` 鉴权）：
 - **MCP Streamable HTTP**：`http://<host>:8000/mcp`
 - **MCP stdio**：`rosemary stdio`
-- **统一 REST API**：`POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}`
+- **统一 REST API**：`POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}` 及 `GET /api/v1/conflicts`
 - **自动浮现 Hook**：`POST http://<host>:8000/recall-hook`（Claude Code 与 Telegram Bridge 接入模板见 [`examples/hooks/`](examples/hooks/)）
 - **健康检查**：`GET http://<host>:8000/health`（公开接口，不含任何敏感信息）
 

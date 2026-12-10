@@ -7,6 +7,11 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from rosemary.conflicts import (
+    detect_and_record_conflicts,
+    resolve_preserved_supersession,
+    snapshot_part_supersessions,
+)
 from rosemary.providers import EmbeddingProvider, LLMProvider, pack_vector, rule_split_segment
 from rosemary.retrieval import load_light_boot_custom_terms
 from rosemary.summaries import generate_day_summary, generate_week_summary
@@ -375,6 +380,8 @@ class DerivationWorker:
                     "actual_version": int(current["version"]) if current is not None else None,
                 }
 
+            by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, entry_id)
+
             old_part_ids = [
                 r["id"]
                 for r in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (entry_id,)).fetchall()
@@ -387,11 +394,25 @@ class DerivationWorker:
                     f"DELETE FROM conflicts WHERE new_part_id IN ({placeholders}) OR existing_part_id IN ({placeholders})",
                     old_part_ids + old_part_ids,
                 )
+                conn.execute(
+                    f"""
+                    DELETE FROM sensitivity_links
+                    WHERE (source_type = 'part' AND source_id IN ({placeholders}))
+                       OR (target_type = 'part' AND target_id IN ({placeholders}))
+                    """,
+                    old_part_ids + old_part_ids,
+                )
                 conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
 
             new_part_ids: list[str] = []
             for part_index, spec in enumerate(derived_specs):
                 part_id = _new_part_id()
+                sup_at, sup_by, sup_reason = resolve_preserved_supersession(
+                    seg_id=spec["seg_id"],
+                    content=spec["content"],
+                    by_seg_content=by_seg_content,
+                    uniform_by_seg=uniform_by_seg,
+                )
                 conn.execute(
                     """
                     INSERT INTO parts (
@@ -400,7 +421,7 @@ class DerivationWorker:
                         superseded_at, superseded_by_part_id, supersede_reason,
                         deleted_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         part_id,
@@ -414,6 +435,9 @@ class DerivationWorker:
                         spec["is_verbatim"],
                         spec["is_playful"],
                         spec["keep_longer"],
+                        sup_at,
+                        sup_by,
+                        sup_reason,
                         now_str,
                     ),
                 )
@@ -444,6 +468,23 @@ class DerivationWorker:
                 (now_str, entry_id, expected_version),
             )
 
+        conflicts_detected = 0
+        if (
+            not bool(payload.get("skip_conflict_check", False))
+            and doc["doc_type"] != "boot"
+            and new_part_ids
+        ):
+            created_conflicts = detect_and_record_conflicts(
+                self.service.db,
+                tokenizer=self.service.tokenizer,
+                entry_id=entry_id,
+                new_part_ids=new_part_ids,
+                llm_provider=self.llm_provider,
+                allow_external_dark_derivation=allow_ext_dark,
+                now_str=now_str,
+            )
+            conflicts_detected = len(created_conflicts)
+
         return {
             "action": "derived",
             "entry_id": entry_id,
@@ -451,6 +492,7 @@ class DerivationWorker:
             "part_ids": new_part_ids,
             "part_count": len(new_part_ids),
             "embedded_model": embed_model_name,
+            "conflicts_detected": conflicts_detected,
         }
 
     def _handle_refresh_summary(

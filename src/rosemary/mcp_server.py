@@ -52,6 +52,7 @@ def create_mcp_server(
         channel: str | None = None,
         token_budget: int | None = None,
         now: str | None = None,
+        flashback_seed: int | None = None,
     ) -> dict[str, Any]:
         try:
             return service.wake(
@@ -60,6 +61,7 @@ def create_mcp_server(
                 channel=channel,
                 token_budget=token_budget,
                 now=now,
+                flashback_seed=flashback_seed,
             )
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc
@@ -165,6 +167,9 @@ def create_mcp_server(
         only_key: bool = False,
         context_window: int = 1,
         limit: int = 8,
+        flashback_seed: int | None = None,
+        exclude_recent_days: int = 7,
+        now: str | None = None,
     ) -> dict[str, Any]:
         try:
             return service.recall(
@@ -179,6 +184,9 @@ def create_mcp_server(
                 only_key=only_key,
                 context_window=context_window,
                 limit=limit,
+                flashback_seed=flashback_seed,
+                exclude_recent_days=exclude_recent_days,
+                now=now,
             )
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc
@@ -186,9 +194,10 @@ def create_mcp_server(
     @mcp.tool(
         name="mend",
         description=(
-            "Modify, patch, undo, reclassify, soft-delete, restore, archive, or retry derivation. "
+            "Modify, patch, undo, reclassify, soft-delete, restore, archive, supersede outdated parts, "
+            "dismiss conflicts, or retry derivation. "
             "Allowed actions: 'patch_entry', 'edit_entry', 'undo_entry', 'set_sensitivity', "
-            "'soft_delete', 'restore', 'set_doc_status', 'retry_derivation'. "
+            "'soft_delete', 'restore', 'set_doc_status', 'retry_derivation', 'supersede_part', 'dismiss_conflict'. "
             "Irreversible 'purge' is strictly forbidden on MCP."
         ),
     )
@@ -196,6 +205,9 @@ def create_mcp_server(
         action: str,
         entry_id: str | None = None,
         doc_id: str | None = None,
+        part_id: str | None = None,
+        conflict_id: str | None = None,
+        superseded_by_part_id: str | None = None,
         expected_version: int | None = None,
         patches: list[dict[str, str]] | None = None,
         segments: list[dict[str, Any]] | None = None,
@@ -218,6 +230,9 @@ def create_mcp_server(
                 action=action,
                 entry_id=entry_id,
                 doc_id=doc_id,
+                part_id=part_id,
+                conflict_id=conflict_id,
+                superseded_by_part_id=superseded_by_part_id,
                 expected_version=expected_version,
                 patches=patches,
                 segments=segments,

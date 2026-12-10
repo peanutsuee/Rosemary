@@ -28,6 +28,10 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
         "ROSEMARY_ALLOW_EXTERNAL_DARK_DERIVATION",
         "ALLOW_EXTERNAL_DARK_DERIVATION",
     ),
+    "wake_flashback_probability": (
+        "ROSEMARY_WAKE_FLASHBACK_PROBABILITY",
+        "WAKE_FLASHBACK_PROBABILITY",
+    ),
     "trash_retention_days": ("ROSEMARY_TRASH_RETENTION_DAYS", "TRASH_RETENTION_DAYS"),
     "backup_monitor_enabled": ("ROSEMARY_BACKUP_MONITOR_ENABLED", "BACKUP_MONITOR_ENABLED"),
     "backup_alert_hours": ("ROSEMARY_BACKUP_ALERT_HOURS", "BACKUP_ALERT_HOURS"),
@@ -60,6 +64,7 @@ class RosemaryConfig(BaseModel):
 
     sensitive_wordlist_path: Path | None = Field(default=None)
     allow_external_dark_derivation: bool = Field(default=True)
+    wake_flashback_probability: float = Field(default=0.0)
     trash_retention_days: int = Field(default=30)
 
     # Backup monitoring & optional remote hot-backup endpoint (disabled by default)
@@ -130,6 +135,13 @@ class RosemaryConfig(BaseModel):
         if value is None:
             return ""
         return str(value).strip()
+
+    @field_validator("wake_flashback_probability")
+    @classmethod
+    def _validate_wake_flashback_probability(cls, value: float) -> float:
+        if value < 0.0 or value > 1.0:
+            raise ValueError("wake_flashback_probability must be between 0.0 and 1.0")
+        return float(value)
 
     @field_validator("trash_retention_days")
     @classmethod

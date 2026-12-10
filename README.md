@@ -23,8 +23,8 @@ See [DESIGN.md](DESIGN.md) for the full architecture specification and [PROMPT.m
     - `wake`: Read-only Prompt-Cache-friendly startup view (static prefix -> `---动态区---` -> dynamic suffix).
     - `ink`: Write/append entries with immediate FTS5 indexing, `idempotency_key` (409 conflict guard), explicit `dedup_reason` (`"idempotency_key"` | `"recent_window"`), and `allow_duplicate=False` opt-out for intentional repeats.
     - `leaf`: Exact pagination over original entries, document catalogs, and derivation status (always returning `occurred_start`, `recorded_tz`, `diary_date`, and `created_at`).
-    - `recall`: Chinese hybrid BM25 + vector RRF search (diaries filtered by `diary_date`; `include_dark=False` default).
-    - `mend`: Strict `patch_entry`, `edit_entry`, `undo_entry`, `set_sensitivity`, `soft_delete` (30-day trash), `restore`, `set_doc_status`, and `retry_derivation`.
+    - `recall`: Chinese hybrid BM25 + vector RRF search plus weighted `mode="flashback"` serendipitous recall (diaries filtered by `diary_date`; `include_dark=False` default, auto-excludes `boot`/superseded).
+    - `mend`: Strict `patch_entry`, `edit_entry`, `undo_entry`, `set_sensitivity`, `soft_delete` (30-day trash), `restore`, `set_doc_status`, `supersede_part` (with `superseded_at` persistence across rebuilds), `dismiss_conflict`, and `retry_derivation`.
   - **Phase 1.5 (3 companion & multi-window tools)**:
     - `bookmark`: Living status anchors (`since` auto `+1` across `DAY_CUTOFF` with >30-day stale reminder, `countdown` auto-collapsing after expiry, `ongoing`), concurrency-safe `append_log` persisted in the dedicated `bookmark_logs` table (latest 5 in `wake`), scope filtering (`global` | `talk` | `code`), and `idempotency_key` 409 protection.
     - `remind`: Independent todos and scheduled/recurring reminders (`daily` / `weekly` / `monthly` / `yearly` / `every_n_days` with calendar clamping), future/snoozed hiding from `wake`, soft delete, and `idempotency_key` 409 protection.
@@ -54,7 +54,7 @@ rosemary serve --host 0.0.0.0 --port 8000
 HTTP & MCP endpoints (protected by `Authorization: Bearer <token>` or `?token=<token>`):
 - **MCP Streamable HTTP**: `http://<host>:8000/mcp`
 - **MCP stdio**: `rosemary stdio`
-- **Unified REST API**: `POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}`
+- **Unified REST API**: `POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}` & `GET /api/v1/conflicts`
 - **Auto-surfacing hook**: `POST http://<host>:8000/recall-hook` (see [`examples/hooks/`](examples/hooks/) for Claude Code & Telegram bridge templates)
 - **Health check**: `GET http://<host>:8000/health` (public, zero sensitive info)
 

@@ -19,6 +19,7 @@ from rosemary.backup import (
     verify_sqlite_integrity,
 )
 from rosemary.config import RosemaryConfig
+from rosemary.conflicts import detect_and_record_conflicts
 from rosemary.db import CURRENT_SCHEMA_VERSION, DEFAULT_BOOT_DOCS, Database
 from rosemary.errors import (
     ConflictError,
@@ -98,6 +99,7 @@ __all__ = [
     "SensitivityScanner",
     "RosemaryService",
     "DerivationWorker",
+    "detect_and_record_conflicts",
     "LLMProvider",
     "EmbeddingProvider",
     "RuleBasedLLMProvider",

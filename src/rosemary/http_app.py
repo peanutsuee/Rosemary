@@ -63,6 +63,7 @@ class WakeRequest(BaseModel):
     token_budget: int | None = None
     now: str | None = None
     lazy_seal: bool = True
+    flashback_seed: int | None = None
 
 
 class InkRequest(BaseModel):
@@ -114,12 +115,18 @@ class RecallRequest(BaseModel):
     exclude_doc_types: list[str] | None = None
     exclude_entry_ids: list[str] | None = None
     min_score: float | None = None
+    flashback_seed: int | None = None
+    exclude_recent_days: int = 7
+    now: str | None = None
 
 
 class MendRequest(BaseModel):
     action: str
     entry_id: str | None = None
     doc_id: str | None = None
+    part_id: str | None = None
+    conflict_id: str | None = None
+    superseded_by_part_id: str | None = None
     expected_version: int | None = None
     patches: list[dict[str, str]] | None = None
     segments: list[dict[str, Any]] | None = None
@@ -448,6 +455,7 @@ def create_app(
             token_budget=payload.token_budget,
             now=payload.now,
             lazy_seal=payload.lazy_seal,
+            flashback_seed=payload.flashback_seed,
         )
 
     @app.post("/api/v1/ink", dependencies=[Depends(require_main_auth)])
@@ -505,6 +513,9 @@ def create_app(
             exclude_doc_types=payload.exclude_doc_types,
             exclude_entry_ids=payload.exclude_entry_ids,
             min_score=payload.min_score,
+            flashback_seed=payload.flashback_seed,
+            exclude_recent_days=payload.exclude_recent_days,
+            now=payload.now,
         )
 
     @app.post("/api/v1/mend", dependencies=[Depends(require_main_auth)])
@@ -513,6 +524,9 @@ def create_app(
             action=payload.action,
             entry_id=payload.entry_id,
             doc_id=payload.doc_id,
+            part_id=payload.part_id,
+            conflict_id=payload.conflict_id,
+            superseded_by_part_id=payload.superseded_by_part_id,
             expected_version=payload.expected_version,
             patches=payload.patches,
             segments=payload.segments,
@@ -590,6 +604,20 @@ def create_app(
             now=payload.now,
             limit=payload.limit,
             offset=payload.offset,
+        )
+
+    @app.get("/api/v1/conflicts", dependencies=[Depends(require_main_auth)])
+    def api_list_conflicts(
+        include_dark: bool = False,
+        status: str | None = "pending",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return service.list_conflicts(
+            include_dark=include_dark,
+            status=status,
+            limit=limit,
+            offset=offset,
         )
 
     # ------------------------------------------------------------------

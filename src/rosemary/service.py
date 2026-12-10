@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import math
+import random
 import re
 import sqlite3
 import uuid
@@ -16,6 +17,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from rosemary.config import RosemaryConfig
+from rosemary.conflicts import resolve_preserved_supersession, snapshot_part_supersessions
 from rosemary.db import Database
 from rosemary.errors import (
     ConflictError,
@@ -54,8 +56,11 @@ _VALID_MEND_ACTIONS = frozenset(
         "restore",
         "set_doc_status",
         "retry_derivation",
+        "supersede_part",
+        "dismiss_conflict",
     }
 )
+_VALID_CONFLICT_STATUSES = frozenset({"pending", "superseded", "dismissed"})
 _VALID_BOOKMARK_ACTIONS = frozenset({"list", "upsert", "append_log", "close"})
 _VALID_BOOKMARK_KINDS = frozenset({"since", "countdown", "ongoing"})
 _VALID_BOOKMARK_SCOPES = frozenset({"global", "talk", "code"})
@@ -467,11 +472,21 @@ class RosemaryService:
         doc_id: str,
         segments: list[dict[str, Any]],
         now_str: str,
+        supersession_by_seg_content: dict[tuple[str, str], tuple[str, str | None, str | None]] | None = None,
+        uniform_supersession_by_seg: dict[str, tuple[str, str | None, str | None]] | None = None,
     ) -> list[str]:
         part_ids: list[str] = []
+        by_sc = supersession_by_seg_content or {}
+        by_seg = uniform_supersession_by_seg or {}
         for idx, seg in enumerate(segments):
             part_id = _new_id("prt")
             source = "verbatim_bypass" if seg["verbatim"] else "raw_fallback"
+            sup_at, sup_by, sup_reason = resolve_preserved_supersession(
+                seg_id=seg["seg_id"],
+                content=seg["content"],
+                by_seg_content=by_sc,
+                uniform_by_seg=by_seg,
+            )
             conn.execute(
                 """
                 INSERT INTO parts (
@@ -480,7 +495,7 @@ class RosemaryService:
                     superseded_at, superseded_by_part_id, supersede_reason,
                     deleted_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
                 (
                     part_id,
@@ -494,6 +509,9 @@ class RosemaryService:
                     int(bool(seg["verbatim"])),
                     int(bool(seg["playful"])),
                     int(bool(seg["keep_longer"])),
+                    sup_at,
+                    sup_by,
+                    sup_reason,
                     now_str,
                 ),
             )
@@ -514,6 +532,7 @@ class RosemaryService:
         segments: list[dict[str, Any]],
         now_str: str,
     ) -> list[str]:
+        by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, entry_id)
         old_part_rows = conn.execute("SELECT id FROM parts WHERE entry_id = ?", (entry_id,)).fetchall()
         old_part_ids = [row["id"] for row in old_part_rows]
         if old_part_ids:
@@ -524,6 +543,14 @@ class RosemaryService:
                 f"DELETE FROM conflicts WHERE new_part_id IN ({placeholders}) OR existing_part_id IN ({placeholders})",
                 old_part_ids + old_part_ids,
             )
+            conn.execute(
+                f"""
+                DELETE FROM sensitivity_links
+                WHERE (source_type = 'part' AND source_id IN ({placeholders}))
+                   OR (target_type = 'part' AND target_id IN ({placeholders}))
+                """,
+                old_part_ids + old_part_ids,
+            )
             conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
         return self._insert_immediate_parts(
             conn,
@@ -531,6 +558,8 @@ class RosemaryService:
             doc_id=doc_id,
             segments=segments,
             now_str=now_str,
+            supersession_by_seg_content=by_seg_content,
+            uniform_supersession_by_seg=uniform_by_seg,
         )
 
     def _record_and_prune_revisions(
@@ -1449,6 +1478,9 @@ class RosemaryService:
         *,
         entry_id: str | None = None,
         doc_id: str | None = None,
+        part_id: str | None = None,
+        conflict_id: str | None = None,
+        superseded_by_part_id: str | None = None,
         expected_version: int | None = None,
         patches: list[dict[str, str]] | None = None,
         segments: list[dict[str, Any]] | None = None,
@@ -1461,7 +1493,7 @@ class RosemaryService:
         reason: str | None = None,
         now: str | datetime | None = None,
     ) -> dict[str, Any]:
-        """Modify, undo, reclassify, soft-delete, restore, archive, or retry entries/docs."""
+        """Modify, undo, reclassify, soft-delete, restore, archive, supersede, dismiss conflicts, or retry."""
         if action == "purge":
             raise PermissionDeniedError(
                 "Irreversible purge is restricted to human/CLI operations and is never exposed via mend.",
@@ -1532,6 +1564,19 @@ class RosemaryService:
                 doc_id=doc_id,
                 status=status,
                 now_str=now_str,
+            )
+        if action == "supersede_part":
+            return self._mend_supersede_part(
+                part_id=part_id,
+                conflict_id=conflict_id,
+                superseded_by_part_id=superseded_by_part_id,
+                reason=reason,
+                now_str=now_str,
+            )
+        if action == "dismiss_conflict":
+            return self._mend_dismiss_conflict(
+                conflict_id=conflict_id,
+                reason=reason,
             )
         # retry_derivation
         return self._mend_retry_derivation(
@@ -2586,6 +2631,259 @@ class RosemaryService:
             "derivation_status": "pending",
         }
 
+    def _mend_supersede_part(
+        self,
+        *,
+        part_id: str | None,
+        conflict_id: str | None,
+        superseded_by_part_id: str | None,
+        reason: str | None,
+        now_str: str,
+    ) -> dict[str, Any]:
+        cleaned_conflict_id = (
+            conflict_id.strip() if isinstance(conflict_id, str) and conflict_id.strip() else None
+        )
+        cleaned_part_id = part_id.strip() if isinstance(part_id, str) and part_id.strip() else None
+        cleaned_by_id = (
+            superseded_by_part_id.strip()
+            if isinstance(superseded_by_part_id, str) and superseded_by_part_id.strip()
+            else None
+        )
+        if cleaned_conflict_id is None and cleaned_part_id is None:
+            raise ValidationError(
+                "part_id or conflict_id is required for supersede_part",
+                code="missing_part_id",
+            )
+
+        with self.db.write_tx() as conn:
+            conflict_row: sqlite3.Row | None = None
+            if cleaned_conflict_id is not None:
+                conflict_row = conn.execute(
+                    "SELECT * FROM conflicts WHERE id = ?",
+                    (cleaned_conflict_id,),
+                ).fetchone()
+                if conflict_row is None:
+                    raise NotFoundError(
+                        f"Conflict not found: {cleaned_conflict_id}",
+                        code="conflict_not_found",
+                    )
+                target_part_id = cleaned_part_id or str(conflict_row["existing_part_id"])
+                eff_superseded_by = cleaned_by_id or str(conflict_row["new_part_id"])
+            else:
+                assert cleaned_part_id is not None
+                target_part_id = cleaned_part_id
+                eff_superseded_by = cleaned_by_id
+
+            part_row = conn.execute(
+                "SELECT id, deleted_at FROM parts WHERE id = ?",
+                (target_part_id,),
+            ).fetchone()
+            if part_row is None or part_row["deleted_at"] is not None:
+                raise NotFoundError(f"Part not found: {target_part_id}", code="part_not_found")
+
+            if eff_superseded_by is not None:
+                if eff_superseded_by == target_part_id:
+                    raise ValidationError(
+                        "superseded_by_part_id cannot equal part_id",
+                        code="invalid_superseded_by_part_id",
+                    )
+                by_row = conn.execute(
+                    "SELECT id, deleted_at FROM parts WHERE id = ?",
+                    (eff_superseded_by,),
+                ).fetchone()
+                if by_row is None or by_row["deleted_at"] is not None:
+                    raise NotFoundError(
+                        f"Superseding part not found: {eff_superseded_by}",
+                        code="part_not_found",
+                    )
+
+            conn.execute(
+                """
+                UPDATE parts
+                SET superseded_at = ?,
+                    superseded_by_part_id = ?,
+                    supersede_reason = ?
+                WHERE id = ?
+                """,
+                (now_str, eff_superseded_by, reason, target_part_id),
+            )
+
+            resolved_conflict_ids: list[str] = []
+            if conflict_row is not None:
+                conn.execute(
+                    "UPDATE conflicts SET status = 'superseded' WHERE id = ?",
+                    (conflict_row["id"],),
+                )
+                resolved_conflict_ids.append(str(conflict_row["id"]))
+
+            if eff_superseded_by is not None:
+                matching = conn.execute(
+                    """
+                    SELECT id FROM conflicts
+                    WHERE status = 'pending'
+                      AND existing_part_id = ?
+                      AND new_part_id = ?
+                    """,
+                    (target_part_id, eff_superseded_by),
+                ).fetchall()
+            else:
+                matching = conn.execute(
+                    """
+                    SELECT id FROM conflicts
+                    WHERE status = 'pending'
+                      AND existing_part_id = ?
+                    """,
+                    (target_part_id,),
+                ).fetchall()
+
+            for crow in matching:
+                cid = str(crow["id"])
+                conn.execute("UPDATE conflicts SET status = 'superseded' WHERE id = ?", (cid,))
+                if cid not in resolved_conflict_ids:
+                    resolved_conflict_ids.append(cid)
+
+        return {
+            "action": "supersede_part",
+            "part_id": target_part_id,
+            "superseded_at": now_str,
+            "superseded_by_part_id": eff_superseded_by,
+            "reason": reason,
+            "resolved_conflict_ids": resolved_conflict_ids,
+        }
+
+    def _mend_dismiss_conflict(
+        self,
+        *,
+        conflict_id: str | None,
+        reason: str | None,
+    ) -> dict[str, Any]:
+        if not isinstance(conflict_id, str) or not conflict_id.strip():
+            raise ValidationError(
+                "conflict_id is required for dismiss_conflict",
+                code="missing_conflict_id",
+            )
+        cleaned_id = conflict_id.strip()
+
+        with self.db.write_tx() as conn:
+            row = conn.execute("SELECT * FROM conflicts WHERE id = ?", (cleaned_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"Conflict not found: {cleaned_id}", code="conflict_not_found")
+            if row["status"] != "pending":
+                raise ConflictError(
+                    f"Conflict {cleaned_id} is already resolved (status={row['status']!r}).",
+                    code="conflict_already_resolved",
+                    details={"conflict_id": cleaned_id, "status": row["status"]},
+                )
+            conn.execute("UPDATE conflicts SET status = 'dismissed' WHERE id = ?", (cleaned_id,))
+
+        return {
+            "action": "dismiss_conflict",
+            "conflict_id": cleaned_id,
+            "status": "dismissed",
+            "reason": reason,
+        }
+
+    def list_conflicts(
+        self,
+        *,
+        include_dark: bool = False,
+        status: str | None = "pending",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List detected conflicts with strict light/dark isolation."""
+        if status is not None and status not in _VALID_CONFLICT_STATUSES:
+            raise ValidationError(
+                f"Invalid conflict status {status!r}; expected one of {sorted(_VALID_CONFLICT_STATUSES)}",
+                code="invalid_conflict_status",
+            )
+        self._validate_pagination(limit, offset)
+
+        clauses = [
+            "p1.deleted_at IS NULL",
+            "e1.deleted_at IS NULL",
+            "d1.deleted_at IS NULL",
+            "p2.deleted_at IS NULL",
+            "e2.deleted_at IS NULL",
+            "d2.deleted_at IS NULL",
+        ]
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("c.status = ?")
+            params.append(status)
+        if not include_dark:
+            clauses.extend(
+                [
+                    "c.sensitivity = 'light'",
+                    "p1.sensitivity = 'light'",
+                    "p2.sensitivity = 'light'",
+                    "(d1.fixed_sensitivity IS NULL OR d1.fixed_sensitivity = 'light')",
+                    "(d2.fixed_sensitivity IS NULL OR d2.fixed_sensitivity = 'light')",
+                ]
+            )
+        where_sql = " AND ".join(clauses)
+
+        with self.db.read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    c.id,
+                    c.new_part_id,
+                    c.existing_part_id,
+                    c.evidence,
+                    c.sensitivity,
+                    c.status,
+                    c.created_at,
+                    p1.content AS new_content,
+                    p1.entry_id AS new_entry_id,
+                    e1.occurred_start AS new_occurred_start,
+                    d1.slug AS new_doc_slug,
+                    p2.content AS existing_content,
+                    p2.entry_id AS existing_entry_id,
+                    e2.occurred_start AS existing_occurred_start,
+                    d2.slug AS existing_doc_slug
+                FROM conflicts c
+                JOIN parts p1 ON p1.id = c.new_part_id
+                JOIN entries e1 ON e1.id = p1.entry_id
+                JOIN documents d1 ON d1.id = p1.doc_id
+                JOIN parts p2 ON p2.id = c.existing_part_id
+                JOIN entries e2 ON e2.id = p2.entry_id
+                JOIN documents d2 ON d2.id = p2.doc_id
+                WHERE {where_sql}
+                ORDER BY c.created_at DESC, c.id ASC
+                """,
+                params,
+            ).fetchall()
+
+        all_items = [self._serialize_conflict(r) for r in rows]
+        paged = all_items[offset : offset + limit]
+        return {
+            "conflicts": paged,
+            "total": len(all_items),
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @staticmethod
+    def _serialize_conflict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "new_part_id": row["new_part_id"],
+            "existing_part_id": row["existing_part_id"],
+            "new_entry_id": row["new_entry_id"],
+            "existing_entry_id": row["existing_entry_id"],
+            "new_doc_slug": row["new_doc_slug"],
+            "existing_doc_slug": row["existing_doc_slug"],
+            "new_snippet": _compact_snippet(row["new_content"], 120),
+            "existing_snippet": _compact_snippet(row["existing_content"], 120),
+            "new_occurred_start": row["new_occurred_start"],
+            "existing_occurred_start": row["existing_occurred_start"],
+            "evidence": row["evidence"],
+            "sensitivity": row["sensitivity"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+        }
+
     # ------------------------------------------------------------------
     # Public Tool C: leaf (read-only, zero dark existence leakage)
     # ------------------------------------------------------------------
@@ -3170,8 +3468,11 @@ class RosemaryService:
         exclude_doc_types: Iterable[str] | None = None,
         exclude_entry_ids: Iterable[str] | None = None,
         min_score: float | None = None,
+        flashback_seed: int | None = None,
+        exclude_recent_days: int = 7,
+        now: str | datetime | None = None,
     ) -> dict[str, Any]:
-        """Hybrid/exact retrieval over Rosemary parts with strict light/dark & model isolation."""
+        """Hybrid/exact/flashback retrieval over Rosemary parts with strict light/dark & model isolation."""
         return recall_parts(
             self.db,
             self.tokenizer,
@@ -3190,6 +3491,11 @@ class RosemaryService:
             exclude_entry_ids=exclude_entry_ids,
             min_score=min_score,
             embed_provider=self.embed_provider,
+            flashback_seed=flashback_seed,
+            exclude_recent_days=exclude_recent_days,
+            now=now,
+            user_tz=self.config.user_tz,
+            day_cutoff=self.config.day_cutoff,
         )
 
     # ------------------------------------------------------------------
@@ -3205,6 +3511,7 @@ class RosemaryService:
         token_budget: int | None = None,
         now: str | datetime | None = None,
         lazy_seal: bool = True,
+        flashback_seed: int | None = None,
     ) -> dict[str, Any]:
         """Build the read-only wake view with strict light/dark isolation & Prompt Cache layout."""
         if mode not in _VALID_WAKE_MODES:
@@ -3323,6 +3630,30 @@ class RosemaryService:
                 conn,
                 include_dark=include_dark,
             )
+            pending_conflicts = self._wake_load_pending_conflicts(
+                conn,
+                include_dark=include_dark,
+                limit=5,
+            )
+
+        flashback: dict[str, Any] | None = None
+        if mode in ("day", "night") and self.config.wake_flashback_probability > 0.0:
+            rng = random.Random(flashback_seed) if flashback_seed is not None else random.Random()
+            if rng.random() < self.config.wake_flashback_probability:
+                fb_res = recall_parts(
+                    self.db,
+                    self.tokenizer,
+                    mode="flashback",
+                    include_dark=include_dark,
+                    limit=1,
+                    context_window=0,
+                    flashback_seed=flashback_seed,
+                    now=now_str,
+                    user_tz=self.config.user_tz,
+                    day_cutoff=self.config.day_cutoff,
+                )
+                if fb_res["results"]:
+                    flashback = fb_res["results"][0]
 
         trash_info = self.get_trash_summary(include_dark=include_dark, now=now_str)
         backup_info = self.get_backup_status(now=now_str)
@@ -3359,6 +3690,8 @@ class RosemaryService:
                 bookmarks=bookmarks,
                 reminders=reminders,
                 postcards=active_postcards,
+                pending_conflicts=pending_conflicts,
+                flashback=flashback,
                 alert_messages=alert_messages,
                 current_time=now_str,
                 truncated=truncated,
@@ -3430,6 +3763,8 @@ class RosemaryService:
             "bookmarks": bookmarks,
             "reminders": reminders,
             "postcards": active_postcards,
+            "pending_conflicts": pending_conflicts,
+            "flashback": flashback,
             "alerts": {
                 "derivation_failed_count": derivation_failed_count,
                 "conflict_count": conflict_count,
@@ -3910,8 +4245,16 @@ class RosemaryService:
             row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt
-                FROM conflicts
-                WHERE status = 'pending'
+                FROM conflicts c
+                JOIN parts p1 ON p1.id = c.new_part_id
+                JOIN entries e1 ON e1.id = p1.entry_id
+                JOIN documents d1 ON d1.id = p1.doc_id
+                JOIN parts p2 ON p2.id = c.existing_part_id
+                JOIN entries e2 ON e2.id = p2.entry_id
+                JOIN documents d2 ON d2.id = p2.doc_id
+                WHERE c.status = 'pending'
+                  AND p1.deleted_at IS NULL AND e1.deleted_at IS NULL AND d1.deleted_at IS NULL
+                  AND p2.deleted_at IS NULL AND e2.deleted_at IS NULL AND d2.deleted_at IS NULL
                 """
             ).fetchone()
             return int(row["cnt"])
@@ -3920,16 +4263,77 @@ class RosemaryService:
             SELECT COUNT(*) AS cnt
             FROM conflicts c
             JOIN parts p1 ON p1.id = c.new_part_id
+            JOIN entries e1 ON e1.id = p1.entry_id
             JOIN documents d1 ON d1.id = p1.doc_id
             JOIN parts p2 ON p2.id = c.existing_part_id
+            JOIN entries e2 ON e2.id = p2.entry_id
             JOIN documents d2 ON d2.id = p2.doc_id
             WHERE c.status = 'pending'
+              AND p1.deleted_at IS NULL AND e1.deleted_at IS NULL AND d1.deleted_at IS NULL
+              AND p2.deleted_at IS NULL AND e2.deleted_at IS NULL AND d2.deleted_at IS NULL
               AND c.sensitivity = 'light'
+              AND p1.sensitivity = 'light'
+              AND p2.sensitivity = 'light'
               AND (d1.fixed_sensitivity IS NULL OR d1.fixed_sensitivity = 'light')
               AND (d2.fixed_sensitivity IS NULL OR d2.fixed_sensitivity = 'light')
             """
         ).fetchone()
         return int(row["cnt"])
+
+    @classmethod
+    def _wake_load_pending_conflicts(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        include_dark: bool,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        light_clause = (
+            ""
+            if include_dark
+            else """
+              AND c.sensitivity = 'light'
+              AND p1.sensitivity = 'light'
+              AND p2.sensitivity = 'light'
+              AND (d1.fixed_sensitivity IS NULL OR d1.fixed_sensitivity = 'light')
+              AND (d2.fixed_sensitivity IS NULL OR d2.fixed_sensitivity = 'light')
+            """
+        )
+        rows = conn.execute(
+            f"""
+            SELECT
+                c.id,
+                c.new_part_id,
+                c.existing_part_id,
+                c.evidence,
+                c.sensitivity,
+                c.status,
+                c.created_at,
+                p1.content AS new_content,
+                p1.entry_id AS new_entry_id,
+                e1.occurred_start AS new_occurred_start,
+                d1.slug AS new_doc_slug,
+                p2.content AS existing_content,
+                p2.entry_id AS existing_entry_id,
+                e2.occurred_start AS existing_occurred_start,
+                d2.slug AS existing_doc_slug
+            FROM conflicts c
+            JOIN parts p1 ON p1.id = c.new_part_id
+            JOIN entries e1 ON e1.id = p1.entry_id
+            JOIN documents d1 ON d1.id = p1.doc_id
+            JOIN parts p2 ON p2.id = c.existing_part_id
+            JOIN entries e2 ON e2.id = p2.entry_id
+            JOIN documents d2 ON d2.id = p2.doc_id
+            WHERE c.status = 'pending'
+              AND p1.deleted_at IS NULL AND e1.deleted_at IS NULL AND d1.deleted_at IS NULL
+              AND p2.deleted_at IS NULL AND e2.deleted_at IS NULL AND d2.deleted_at IS NULL
+              {light_clause}
+            ORDER BY c.created_at DESC, c.id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [cls._serialize_conflict(r) for r in rows]
 
     @staticmethod
     def _render_wake_static(
@@ -4003,6 +4407,8 @@ class RosemaryService:
         bookmarks: list[dict[str, Any]],
         reminders: list[dict[str, Any]],
         postcards: list[dict[str, Any]],
+        pending_conflicts: list[dict[str, Any]] | None = None,
+        flashback: dict[str, Any] | None = None,
         alert_messages: list[str],
         current_time: str,
         truncated: list[str],
@@ -4049,10 +4455,21 @@ class RosemaryService:
             pc_lines = [f"- [{pc['channel']} {pc['created_at']}] {pc['content']}" for pc in postcards]
             blocks.append("## 频道明信片\n" + "\n".join(pc_lines))
 
-        # 8. Alerts, metadata, current time, and transparent truncated ID list
+        # 8. Alerts, pending conflicts, optional flashback, metadata, current time, and truncated IDs
         meta_lines: list[str] = [f"- 当前时间: {current_time}"]
         for msg in alert_messages:
             meta_lines.append(f"- {msg}")
+        for cf in pending_conflicts or ():
+            ev = f" | 依据: {cf['evidence']}" if cf.get("evidence") else ""
+            meta_lines.append(
+                f"- [冲突 {cf['id']}] 旧({cf['existing_part_id']}): {cf['existing_snippet']} "
+                f"↔ 新({cf['new_part_id']}): {cf['new_snippet']}{ev}"
+            )
+        if flashback is not None:
+            meta_lines.append(
+                f"- [走神闪回] ({flashback['occurred_display']} / {flashback['doc_slug']}) "
+                f"{_compact_snippet(flashback['content'])}"
+            )
         if truncated:
             meta_lines.append(f"- 已裁剪 (truncated): {json.dumps(truncated, ensure_ascii=False)}")
         blocks.append("## 状态与提示\n" + "\n".join(meta_lines))

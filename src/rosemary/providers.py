@@ -121,6 +121,20 @@ class LLMProvider(Protocol):
         """Generate weekly summary from ONLY the 7 days' sealed coarse_text + key_points."""
         ...
 
+    def detect_conflict(
+        self,
+        new_text: str,
+        existing_text: str,
+        *,
+        new_context: str = "",
+        existing_context: str = "",
+    ) -> dict[str, Any]:
+        """Check if `new_text` factually contradicts or supersedes `existing_text`.
+
+        Returns {'is_conflict': bool, 'evidence': str}.
+        """
+        ...
+
 
 @runtime_checkable
 class EmbeddingProvider(Protocol):
@@ -218,6 +232,76 @@ def rule_split_segment(
             chunks.append(buf)
 
     return chunks or [stripped]
+
+
+_CONFLICT_REVERSAL_MARKERS: tuple[str, ...] = (
+    "不再",
+    "改用",
+    "改为",
+    "改成",
+    "改成了",
+    "换成",
+    "换成了",
+    "换了",
+    "戒了",
+    "戒掉",
+    "搬到",
+    "搬去",
+    "换到",
+    "不吃",
+    "不喝",
+    "不用",
+    "不喜欢",
+    "讨厌",
+    "停用",
+    "放弃",
+    "取消了",
+    "离职",
+    "分手",
+    "no longer",
+    "switched to",
+    "stopped ",
+    "quit ",
+    "moved to",
+)
+
+_CONFLICT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "今天", "昨天", "前天", "明天", "最近", "现在", "以前", "以后", "后来", "已经", "一直",
+        "平时", "日常", "每天", "经常", "开始", "决定", "正式", "准备", "还是", "其实", "非常",
+        "比较", "特别", "感觉", "觉得", "我们", "你们", "他们", "自己", "这个", "那个", "一个",
+        "一下", "一点", "因为", "所以", "但是", "然后", "而且", "如果", "虽然", "不过", "可以",
+        "需要", "喜欢", "讨厌", "偏好", "使用", "住在", "不再", "改用", "改为", "改成", "换成",
+        "戒了", "搬到", "搬去", "换到", "不吃", "不喝", "不用", "停用", "放弃", "每天早上",
+        "the", "and", "for", "with", "that", "this", "from", "have", "been", "now", "use", "using",
+    }
+)
+
+_CONFLICT_RESIDENCE_RE = re.compile(r"(?:住在|搬到|搬去|定居在|移居到|搬家到)([\u4e00-\u9fffA-Za-z0-9]{2,8})")
+_CONFLICT_ATTR_RE = re.compile(
+    r"(偏好|主力语言|主力编辑器|默认编辑器|最喜欢的[\u4e00-\u9fff]{1,4}|工作在|公司在)"
+    r"(?:是|为|用|使用|：|:)?([\u4e00-\u9fffA-Za-z0-9_+#.-]{2,14})"
+)
+_CONFLICT_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+#.-]{1,24}")
+_CONFLICT_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def _extract_conflict_topic_tokens(text: str) -> set[str]:
+    """Extract conservative subject/topic tokens (ASCII terms + CJK 2-char bigrams) excluding generic words."""
+    tokens: set[str] = set()
+    for m in _CONFLICT_ASCII_TOKEN_RE.finditer(text):
+        tok = m.group(0).lower()
+        if tok not in _CONFLICT_STOPWORDS:
+            tokens.add(tok)
+    for m in _CONFLICT_CJK_SPAN_RE.finditer(text):
+        span = m.group(0)
+        if len(span) <= 4 and span not in _CONFLICT_STOPWORDS:
+            tokens.add(span)
+        for i in range(len(span) - 1):
+            bg = span[i : i + 2]
+            if bg not in _CONFLICT_STOPWORDS:
+                tokens.add(bg)
+    return tokens
 
 
 class RuleBasedLLMProvider:
@@ -336,6 +420,69 @@ class RuleBasedLLMProvider:
             "coarse_text": _truncate_clean(coarse_raw, 500),
             "key_points": key_points,
         }
+
+    def detect_conflict(
+        self,
+        new_text: str,
+        existing_text: str,
+        *,
+        new_context: str = "",
+        existing_context: str = "",
+    ) -> dict[str, Any]:
+        """Conservative local rule-based factual contradiction / supersession detector."""
+        _ = (new_context, existing_context)
+        new_clean = re.sub(r"\s+", " ", new_text).strip()
+        old_clean = re.sub(r"\s+", " ", existing_text).strip()
+        if not new_clean or not old_clean or new_clean == old_clean:
+            return {"is_conflict": False, "evidence": ""}
+
+        # 1. Residence change: e.g., "住在杭州" vs "搬到上海" / "住在上海"
+        old_res = _CONFLICT_RESIDENCE_RE.search(old_clean)
+        new_res = _CONFLICT_RESIDENCE_RE.search(new_clean)
+        if old_res and new_res:
+            old_place = old_res.group(1)
+            new_place = new_res.group(1)
+            if old_place != new_place and old_place not in new_place and new_place not in old_place:
+                return {
+                    "is_conflict": True,
+                    "evidence": f"居住地变更：旧记录「{old_place}」与新记录「{new_place}」冲突",
+                }
+
+        # 2. Explicit attribute value change: e.g., "主力语言是Java" vs "主力语言改为Python"
+        old_attr = _CONFLICT_ATTR_RE.search(old_clean)
+        new_attr = _CONFLICT_ATTR_RE.search(new_clean)
+        if old_attr and new_attr and old_attr.group(1) == new_attr.group(1):
+            old_val = old_attr.group(2)
+            new_val = new_attr.group(2)
+            if old_val.lower() != new_val.lower() and old_val not in new_val and new_val not in old_val:
+                return {
+                    "is_conflict": True,
+                    "evidence": f"属性「{old_attr.group(1)}」变更：旧值「{old_val}」与新值「{new_val}」冲突",
+                }
+
+        # 3. Reversal / replacement marker in new_text + shared subject/topic tokens
+        new_lower = new_clean.lower()
+        old_lower = old_clean.lower()
+        matched_marker: str | None = None
+        for marker in _CONFLICT_REVERSAL_MARKERS:
+            if marker in new_lower and marker not in old_lower:
+                matched_marker = marker.strip()
+                break
+
+        if matched_marker is not None:
+            new_tokens = _extract_conflict_topic_tokens(new_clean)
+            old_tokens = _extract_conflict_topic_tokens(old_clean)
+            # Exclude tokens that are purely part of the marker itself
+            marker_tokens = _extract_conflict_topic_tokens(matched_marker)
+            shared = sorted((new_tokens & old_tokens) - marker_tokens)
+            if shared:
+                sample = "、".join(shared[:3])
+                return {
+                    "is_conflict": True,
+                    "evidence": f"新记忆出现状态变更/否定标记「{matched_marker}」，与旧记忆共享主题「{sample}」",
+                }
+
+        return {"is_conflict": False, "evidence": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +709,35 @@ class OpenAICompatibleLLMProvider:
         return {
             "coarse_text": str(data.get("coarse_text") or "").strip(),
             "key_points": [str(x).strip() for x in (data.get("key_points") or []) if str(x).strip()],
+        }
+
+    def detect_conflict(
+        self,
+        new_text: str,
+        existing_text: str,
+        *,
+        new_context: str = "",
+        existing_context: str = "",
+    ) -> dict[str, Any]:
+        system_prompt = (
+            "你是 Rosemary 记忆库的事实冲突检测器（只读派生，严禁改变密级）。"
+            "请判断新记忆是否在客观事实、偏好、习惯或状态上明确推翻/矛盾于旧记忆；"
+            "忽略玩笑、调侃、角色扮演与互补性补充细节，只有在明确矛盾或新状态取代旧状态时才判为冲突。"
+            '只输出 JSON：{"is_conflict": true/false, "evidence": "简短中文依据"}。'
+        )
+        user_prompt = json.dumps(
+            {
+                "new_context": new_context,
+                "new_text": new_text,
+                "existing_context": existing_context,
+                "existing_text": existing_text,
+            },
+            ensure_ascii=False,
+        )
+        data = self._chat_json(system_prompt, user_prompt)
+        return {
+            "is_conflict": bool(data.get("is_conflict", False)),
+            "evidence": str(data.get("evidence") or "").strip(),
         }
 
 

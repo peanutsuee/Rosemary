@@ -1023,10 +1023,14 @@ def test_recall_boot_dict_fts_escape_and_short_cjk_like_fallback(tmp_path: Path)
     assert e_dark["entry_id"] in dark_eids
     assert e_deleted["entry_id"] not in dark_eids
 
-    # Flashback returns empty list with Phase-2 note
-    fb = svc.recall(mode="flashback")
-    assert fb["results"] == []
-    assert "Phase 2" in fb["note"]
+    # Flashback returns eligible light non-boot memories with zero dark/deleted leakage
+    fb = svc.recall(mode="flashback", flashback_seed=42)
+    assert fb["mode"] == "flashback"
+    assert fb["total"] >= 1
+    fb_eids = [r["entry_id"] for r in fb["results"]]
+    assert e_light["entry_id"] in fb_eids
+    assert e_dark["entry_id"] not in fb_eids
+    assert e_deleted["entry_id"] not in fb_eids
 
 
 def test_recall_vector_model_isolation_rrf_degradation_and_context_window(tmp_path: Path) -> None:

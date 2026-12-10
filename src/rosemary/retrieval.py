@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from rosemary.db import Database
 from rosemary.errors import ValidationError
 from rosemary.providers import EmbeddingProvider, cosine_similarity, unpack_vector
+from rosemary.time_utils import DEFAULT_DAY_CUTOFF, DEFAULT_TZ, compute_diary_date, now_iso
 from rosemary.tokenizer import ChineseTokenizer
 
 _VALID_RECALL_MODES = frozenset({"hybrid", "exact", "flashback"})
@@ -259,6 +262,11 @@ def recall_parts(
     exclude_entry_ids: Iterable[str] | None = None,
     min_score: float | None = None,
     embed_provider: EmbeddingProvider | None = None,
+    flashback_seed: int | None = None,
+    exclude_recent_days: int = 7,
+    now: str | datetime | None = None,
+    user_tz: str = DEFAULT_TZ,
+    day_cutoff: str = DEFAULT_DAY_CUTOFF,
 ) -> dict[str, Any]:
     """Execute hybrid / exact / flashback retrieval over Rosemary parts with strict isolation."""
     if mode not in _VALID_RECALL_MODES:
@@ -270,18 +278,121 @@ def recall_parts(
         raise ValidationError("limit must be an integer >= 1", code="invalid_limit")
     if not isinstance(context_window, int) or isinstance(context_window, bool) or context_window < 0:
         raise ValidationError("context_window must be an integer >= 0", code="invalid_context_window")
+    if not isinstance(exclude_recent_days, int) or isinstance(exclude_recent_days, bool) or exclude_recent_days < 0:
+        raise ValidationError("exclude_recent_days must be an integer >= 0", code="invalid_exclude_recent_days")
 
     if mode == "flashback":
+        fb_excl_types: list[str] = list(exclude_doc_types) if exclude_doc_types is not None else []
+        if "boot" not in fb_excl_types:
+            fb_excl_types.append("boot")
+        fb_excl_eids = list(exclude_entry_ids) if exclude_entry_ids is not None else None
+
+        fb_clauses, fb_params = _build_common_filters(
+            include_dark=include_dark,
+            scope=scope,
+            date_from=date_from,
+            date_to=date_to,
+            include_superseded=include_superseded,
+            include_archived=include_archived,
+            only_key=only_key,
+            exclude_doc_types=fb_excl_types,
+            exclude_entry_ids=fb_excl_eids,
+        )
+        fb_where = " AND ".join(fb_clauses)
+
+        with db.read_conn() as conn:
+            all_rows = conn.execute(
+                f"""
+                SELECT
+                    p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
+                    p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
+                    e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
+                    d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
+                FROM parts p
+                JOIN entries e ON e.id = p.entry_id
+                JOIN documents d ON d.id = p.doc_id
+                WHERE {fb_where}
+                ORDER BY e.occurred_start ASC, e.seq ASC, p.part_index ASC, p.id ASC
+                """,
+                fb_params,
+            ).fetchall()
+
+            if not all_rows:
+                return {
+                    "mode": "flashback",
+                    "query": query,
+                    "results": [],
+                    "total": 0,
+                    "used_vector": False,
+                    "embed_model": None,
+                    "degraded_to_bm25": False,
+                    "like_fallback_used": False,
+                }
+
+            pool: list[sqlite3.Row] = list(all_rows)
+            if exclude_recent_days > 0:
+                ref_ts = now if now not in (None, "") else now_iso(user_tz)
+                today_str = compute_diary_date(ref_ts, user_tz, day_cutoff)
+                cutoff_str = (date.fromisoformat(today_str) - timedelta(days=exclude_recent_days)).isoformat()
+                older = [
+                    r
+                    for r in all_rows
+                    if (r["diary_date"] or str(r["occurred_start"])[:10]) <= cutoff_str
+                ]
+                if older:
+                    pool = older
+
+            rng = random.Random(flashback_seed) if flashback_seed is not None else random.Random()
+            remaining: list[tuple[sqlite3.Row, float]] = [
+                (r, 3.0 if bool(r["keep_longer"]) else 1.0) for r in pool
+            ]
+            sampled: list[tuple[sqlite3.Row, float]] = []
+            draw_count = min(limit, len(remaining))
+            for _ in range(draw_count):
+                total_w = sum(w for _, w in remaining)
+                pick = rng.uniform(0.0, total_w)
+                cumulative = 0.0
+                chosen_idx = len(remaining) - 1
+                for idx, (_, w) in enumerate(remaining):
+                    cumulative += w
+                    if pick <= cumulative:
+                        chosen_idx = idx
+                        break
+                sampled.append(remaining.pop(chosen_idx))
+
+            doc_parts_cache: dict[str, list[sqlite3.Row]] = {}
+            fb_results: list[dict[str, Any]] = []
+            for row, weight in sampled:
+                before, after = _fetch_context_window(
+                    conn,
+                    doc_id=row["doc_id"],
+                    target_part_id=row["part_id"],
+                    context_window=context_window,
+                    include_dark=include_dark,
+                    doc_parts_cache=doc_parts_cache,
+                )
+                fb_results.append(
+                    _format_hit(
+                        row,
+                        score=weight,
+                        bm25_rank=None,
+                        vector_rank=None,
+                        vector_similarity=None,
+                        matched_via=["flashback"],
+                        context_before=before,
+                        context_after=after,
+                    )
+                )
+
         return {
             "mode": "flashback",
             "query": query,
-            "results": [],
-            "total": 0,
+            "results": fb_results,
+            "total": len(fb_results),
             "used_vector": False,
             "embed_model": None,
             "degraded_to_bm25": False,
             "like_fallback_used": False,
-            "note": "Flashback retrieval is planned for Phase 2.",
         }
 
     trimmed_query = query.strip() if isinstance(query, str) else ""
