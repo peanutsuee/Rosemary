@@ -1423,3 +1423,144 @@ def test_eval_retrieval_script_smoke() -> None:
     assert "reports" in mock_data and len(mock_data["reports"]) == 2
     assert "similarity_percentiles" in mock_data["reports"][0]
     assert mock_data["reports"][0]["similarity_percentiles"] is not None
+
+
+def test_migrate_ob_plain_tar_and_dir_native_support(tmp_path: Path) -> None:
+    """Native `ob-backup-plain-v1` (.obplain.tar & extracted dir) parsing, routing, and safety."""
+    import io
+    import tarfile
+
+    bundle_dir = tmp_path / "ob_plain"
+    (bundle_dir / "data" / "permanent" / "人际").mkdir(parents=True)
+    (bundle_dir / "data" / "dynamic" / "编程").mkdir(parents=True)
+    (bundle_dir / "data" / "feel" / "沉淀物").mkdir(parents=True)
+    (bundle_dir / "data" / "archive" / "数字").mkdir(parents=True)
+
+    # 1. Pinned light rule -> boot:rules
+    (bundle_dir / "data" / "permanent" / "人际" / "核心协议_p1.md").write_text(
+        "---\n"
+        "id: p1\n"
+        "name: 核心关系与底线协议\n"
+        "pinned: true\n"
+        "sealed: 0\n"
+        "created: '2026-07-11T14:05:17'\n"
+        "domain:\n"
+        "- 人际\n"
+        "tags:\n"
+        "- 规则\n"
+        "---\n"
+        "始终坦诚沟通，不冷暴力。\n",
+        encoding="utf-8",
+    )
+    # 2. Pinned sealed -> boot:intimate
+    (bundle_dir / "data" / "permanent" / "人际" / "亲密规则_p2.md").write_text(
+        "---\n"
+        "id: p2\n"
+        "name: 安全词约定\n"
+        "pinned: true\n"
+        "sealed: 1\n"
+        "created: '2026-06-14T06:04:49'\n"
+        "---\n"
+        "安全词是橙子。\n",
+        encoding="utf-8",
+    )
+    # 3. Dynamic topic with omitted sealed (legacy light, code domain) -> topic (light)
+    (bundle_dir / "data" / "dynamic" / "编程" / "记忆库_d1.md").write_text(
+        "---\n"
+        "id: d1\n"
+        "name: Rosemary项目推进\n"
+        "created: '2026-12-01T10:00:00'\n"
+        "domain:\n"
+        "- 编程\n"
+        "---\n"
+        "继续优化本地检索与迁移脚本。\n",
+        encoding="utf-8",
+    )
+    # 4. Feel reflection -> diary
+    (bundle_dir / "data" / "feel" / "沉淀物" / "心情_f1.md").write_text(
+        "---\n"
+        "id: f1\n"
+        "name: 秋日散步\n"
+        "sealed: 0\n"
+        "created: '2026-11-20T18:00:00'\n"
+        "---\n"
+        "傍晚的风很舒服。\n",
+        encoding="utf-8",
+    )
+    # 5. Archive item with pinned=false BUT tag='pinned' -> MUST stay diary, NOT boot!
+    (bundle_dir / "data" / "archive" / "数字" / "验收_a1.md").write_text(
+        "---\n"
+        "id: a1\n"
+        "name: OB保护机制验收\n"
+        "pinned: false\n"
+        "sealed: 0\n"
+        "created: '2026-11-10T09:00:00'\n"
+        "tags:\n"
+        "- pinned\n"
+        "---\n"
+        "修复了 pinned 保护逻辑的归档记录。\n",
+        encoding="utf-8",
+    )
+
+    # 6. bucket_history.sqlite3 with 1 sealed letter + 1 light note
+    hist_db = bundle_dir / "data" / "bucket_history.sqlite3"
+    conn = sqlite3.connect(str(hist_db))
+    conn.execute("CREATE TABLE letters (id INTEGER PRIMARY KEY, content TEXT, created_at TEXT, session_id TEXT, sealed INTEGER)")
+    conn.execute("CREATE TABLE notes (note_id INTEGER PRIMARY KEY, created_at TEXT, author TEXT, via TEXT, text TEXT, sealed INTEGER, open_at TEXT, read_at TEXT, dismissed_at TEXT)")
+    conn.execute("INSERT INTO letters VALUES (1, '写给你的加密信。', '2026-12-05T20:00:00', 'sess1', 1)")
+    conn.execute("INSERT INTO notes VALUES (1, '2026-12-06T09:00:00', '婷', 'mcp', '记得喝温水。', 0, NULL, NULL, NULL)")
+    conn.commit()
+    conn.close()
+
+    # Package as .obplain.tar
+    tar_path = tmp_path / "sample.obplain.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file():
+                tf.add(fp, arcname=fp.relative_to(bundle_dir).as_posix())
+
+    cfg = RosemaryConfig(db_path=tmp_path / "obplain.db")
+    rep_tar = dry_run_ob_migration(tar_path, cfg, split_mode="rule", now="2026-12-13T12:00:00+08:00")
+    rep_dir = dry_run_ob_migration(bundle_dir, cfg, split_mode="rule", now="2026-12-13T12:00:00+08:00")
+    for rep in (rep_tar, rep_dir):
+        assert rep["total_buckets"] == 7
+        assert rep["routing_counts"]["boot"] == 2
+        assert rep["routing_counts"]["topic"] == 1
+        assert rep["routing_counts"]["diary"] == 4  # f1 + a1 + letter_1 + note_1
+        assert rep["boot_merge_plan"] == {"boot:rules": ["p1"], "boot:intimate": ["p2"]}
+        assert rep["sensitivity_counts"]["dark"] == 2  # p2 + letter_1
+        assert rep["sensitivity_counts"]["light"] == 5
+        assert rep["anomalies"]["missing_timestamps"] == []
+
+    # exclude_ids cleanly skips obsolete boot item (e.g. outdated safeword) and .obplain.tar auto-archives topics so wake() stays clean while recall() finds them!
+    svc = _make_service(tmp_path / "exec")
+    run_res = run_ob_migration(
+        svc,
+        tar_path,
+        split_mode="rule",
+        exclude_ids=["p2"],
+        now="2026-12-13T12:00:00+08:00",
+    )
+    assert run_res["imported"] == 6
+    assert run_res["skipped"] == 1
+    assert run_res["archive_topics"] is True
+    assert run_res["archived_topics"] == 1
+
+    # Migrated topic is archived -> zero clutter in wake(mode="code"), yet still searchable via recall()!
+    wake_code = svc.wake(mode="code", now="2026-12-13T12:00:00+08:00")
+    assert wake_code["topics"] == []
+    rec = svc.recall(query="本地检索", include_dark=False)
+    assert rec["total"] >= 1
+    assert any("迁移脚本" in h["content"] for h in rec["results"])
+
+    # Path traversal inside tar MUST be rejected
+    evil_tar = tmp_path / "evil.obplain.tar"
+    with tarfile.open(evil_tar, "w") as tf:
+        info = tarfile.TarInfo(name="../data/permanent/evil.md")
+        payload = b"evil"
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    with pytest.raises(ValidationError) as exc_info:
+        dry_run_ob_migration(evil_tar, cfg)
+    assert exc_info.value.code == "unsafe_tar_member"
+

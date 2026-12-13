@@ -7,11 +7,13 @@ import json
 import math
 import re
 import sqlite3
+import tarfile
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 from rosemary.config import RosemaryConfig
 from rosemary.errors import ValidationError
@@ -43,7 +45,7 @@ _DARK_SENS_VALUES = frozenset({"dark", "intimate", "nsfw", "private", "secret", 
 _LIGHT_SENS_VALUES = frozenset({"light", "public", "safe", "normal"})
 
 _CODE_BOOT_KEYWORDS = ("code_rules", "code", "coding", "dev", "engineering", "写代码", "代码规矩", "工程")
-_RULES_BOOT_KEYWORDS = ("rules", "rule", "habit", "guideline", "规矩", "习惯", "相处")
+_RULES_BOOT_KEYWORDS = ("rules", "rule", "habit", "guideline", "规矩", "习惯", "相处", "规则", "协议", "底线")
 
 _TOPIC_IDEA_VALUES = frozenset({"idea", "ideas", "inspiration", "brainstorm", "灵感", "想法"})
 _TOPIC_PERSONAL_VALUES = frozenset({"personal", "private", "life", "intimate", "nsfw", "私人", "个人", "私密"})
@@ -158,11 +160,325 @@ def _is_sqlite_file(path: Path) -> bool:
         return False
 
 
+_FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
+_OB_PLAIN_LAYERS = ("permanent", "dynamic", "feel", "archive")
+_OB_CODE_DOMAINS = frozenset({"编程", "数字", "ai", "code", "coding", "dev", "engineering", "tech", "开发", "工程", "技术"})
+_OB_IDEA_DOMAINS = frozenset({"兴趣", "创作", "灵感", "想法", "idea", "ideas"})
+
+
+def _unquote_yaml_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if not text or text in {"null", "Null", "NULL", "~", "None"}:
+        return None
+    if (len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}):
+        inner = text[1:-1]
+        if text[0] == "'":
+            return inner.replace("''", "'")
+        return inner.replace('\\"', '"').replace("\\n", "\n")
+    low = text.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [_unquote_yaml_scalar(part) for part in inner.split(",") if part.strip()]
+    if re.fullmatch(r"-?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    if re.fullmatch(r"-?\d+\.\d+", text):
+        try:
+            return float(text)
+        except ValueError:
+            return text
+    return text
+
+
+def _parse_ob_markdown_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
+    """Parse YAML-style frontmatter in OB plain markdown files without external PyYAML."""
+    match = _FRONTMATTER_RE.match(raw_text)
+    if not match:
+        return {}, raw_text.strip()
+
+    fm_block = match.group(1)
+    body = raw_text[match.end() :].strip()
+    meta: dict[str, Any] = {}
+    current_list_key: str | None = None
+
+    for line in fm_block.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        stripped = line.lstrip()
+        # Capture both column-0 (`- item`) and indented (`  - item`) YAML list items.
+        if current_list_key is not None and stripped.startswith("- "):
+            item_raw = stripped[2:].strip()
+            if isinstance(meta.get(current_list_key), list):
+                meta[current_list_key].append(_unquote_yaml_scalar(item_raw))
+            continue
+        if not line[0].isspace():
+            current_list_key = None
+            if ":" not in line:
+                continue
+            key_raw, val_raw = line.split(":", 1)
+            key = key_raw.strip()
+            val_str = val_raw.strip()
+            if not key:
+                continue
+            if val_str == "":
+                meta[key] = []
+                current_list_key = key
+            else:
+                meta[key] = _unquote_yaml_scalar(val_str)
+            continue
+
+    # Normalize empty list placeholders whose children were nested mappings, not scalar lists.
+    for key, val in list(meta.items()):
+        if val == []:
+            meta[key] = []
+    return meta, body
+
+
+def _detect_ob_plain_data_dir(root: Path) -> Path | None:
+    candidates = [root / "data", root]
+    for cand in candidates:
+        if cand.is_dir() and any((cand / layer).is_dir() for layer in _OB_PLAIN_LAYERS):
+            return cand
+    return None
+
+
+def _resolve_ob_plain_topic_category(domains: list[str], subdir: str) -> str:
+    tokens = {d.strip().lower() for d in domains if d.strip()}
+    if subdir.strip():
+        tokens.add(subdir.strip().lower())
+    if tokens & _OB_CODE_DOMAINS:
+        return "code"
+    if tokens & _OB_IDEA_DOMAINS:
+        return "idea"
+    return "personal"
+
+
+def _load_ob_plain_dir(root: Path) -> list[dict[str, Any]]:
+    """Load buckets + letters + notes from an extracted `ob-backup-plain-v1` directory."""
+    data_dir = _detect_ob_plain_data_dir(root)
+    if data_dir is None:
+        raise ValidationError(
+            f"Directory {root} does not look like an OB plain backup (expected permanent/dynamic/feel/archive).",
+            code="invalid_ob_dir",
+        )
+
+    records: list[dict[str, Any]] = []
+    for layer in _OB_PLAIN_LAYERS:
+        layer_dir = data_dir / layer
+        if not layer_dir.is_dir():
+            continue
+        for md_path in sorted(layer_dir.rglob("*.md")):
+            raw_text = md_path.read_text(encoding="utf-8-sig", errors="replace")
+            fm, body = _parse_ob_markdown_frontmatter(raw_text)
+            rel_parent = md_path.parent.relative_to(layer_dir)
+            subdir = "" if str(rel_parent) == "." else rel_parent.as_posix()
+
+            raw_id = fm.get("id")
+            if raw_id is not None and str(raw_id).strip():
+                ob_id = str(raw_id).strip()
+            else:
+                stem = md_path.stem
+                ob_id = stem.rsplit("_", 1)[-1] if "_" in stem else stem
+
+            raw_name = fm.get("name") or fm.get("title")
+            if isinstance(raw_name, str) and raw_name.strip():
+                title = raw_name.strip()
+            else:
+                stem = md_path.stem
+                suffix = f"_{ob_id}"
+                title = stem[: -len(suffix)] if stem.endswith(suffix) and len(stem) > len(suffix) else stem
+
+            domains = _parse_tags(fm.get("domain"))
+            tags = _parse_tags(fm.get("tags"))
+            tags.append(f"ob_layer:{layer}")
+            if subdir:
+                tags.append(f"ob_subdir:{subdir}")
+            for dom in domains:
+                if dom not in tags:
+                    tags.append(dom)
+
+            # Prefer full ISO timestamp in `created` over date-only `created_at`.
+            occurred_ts = fm.get("created") or fm.get("created_at") or fm.get("updated_at")
+            is_pinned = layer == "permanent" and _is_truthy(fm.get("pinned"))
+            is_sealed = _is_truthy(fm.get("sealed"))
+
+            if is_pinned:
+                kind = "pinned"
+                topic_category = None
+            elif layer in {"permanent", "dynamic"}:
+                kind = "topic"
+                topic_category = _resolve_ob_plain_topic_category(domains, subdir)
+            else:
+                kind = "diary"
+                topic_category = None
+
+            item: dict[str, Any] = {
+                "id": ob_id,
+                "title": title,
+                "name": title,
+                "content": body,
+                "kind": kind,
+                "pinned": is_pinned,
+                "sealed": is_sealed,
+                # Legacy OB buckets without explicit `sealed` default to light and still pass wordlist guard.
+                "sensitivity": "dark" if is_sealed else "light",
+                "occurred_start": occurred_ts,
+                "created_at": fm.get("created_at") or fm.get("created"),
+                "updated_at": fm.get("updated_at"),
+                "tags": tags,
+                "superseded_at": fm.get("superseded_at"),
+                "superseded_by": fm.get("superseded_by"),
+                "deleted_at": fm.get("deleted_at"),
+                "is_deleted": fm.get("is_deleted") or fm.get("deleted"),
+                "status": fm.get("status"),
+                "ob_source_layer": layer,
+                "ob_source_relpath": md_path.relative_to(data_dir).as_posix(),
+            }
+            if topic_category is not None:
+                item["topic_category"] = topic_category
+            records.append(item)
+
+    # Also import `letters` and `notes` from bucket_history.sqlite3 when present.
+    history_db = data_dir / "bucket_history.sqlite3"
+    if history_db.is_file() and _is_sqlite_file(history_db):
+        conn = sqlite3.connect(f"file:{history_db}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            table_names = {
+                str(r["name"]).lower()
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "letters" in table_names:
+                for row in conn.execute(
+                    "SELECT id, content, created_at, session_id, sealed FROM letters ORDER BY id ASC"
+                ).fetchall():
+                    body = str(row["content"] or "").strip()
+                    if not body:
+                        continue
+                    is_sealed = _is_truthy(row["sealed"])
+                    session_id = str(row["session_id"] or "").strip()
+                    title = f"OB信件 #{row['id']}" + (f" ({session_id})" if session_id else "")
+                    records.append(
+                        {
+                            "id": f"letter_{row['id']}",
+                            "title": title,
+                            "content": body,
+                            "kind": "diary",
+                            "sealed": is_sealed,
+                            "sensitivity": "dark" if is_sealed else "light",
+                            "occurred_start": row["created_at"],
+                            "created_at": row["created_at"],
+                            "tags": ["ob_letter", "ob_layer:letters"],
+                            "ob_source_layer": "letters",
+                        }
+                    )
+            if "notes" in table_names:
+                for row in conn.execute(
+                    "SELECT note_id, created_at, author, via, text, sealed, open_at, read_at, dismissed_at "
+                    "FROM notes ORDER BY note_id ASC"
+                ).fetchall():
+                    body = str(row["text"] or "").strip()
+                    if not body:
+                        continue
+                    is_sealed = _is_truthy(row["sealed"])
+                    raw_author = str(row["author"] or "").strip()
+                    author = "user_quote" if raw_author and raw_author.lower() not in {"assistant", "ai", "system"} else "mixed"
+                    records.append(
+                        {
+                            "id": f"note_{row['note_id']}",
+                            "title": f"OB纸条 #{row['note_id']}" + (f" ({raw_author})" if raw_author else ""),
+                            "content": body,
+                            "kind": "diary",
+                            "sealed": is_sealed,
+                            "sensitivity": "dark" if is_sealed else "light",
+                            "occurred_start": row["created_at"],
+                            "created_at": row["created_at"],
+                            "author": author,
+                            "tags": ["ob_note", "ob_layer:notes"],
+                            "ob_source_layer": "notes",
+                        }
+                    )
+        finally:
+            conn.close()
+
+    return records
+
+
+def _is_relevant_ob_tar_member(member_name: str) -> bool:
+    norm = member_name.replace("\\", "/").lstrip("./")
+    if norm == "manifest.json":
+        return True
+    if norm.endswith("bucket_history.sqlite3"):
+        return True
+    if norm.endswith(".md"):
+        parts = norm.split("/")
+        return any(layer in parts for layer in _OB_PLAIN_LAYERS)
+    return False
+
+
+def _load_ob_plain_tar(tar_path: Path) -> list[dict[str, Any]]:
+    """Safely extract only markdown buckets & bucket_history.sqlite3 from an OB `.obplain.tar` archive."""
+    with tempfile.TemporaryDirectory(prefix="rosemary_obplain_") as tmpdir:
+        tmp_root = Path(tmpdir).resolve()
+        with tarfile.open(tar_path, mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                if not _is_relevant_ob_tar_member(member.name):
+                    continue
+                rel = Path(member.name.replace("\\", "/").lstrip("/"))
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValidationError(
+                        f"Unsafe tar member path rejected: {member.name!r}",
+                        code="unsafe_tar_member",
+                    )
+                dest = (tmp_root / rel).resolve()
+                try:
+                    dest.relative_to(tmp_root)
+                except ValueError as exc:
+                    raise ValidationError(
+                        f"Unsafe tar member path rejected: {member.name!r}",
+                        code="unsafe_tar_member",
+                    ) from exc
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                with extracted, open(dest, "wb") as out_fh:
+                    while True:
+                        chunk = extracted.read(65536)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+        return _load_ob_plain_dir(tmp_root)
+
+
 def load_ob_buckets(source_path: str | Path) -> list[dict[str, Any]]:
-    """Load OB buckets from a JSON array/object, JSONL file, or SQLite (`memories`/`buckets`) database."""
+    """Load OB buckets from JSON/JSONL, SQLite (`memories`/`buckets`), or `ob-backup-plain-v1` tar/dir."""
     path = Path(source_path)
-    if not path.exists() or not path.is_file():
+    if not path.exists():
+        raise ValidationError(f"OB migration source path not found: {path}", code="source_not_found")
+
+    if path.is_dir():
+        return _load_ob_plain_dir(path)
+
+    if not path.is_file():
         raise ValidationError(f"OB migration source file not found: {path}", code="source_not_found")
+
+    if (
+        path.name.lower().endswith((".obplain.tar", ".tar", ".tar.gz", ".tgz"))
+        or tarfile.is_tarfile(path)
+    ):
+        return _load_ob_plain_tar(path)
 
     if _is_sqlite_file(path):
         conn = sqlite3.connect(str(path))
@@ -360,6 +676,7 @@ def _plan_buckets(
     split_mode: str,
     skip_superseded: bool,
     now_str: str,
+    exclude_ids: Iterable[str] | None = None,
 ) -> tuple[list[PlannedBucket], str, str]:
     if split_mode not in _VALID_SPLIT_MODES:
         raise ValidationError(
@@ -367,6 +684,7 @@ def _plan_buckets(
             code="invalid_split_mode",
         )
 
+    exclude_set = {str(x).strip() for x in (exclude_ids or ()) if str(x).strip()}
     today_str = compute_diary_date(now_str, config.user_tz, config.day_cutoff)
     summary_cutoff_str = (date.fromisoformat(today_str) - timedelta(days=OB_SUMMARY_WINDOW_DAYS)).isoformat()
     undated_fallback_ts = parse_iso(
@@ -397,6 +715,23 @@ def _plan_buckets(
         raw_kind = str(raw_kind_val).strip().lower() if raw_kind_val is not None else ""
         raw_status_val = _extract_first(raw, ("status", "state"))
         raw_status = str(raw_status_val).strip().lower() if raw_status_val is not None else ""
+
+        if ob_id in exclude_set:
+            plans.append(
+                PlannedBucket(
+                    ob_id=ob_id,
+                    idempotency_key=idempotency_key,
+                    action="skip",
+                    skip_reason="excluded",
+                    title=title,
+                    content=content,
+                    char_count=len(content),
+                    raw_kind=raw_kind,
+                    raw_status=raw_status,
+                    tags=tags,
+                )
+            )
+            continue
 
         # Filter out soft-deleted OB buckets so deleted history is never resurrected.
         raw_deleted_at = raw.get("deleted_at")
@@ -444,6 +779,7 @@ def _plan_buckets(
             or _is_truthy(raw.get("superseded"))
             or _is_truthy(raw.get("is_superseded"))
             or bool(raw.get("superseded_at"))
+            or bool(raw.get("superseded_by"))
             or "superseded" in tags_lower
         )
         superseded_at_raw = _parse_ob_timestamp(raw.get("superseded_at"), user_tz=config.user_tz)
@@ -470,7 +806,7 @@ def _plan_buckets(
         # Timestamp extraction: undated legacy buckets NEVER fall into today's diary or recent-35d summaries.
         raw_ts = _extract_first(
             raw,
-            ("occurred_start", "occurred_at", "event_time", "created_at", "timestamp", "date", "updated_at"),
+            ("occurred_start", "occurred_at", "event_time", "created_at", "created", "timestamp", "date", "updated_at"),
         )
         parsed_ts = _parse_ob_timestamp(raw_ts, user_tz=config.user_tz)
         missing_ts = parsed_ts is None
@@ -481,7 +817,7 @@ def _plan_buckets(
             _is_truthy(raw.get("pinned"))
             or _is_truthy(raw.get("is_pinned"))
             or raw_kind in _PINNED_KINDS
-            or "pinned" in tags_lower
+            or (not _is_explicit_false(raw.get("pinned")) and "pinned" in tags_lower)
         )
         explicit_topic_ref = _extract_first(raw, ("topic", "project"))
         is_topic = (
@@ -720,15 +1056,27 @@ def _resolve_as_of(config: RosemaryConfig, now: str | datetime | None) -> str:
     return to_user_tz(now, config.user_tz).isoformat(timespec="seconds")
 
 
+def _is_ob_plain_source(source_path: str | Path) -> bool:
+    path = Path(source_path)
+    if path.is_dir():
+        return _detect_ob_plain_data_dir(path) is not None
+    if path.is_file():
+        return path.name.lower().endswith((".obplain.tar", ".tar", ".tar.gz", ".tgz")) or tarfile.is_tarfile(path)
+    return False
+
+
 def dry_run_ob_migration(
     source_path: str | Path,
     config: RosemaryConfig,
     *,
     split_mode: str = "rule",
     skip_superseded: bool = False,
+    archive_topics: bool | None = None,
+    exclude_ids: Iterable[str] | None = None,
     now: str | datetime | None = None,
 ) -> dict[str, Any]:
     """Generate a structured Dry-Run report for OB migration without touching any database."""
+    effective_archive_topics = _is_ob_plain_source(source_path) if archive_topics is None else bool(archive_topics)
     raw_buckets = load_ob_buckets(source_path)
     now_str = _resolve_as_of(config, now)
     scanner = SensitivityScanner(wordlist_path=config.sensitive_wordlist_path)
@@ -740,6 +1088,7 @@ def dry_run_ob_migration(
         split_mode=split_mode,
         skip_superseded=skip_superseded,
         now_str=now_str,
+        exclude_ids=exclude_ids,
     )
 
     routing_counts = {
@@ -763,6 +1112,7 @@ def dry_run_ob_migration(
     ambiguous_items: list[dict[str, Any]] = []
     empty_content: list[dict[str, Any]] = []
     deleted_skipped: list[dict[str, Any]] = []
+    excluded_skipped: list[dict[str, Any]] = []
 
     boot_merge_plan: dict[str, list[str]] = {}
     boot_intimate_conservative_ids: list[str] = []
@@ -783,6 +1133,8 @@ def dry_run_ob_migration(
                 empty_content.append({"ob_id": plan.ob_id})
             elif plan.skip_reason == "deleted":
                 deleted_skipped.append({"ob_id": plan.ob_id, "raw_status": plan.raw_status})
+            elif plan.skip_reason == "excluded":
+                excluded_skipped.append({"ob_id": plan.ob_id, "title": plan.title})
             continue
 
         routing_counts[plan.target_type] += 1
@@ -885,6 +1237,7 @@ def dry_run_ob_migration(
         "total_buckets": len(raw_buckets),
         "split_mode": split_mode,
         "skip_superseded": skip_superseded,
+        "archive_topics": effective_archive_topics,
         "as_of": now_str,
         "current_business_date": today_str,
         "summary_cutoff_date": summary_cutoff_str,
@@ -902,6 +1255,7 @@ def dry_run_ob_migration(
             "ambiguous_classification": ambiguous_items,
             "empty_content": empty_content,
             "soft_deleted_skipped": deleted_skipped,
+            "excluded_by_user": excluded_skipped,
         },
         "boot_merge_plan": boot_merge_plan,
         "manual_review_highlights": {
@@ -1334,6 +1688,8 @@ def run_ob_migration(
     *,
     split_mode: str = "rule",
     skip_superseded: bool = False,
+    archive_topics: bool | None = None,
+    exclude_ids: Iterable[str] | None = None,
     embed_provider: EmbeddingProvider | None = None,
     embed_batch_size: int = 32,
     now: str | datetime | None = None,
@@ -1356,6 +1712,7 @@ def run_ob_migration(
     if not isinstance(embed_batch_size, int) or isinstance(embed_batch_size, bool) or embed_batch_size < 1:
         raise ValidationError("embed_batch_size must be an integer >= 1", code="invalid_batch_size")
 
+    effective_archive_topics = _is_ob_plain_source(source_path) if archive_topics is None else bool(archive_topics)
     raw_buckets = load_ob_buckets(source_path)
     _, now_str = service._resolve_now(now)
     plans, today_str, summary_cutoff_str = _plan_buckets(
@@ -1365,6 +1722,7 @@ def run_ob_migration(
         split_mode=split_mode,
         skip_superseded=skip_superseded,
         now_str=now_str,
+        exclude_ids=exclude_ids,
     )
 
     imported_count = 0
@@ -1373,6 +1731,7 @@ def run_ob_migration(
     superseded_marked_count = 0
     rule_direct_count = 0
     llm_jobs_enqueued = 0
+    archived_topic_doc_ids: set[str] = set()
     recent_summary_days: set[str] = set()
     older_diary_days_no_summary: set[str] = set()
 
@@ -1479,6 +1838,16 @@ def run_ob_migration(
         if plan.superseded:
             superseded_marked_count += 1
 
+        # Archive migrated topics by default for OB plain backups so old buckets stay searchable without cluttering wake().
+        if effective_archive_topics and plan.target_type == "topic" and doc_id not in archived_topic_doc_ids:
+            service.mend(
+                action="set_doc_status",
+                doc_id=doc_id,
+                status="archived",
+                now=now_str,
+            )
+            archived_topic_doc_ids.add(doc_id)
+
     # 3. Resumable batched embeddings: query DB for ob_migrate:* parts still missing vectors for current model.
     embedded_parts = 0
     embedding_batches = 0
@@ -1507,6 +1876,8 @@ def run_ob_migration(
         "total_buckets": len(raw_buckets),
         "split_mode": split_mode,
         "skip_superseded": skip_superseded,
+        "archive_topics": effective_archive_topics,
+        "archived_topics": len(archived_topic_doc_ids),
         "as_of": now_str,
         "current_business_date": today_str,
         "summary_cutoff_date": summary_cutoff_str,

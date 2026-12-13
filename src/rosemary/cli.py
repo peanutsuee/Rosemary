@@ -188,12 +188,21 @@ def _cmd_reindex_embeddings(args: argparse.Namespace) -> int:
 
 def _cmd_migrate_ob(args: argparse.Namespace) -> int:
     config = _load_config(args)
+    if getattr(args, "keep_topics_active", False):
+        archive_topics: bool | None = False
+    elif getattr(args, "archive_topics", False):
+        archive_topics = True
+    else:
+        archive_topics = None
+    exclude_ids = getattr(args, "exclude_id", None) or None
     if args.dry_run:
         report = dry_run_ob_migration(
             args.source,
             config,
             split_mode=args.split_mode,
             skip_superseded=bool(args.skip_superseded),
+            archive_topics=archive_topics,
+            exclude_ids=exclude_ids,
             now=args.now,
         )
         _print_json(report)
@@ -206,6 +215,8 @@ def _cmd_migrate_ob(args: argparse.Namespace) -> int:
         args.source,
         split_mode=args.split_mode,
         skip_superseded=bool(args.skip_superseded),
+        archive_topics=archive_topics,
+        exclude_ids=exclude_ids,
         embed_provider=embed_provider,
         embed_batch_size=args.embed_batch_size,
         now=args.now,
@@ -326,9 +337,13 @@ def build_parser() -> argparse.ArgumentParser:
     # migrate-ob
     p_mig = subparsers.add_parser(
         "migrate-ob",
-        help="Migrate OB buckets (JSON/JSONL/SQLite) into Rosemary with Dry-Run preview.",
+        help="Migrate OB buckets (.obplain.tar / dir / JSON / JSONL / SQLite) into Rosemary with Dry-Run preview.",
     )
-    p_mig.add_argument("--source", required=True, help="Path to OB export (.json, .jsonl, or .db/.sqlite).")
+    p_mig.add_argument(
+        "--source",
+        required=True,
+        help="Path to OB export (.obplain.tar, extracted OB dir, .json, .jsonl, or .db/.sqlite).",
+    )
     p_mig.add_argument(
         "--dry-run",
         action="store_true",
@@ -350,6 +365,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=32,
         help="Batch size for embedding rule-direct parts (default: 32).",
+    )
+    topic_status_group = p_mig.add_mutually_exclusive_group()
+    topic_status_group.add_argument(
+        "--archive-topics",
+        action="store_true",
+        help="Archive migrated topic docs so they stay searchable without cluttering wake() (default for .obplain.tar/dir).",
+    )
+    topic_status_group.add_argument(
+        "--keep-topics-active",
+        action="store_true",
+        help="Keep migrated topic docs active in wake() even for .obplain.tar/dir backups.",
+    )
+    p_mig.add_argument(
+        "--exclude-id",
+        action="append",
+        default=[],
+        help="OB bucket ID to exclude from migration (may be specified multiple times).",
     )
     p_mig.add_argument("--now", default=None, help="Optional ISO8601 timestamp override.")
     p_mig.set_defaults(handler=_cmd_migrate_ob)
