@@ -663,7 +663,26 @@ def generate_week_summary(
     week_days = iso_week_dates(week_key)
     day_keys = [d.isoformat() for d in week_days]
     ts = now_str or now_iso(user_tz)
-    cutoff_date = _coerce_date(current_business_date) if current_business_date is not None else None
+    cutoff_date = (
+        _coerce_date(current_business_date)
+        if current_business_date is not None
+        else date.fromisoformat(compute_diary_date(ts, user_tz, "00:00"))
+    )
+
+    # Hard ironclad rule: NEVER seal or invoke weekly summary LLM for an unfinished natural week.
+    if week_days[-1] >= cutoff_date:
+        return {
+            "granularity": "week",
+            "period_key": week_key,
+            "track": track,
+            "status": "skipped",
+            "skipped": True,
+            "reason": "week_not_finished",
+            "week_end_date": week_days[-1].isoformat(),
+            "current_business_date": cutoff_date.isoformat(),
+            "stale_discarded": False,
+            "updated_at": ts,
+        }
 
     if auto_seal_days:
         placeholders = ",".join("?" for _ in day_keys)
@@ -682,10 +701,10 @@ def generate_week_summary(
 
         for day_obj in week_days:
             day_str = day_obj.isoformat()
-            if cutoff_date is not None and day_obj >= cutoff_date:
+            if day_obj >= cutoff_date:
                 continue
             if status_by_day.get(day_str) != "sealed":
-                generate_day_summary(
+                day_res = generate_day_summary(
                     db,
                     diary_date=day_str,
                     track=track,
@@ -695,6 +714,34 @@ def generate_week_summary(
                     user_tz=user_tz,
                     allow_external_dark_derivation=allow_external_dark_derivation,
                 )
+                if day_res.get("stale_discarded"):
+                    # Abort immediately on any stale day: mark week dirty & requeue, never produce a partial week summary.
+                    with db.write_tx() as conn:
+                        _, _, current_entry_count, _ = _fetch_week_summary_source(
+                            conn,
+                            week_key=week_key,
+                            day_keys=day_keys,
+                            track=track,
+                        )
+                        _discard_stale_and_requeue(
+                            conn,
+                            granularity="week",
+                            period_key=week_key,
+                            track=track,
+                            current_entry_count=current_entry_count,
+                            now_str=ts,
+                        )
+                    return {
+                        "granularity": "week",
+                        "period_key": week_key,
+                        "track": track,
+                        "status": "dirty",
+                        "stale_discarded": True,
+                        "requeued": True,
+                        "aborted_on_day": day_str,
+                        "entry_count": current_entry_count,
+                        "updated_at": ts,
+                    }
 
     # STRICT READ: ONLY `summaries` table (NEVER `entries` or `parts`).
     with db.read_conn() as conn:
@@ -925,7 +972,7 @@ def seal_overdue_summaries(
                 user_tz=config.user_tz,
                 allow_external_dark_derivation=config.allow_external_dark_derivation,
             )
-            if not week_res.get("stale_discarded"):
+            if not week_res.get("stale_discarded") and not week_res.get("skipped"):
                 sealed_weeks.append((wk, track))
                 existing_status[("week", wk, track)] = "sealed"
 

@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +49,33 @@ def safe_unlink(path: Path | str | None) -> None:
         os.unlink(path)
     except FileNotFoundError:
         return
+
+
+def iter_snapshot_and_cleanup(
+    artifact_path: Path | str,
+    *,
+    chunk_size: int = _HASH_CHUNK_SIZE,
+    on_complete: Callable[[], None] | None = None,
+) -> Iterator[bytes]:
+    """Stream snapshot bytes from disk and guarantee cleanup in `finally`.
+
+    `on_complete` (e.g. `service.record_backup_success`) is invoked ONLY when
+    the entire snapshot stream reaches EOF cleanly. Aborted or interrupted
+    transfers still unlink the temporary file but never trigger `on_complete`.
+    """
+    completed = False
+    try:
+        with open(artifact_path, "rb") as fh:
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        completed = True
+    finally:
+        safe_unlink(artifact_path)
+        if completed and on_complete is not None:
+            on_complete()
 
 
 def compute_file_sha256(path: Path | str) -> tuple[str, int]:
@@ -146,6 +173,36 @@ class HotBackupManager:
         """Expose the single-concurrency generation lock."""
         return self._lock
 
+    def _get_existing_temp_dir(self, db: Database) -> Path | None:
+        """Return the dedicated snapshot temp directory without creating it, or None for `:memory:`."""
+        if self._temp_dir is not None:
+            return self._temp_dir
+        if not db._is_memory and isinstance(db.db_path, Path):
+            return db.db_path.parent / ".backup_tmp"
+        return None
+
+    def cleanup_stale_snapshots(self, db: Database) -> list[Path]:
+        """Remove any leftover plaintext temporary snapshot files under `.backup_tmp/` (or `temp_dir`).
+
+        Safe to run at server startup: skips non-existent directories and never
+        touches the shared OS temp directory for `:memory:` databases.
+        """
+        target_dir = self._get_existing_temp_dir(db)
+        if target_dir is None or not target_dir.exists() or not target_dir.is_dir():
+            return []
+
+        removed: list[Path] = []
+        with self._lock:
+            for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    safe_unlink(entry)
+                    removed.append(entry)
+                except OSError:
+                    continue
+        return removed
+
     def _resolve_temp_dir(self, db: Database) -> Path:
         if self._temp_dir is not None:
             self._temp_dir.mkdir(parents=True, exist_ok=True)
@@ -225,6 +282,16 @@ class HotBackupManager:
 
 
 _DEFAULT_MANAGER = HotBackupManager()
+
+
+def cleanup_stale_temp_snapshots(
+    db: Database,
+    *,
+    temp_dir: str | Path | None = None,
+) -> list[Path]:
+    """Convenience helper to remove residual temporary snapshot files from `.backup_tmp/`."""
+    manager = _DEFAULT_MANAGER if temp_dir is None else HotBackupManager(temp_dir=temp_dir)
+    return manager.cleanup_stale_snapshots(db)
 
 
 def create_hot_snapshot(

@@ -73,6 +73,7 @@ _NORMAL_REVISION_LIMIT = 5
 _BOOT_MIN_REVISIONS = 30
 _BOOT_MIN_RETENTION_DAYS = 90
 _DEDUP_WINDOW_SECONDS = 300
+_WAKE_TODAY_FALLBACK_LIMIT = 10
 
 
 def _new_id(prefix: str) -> str:
@@ -665,8 +666,35 @@ class RosemaryService:
         priority: int = 1,
         skip_conflict_check: bool = False,
     ) -> None:
+        today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
         week_key = iso_week_key(diary_date)
-        for granularity, period_key in (("day", diary_date), ("week", week_key)):
+        week_end = monday_of(diary_date) + timedelta(days=6)
+
+        targets: list[tuple[str, str]] = [("day", diary_date)]
+        # Hard ironclad rule: NEVER create/seal or trigger weekly summary LLM for an unfinished natural week.
+        if week_end < today_date:
+            targets.append(("week", week_key))
+        else:
+            # If a legacy/pre-existing week row exists for an unfinished week, break its lock to dirty without enqueuing LLM.
+            for track in tracks:
+                entry_cnt, _ = self._count_active_diary_parts(
+                    conn,
+                    granularity="week",
+                    period_key=week_key,
+                    track=track,
+                    diary_date=diary_date,
+                )
+                conn.execute(
+                    """
+                    UPDATE summaries
+                    SET status = 'dirty', entry_count = ?, updated_at = ?
+                    WHERE granularity = 'week' AND period_key = ? AND track = ?
+                    """,
+                    (entry_cnt, now_str, week_key, track),
+                )
+
+        for granularity, period_key in targets:
             for track in tracks:
                 entry_cnt, _ = self._count_active_diary_parts(
                     conn,
@@ -715,8 +743,24 @@ class RosemaryService:
         only_if_exists: bool = False,
     ) -> None:
         """Atomically seal zero-trace or clear+dirty affected day & week summaries for a track."""
+        today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
         week_key = iso_week_key(diary_date)
+        week_end = monday_of(diary_date) + timedelta(days=6)
+        week_is_unfinished = week_end >= today_date
+
         for granularity, period_key in (("day", diary_date), ("week", week_key)):
+            dedup_key = f"refresh_summary:{granularity}:{period_key}:{track}"
+            if granularity == "week" and week_is_unfinished:
+                # Never seal or enqueue LLM weekly summary for an unfinished natural week;
+                # wipe any legacy stale week row/job if present so zero leakage occurs.
+                conn.execute(
+                    "DELETE FROM summaries WHERE granularity = 'week' AND period_key = ? AND track = ?",
+                    (period_key, track),
+                )
+                self._delete_pending_job(conn, dedup_key)
+                continue
+
             existing = conn.execute(
                 "SELECT id FROM summaries WHERE granularity = ? AND period_key = ? AND track = ?",
                 (granularity, period_key, track),
@@ -731,7 +775,6 @@ class RosemaryService:
                 track=track,
                 diary_date=diary_date,
             )
-            dedup_key = f"refresh_summary:{granularity}:{period_key}:{track}"
 
             if part_cnt == 0:
                 # Zero remaining content on this track: zero-trace atomic seal, no refresh job.
@@ -795,8 +838,14 @@ class RosemaryService:
         now_str: str,
         priority: int = 1,
     ) -> None:
+        today_str = compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
         week_key = iso_week_key(diary_date)
-        for granularity, period_key in (("day", diary_date), ("week", week_key)):
+        week_end = monday_of(diary_date) + timedelta(days=6)
+        targets: list[tuple[str, str]] = [("day", diary_date)]
+        if week_end < today_date:
+            targets.append(("week", week_key))
+        for granularity, period_key in targets:
             cur = conn.execute(
                 """
                 UPDATE summaries
@@ -1531,6 +1580,8 @@ class RosemaryService:
                 entry_id=entry_id,
                 expected_version=expected_version,
                 target_version=target_version,
+                confirm_remove_dark=confirm_remove_dark,
+                confirm_declassify=confirm_declassify,
                 reason=reason,
                 now_dt=now_dt,
                 now_str=now_str,
@@ -1975,6 +2026,8 @@ class RosemaryService:
         entry_id: str | None,
         expected_version: int | None,
         target_version: int | None,
+        confirm_remove_dark: bool,
+        confirm_declassify: bool,
         reason: str | None,
         now_dt: datetime,
         now_str: str,
@@ -2028,15 +2081,58 @@ class RosemaryService:
 
             old_segments = json.loads(entry["raw_segments_json"])
             old_had_light = any(seg["sensitivity"] == "light" for seg in old_segments)
-            old_dark_count = sum(1 for seg in old_segments if seg["sensitivity"] == "dark")
+            old_dark = [seg for seg in old_segments if seg["sensitivity"] == "dark"]
+            old_dark_count = len(old_dark)
+            old_light_ids = {seg["seg_id"] for seg in old_segments if seg["sensitivity"] == "light"}
 
-            restored_segments = json.loads(rev["raw_segments_json"])
-            restored_has_dark = any(seg["sensitivity"] == "dark" for seg in restored_segments)
+            raw_restored_segments = json.loads(rev["raw_segments_json"])
+
+            # Guard against unconfirmed declassification or removal of existing dark segments via undo.
+            if old_dark:
+                restored_by_id = {seg["seg_id"]: seg for seg in raw_restored_segments}
+                would_declassify_dark = any(
+                    seg["seg_id"] in restored_by_id and restored_by_id[seg["seg_id"]]["sensitivity"] != "dark"
+                    for seg in old_dark
+                )
+                would_remove_dark = any(seg["seg_id"] not in restored_by_id for seg in old_dark)
+
+                if would_declassify_dark:
+                    if not confirm_declassify:
+                        raise PermissionDeniedError(
+                            "Undoing an entry that declassifies existing dark segments requires "
+                            "confirm_declassify=True.",
+                            code="confirm_declassify_required",
+                        )
+                    if not isinstance(reason, str) or not reason.strip():
+                        raise ValidationError(
+                            "Undoing an entry that declassifies existing dark segments requires a non-empty reason.",
+                            code="reason_required",
+                        )
+                if would_remove_dark and not confirm_remove_dark:
+                    raise PermissionDeniedError(
+                        "Undoing an entry that removes existing dark segments requires "
+                        "confirm_remove_dark=True.",
+                        code="confirm_remove_dark_required",
+                    )
+
+            # Re-run explicit-wordlist hard floor & boot single-sensitivity enforcement on restored revision.
+            restored_segments, auto_upgraded_segments = self._apply_sensitivity_guard(
+                doc_type=doc["doc_type"],
+                doc_slug=doc["slug"],
+                fixed_sensitivity=doc["fixed_sensitivity"],
+                segments=raw_restored_segments,
+            )
+
+            restored_dark_segs = [seg for seg in restored_segments if seg["sensitivity"] == "dark"]
+            restored_has_dark = bool(restored_dark_segs)
             restored_has_light = any(seg["sensitivity"] == "light" for seg in restored_segments)
-            restored_dark_count = sum(1 for seg in restored_segments if seg["sensitivity"] == "dark")
+            restored_dark_count = len(restored_dark_segs)
 
-            light_to_dark = (not bool(entry["has_dark"]) and restored_has_dark) or (
-                restored_dark_count > old_dark_count
+            light_to_dark = (
+                bool(auto_upgraded_segments)
+                or (not bool(entry["has_dark"]) and restored_has_dark)
+                or any(seg["seg_id"] in old_light_ids for seg in restored_dark_segs)
+                or restored_dark_count > old_dark_count
             )
 
             ratcheted = self._empty_ratcheted()
@@ -2056,7 +2152,7 @@ class RosemaryService:
                 )
 
             new_version = current_version + 1
-            new_raw_json = rev["raw_segments_json"]
+            new_raw_json = json.dumps(restored_segments, ensure_ascii=False)
             new_sha = self._compute_content_sha256(
                 target_type=doc["doc_type"],
                 slug=doc["slug"],
@@ -2138,12 +2234,16 @@ class RosemaryService:
                 now_str=now_str,
             )
 
+        if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
+            self.sync_light_boot_tokenizer()
+
         return {
             "entry_id": entry_id,
             "doc_id": doc["id"],
             "version": new_version,
             "restored_from_version": int(rev["version"]),
             "has_dark": bool(restored_has_dark),
+            "auto_upgraded_segments": auto_upgraded_segments,
             "ratcheted": ratcheted,
             "part_ids": part_ids,
         }
@@ -2543,6 +2643,9 @@ class RosemaryService:
                     tracks=tracks,
                     now_str=now_str,
                 )
+
+        if target_doc["doc_type"] == "boot" and target_doc["fixed_sensitivity"] == "light":
+            self.sync_light_boot_tokenizer()
 
         return {
             "restored": True,
@@ -3468,11 +3571,17 @@ class RosemaryService:
         exclude_doc_types: Iterable[str] | None = None,
         exclude_entry_ids: Iterable[str] | None = None,
         min_score: float | None = None,
+        min_vector_similarity: float | None = None,
         flashback_seed: int | None = None,
         exclude_recent_days: int = 7,
         now: str | datetime | None = None,
     ) -> dict[str, Any]:
         """Hybrid/exact/flashback retrieval over Rosemary parts with strict light/dark & model isolation."""
+        effective_min_vec_sim = (
+            min_vector_similarity
+            if min_vector_similarity is not None
+            else getattr(self.config, "min_vector_similarity", None)
+        )
         return recall_parts(
             self.db,
             self.tokenizer,
@@ -3490,6 +3599,7 @@ class RosemaryService:
             exclude_doc_types=exclude_doc_types,
             exclude_entry_ids=exclude_entry_ids,
             min_score=min_score,
+            min_vector_similarity=effective_min_vec_sim,
             embed_provider=self.embed_provider,
             flashback_seed=flashback_seed,
             exclude_recent_days=exclude_recent_days,
@@ -3510,7 +3620,7 @@ class RosemaryService:
         channel: str | None = None,
         token_budget: int | None = None,
         now: str | datetime | None = None,
-        lazy_seal: bool = True,
+        lazy_seal: bool = False,
         flashback_seed: int | None = None,
     ) -> dict[str, Any]:
         """Build the read-only wake view with strict light/dark isolation & Prompt Cache layout."""
@@ -3722,18 +3832,19 @@ class RosemaryService:
                 truncated.append(prune_id)
                 static_text, dynamic_text, rendered_text = _render()
 
+        # Prompt-Cache-friendly key ordering: static/rendered text MUST precede dynamic timestamps.
         return {
             "mode": mode,
             "profile": effective_profile,
             "channel": effective_channel,
-            "current_business_date": today_str,
-            "current_time": now_str,
             "static_text": static_text,
-            "dynamic_text": dynamic_text,
             "rendered_text": rendered_text,
+            "dynamic_text": dynamic_text,
+            "truncated": truncated,
             "estimated_tokens": _estimate_tokens(rendered_text),
             "token_budget": token_budget,
-            "truncated": truncated,
+            "current_business_date": today_str,
+            "current_time": now_str,
             "windows": (
                 None
                 if windows is None
@@ -4011,6 +4122,7 @@ class RosemaryService:
         today_str: str,
         track: str,
         include_dark: bool,
+        max_fallbacks: int = _WAKE_TODAY_FALLBACK_LIMIT,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
         visible_parts = conn.execute(
@@ -4073,6 +4185,8 @@ class RosemaryService:
                         "reason": "today_fallback" if today_draft is None else "underived_today",
                     }
                 )
+        if max_fallbacks > 0 and len(fallbacks) > max_fallbacks:
+            fallbacks = fallbacks[-max_fallbacks:]
         return today_draft, fallbacks
 
     @staticmethod
@@ -5033,6 +5147,10 @@ class RosemaryService:
                         (cleaned_idempotency_key,),
                     ).fetchone()
                     if existing_idem is not None:
+                        effective_req_sens = sensitivity if sensitivity is not None else "light"
+                        dark_replay_mismatch = (
+                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        )
                         exp_scope = scope if scope is not None else "global"
                         anchor_matches = (
                             validated_anchor_date == existing_idem["anchor_date"]
@@ -5040,7 +5158,8 @@ class RosemaryService:
                             else (existing_idem["kind"] == "since" or existing_idem["anchor_date"] is None)
                         )
                         same_payload = (
-                            (cleaned_bookmark_id is None or cleaned_bookmark_id == existing_idem["id"])
+                            not dark_replay_mismatch
+                            and (cleaned_bookmark_id is None or cleaned_bookmark_id == existing_idem["id"])
                             and cleaned_title == existing_idem["title"]
                             and (kind is None or kind == existing_idem["kind"])
                             and (
@@ -5050,16 +5169,16 @@ class RosemaryService:
                             and anchor_matches
                             and normalized_expires_at == existing_idem["expires_at"]
                             and cleaned_source_entry_id == existing_idem["source_entry_id"]
-                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                            and existing_idem["sensitivity"] == effective_req_sens
                         )
                         if not same_payload:
+                            err_details: dict[str, Any] = {"idempotency_key": cleaned_idempotency_key}
+                            if not dark_replay_mismatch:
+                                err_details["existing_bookmark_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark payload.",
                                 code="idempotency_conflict",
-                                details={
-                                    "idempotency_key": cleaned_idempotency_key,
-                                    "existing_bookmark_id": existing_idem["id"],
-                                },
+                                details=err_details,
                             )
                         logs = self._load_bookmark_logs(
                             conn,
@@ -5255,21 +5374,26 @@ class RosemaryService:
                         (cleaned_idempotency_key,),
                     ).fetchone()
                     if existing_log is not None:
+                        effective_req_sens = sensitivity if sensitivity is not None else "light"
+                        dark_replay_mismatch = (
+                            existing_log["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        )
                         same_payload = (
-                            existing_log["bookmark_id"] == cleaned_bookmark_id
+                            not dark_replay_mismatch
+                            and existing_log["bookmark_id"] == cleaned_bookmark_id
                             and existing_log["content"] == cleaned_log_content
                             and existing_log["window_id"] == cleaned_window_id
                             and existing_log["source_entry_id"] == cleaned_source_entry_id
-                            and not (sensitivity == "dark" and existing_log["sensitivity"] != "dark")
+                            and existing_log["sensitivity"] == effective_req_sens
                         )
                         if not same_payload:
+                            err_details = {"idempotency_key": cleaned_idempotency_key}
+                            if not dark_replay_mismatch:
+                                err_details["existing_log_id"] = existing_log["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark log.",
                                 code="idempotency_conflict",
-                                details={
-                                    "idempotency_key": cleaned_idempotency_key,
-                                    "existing_log_id": existing_log["id"],
-                                },
+                                details=err_details,
                             )
                         parent_row = conn.execute(
                             "SELECT * FROM bookmarks WHERE id = ?",
@@ -5577,6 +5701,10 @@ class RosemaryService:
                         (cleaned_idempotency_key,),
                     ).fetchone()
                     if existing_idem is not None:
+                        effective_req_sens = sensitivity if sensitivity is not None else "light"
+                        dark_replay_mismatch = (
+                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        )
                         exp_rec, exp_int = self._validate_recurrence(recurrence, recurrence_interval)
                         due_matches = (
                             normalized_due_at == existing_idem["due_at"]
@@ -5584,23 +5712,24 @@ class RosemaryService:
                             else (existing_idem["recurrence"] is not None or existing_idem["due_at"] is None)
                         )
                         same_payload = (
-                            (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
+                            not dark_replay_mismatch
+                            and (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
                             and cleaned_title == existing_idem["title"]
                             and notes == existing_idem["notes"]
                             and due_matches
                             and exp_rec == existing_idem["recurrence"]
                             and exp_int == existing_idem["recurrence_interval"]
                             and cleaned_source_entry_id == existing_idem["source_entry_id"]
-                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                            and existing_idem["sensitivity"] == effective_req_sens
                         )
                         if not same_payload:
+                            err_details = {"idempotency_key": cleaned_idempotency_key}
+                            if not dark_replay_mismatch:
+                                err_details["existing_reminder_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different reminder payload.",
                                 code="idempotency_conflict",
-                                details={
-                                    "idempotency_key": cleaned_idempotency_key,
-                                    "existing_reminder_id": existing_idem["id"],
-                                },
+                                details=err_details,
                             )
                         return {
                             "action": "upsert",
@@ -6040,20 +6169,25 @@ class RosemaryService:
                         (cleaned_idempotency_key,),
                     ).fetchone()
                     if existing_idem is not None:
+                        effective_req_sens = sensitivity if sensitivity is not None else "light"
+                        dark_replay_mismatch = (
+                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        )
                         same_payload = (
-                            existing_idem["channel"] == effective_channel
+                            not dark_replay_mismatch
+                            and existing_idem["channel"] == effective_channel
                             and existing_idem["content"] == content
                             and existing_idem["source_entry_id"] == cleaned_source_entry_id
-                            and not (sensitivity == "dark" and existing_idem["sensitivity"] != "dark")
+                            and existing_idem["sensitivity"] == effective_req_sens
                         )
                         if not same_payload:
+                            err_details = {"idempotency_key": cleaned_idempotency_key}
+                            if not dark_replay_mismatch:
+                                err_details["existing_postcard_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different postcard payload.",
                                 code="idempotency_conflict",
-                                details={
-                                    "idempotency_key": cleaned_idempotency_key,
-                                    "existing_postcard_id": existing_idem["id"],
-                                },
+                                details=err_details,
                             )
                         return {
                             "action": "write",

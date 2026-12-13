@@ -3,8 +3,13 @@
 
 Features:
 - Reads JSON payload from stdin (`{"prompt": "..."}`).
-- Skips heartbeats, ping/pong, slash commands, system wrappers, and image/media-only messages.
-- Maintains a 12-hour local `seen.json` deduplication cache and passes `exclude_entry_ids`.
+- Skips heartbeats, ping/pong, slash commands, system wrappers, image/media-only messages,
+  and exact-sentence pure greetings / pure actions / short emotions (with forced bypass when
+  explicit recall keywords like `还记得`/`上次`/`那次`/`之前说过` appear).
+- For short-reference messages (< 20 chars), concatenates the latest 1-2 recent user utterances
+  isolated strictly by `(chat_id, mode)`.
+- Maintains a configurable local `seen.json` deduplication cache (default 12 hours for CC)
+  and passes `exclude_entry_ids`.
 - Sends `Authorization: Bearer <ROSEMARY_TOKEN>` with a short timeout (~1.5s).
 - Strictly fail-open: on ANY error, timeout, missing token, or unreachable server, prints nothing
   and exits with status code 0 so user prompts are never blocked.
@@ -16,8 +21,10 @@ Environment variables:
 - ROSEMARY_RECALL_LIMIT: Number of memories to surface, 1..3 (default: 2)
 - ROSEMARY_RECALL_TIMEOUT: HTTP timeout in seconds (default: 1.5)
 - ROSEMARY_EXCLUDE_RECENT_DAYS: Days excluded from surfacing (default: 3)
-- ROSEMARY_SEEN_PATH: Path to 12h dedup cache JSON (default: ~/.cache/rosemary/cc_seen.json)
+- ROSEMARY_MIN_VECTOR_SIMILARITY: Optional cosine similarity floor override
+- ROSEMARY_SEEN_PATH: Path to dedup cache JSON (default: ~/.cache/rosemary/cc_seen.json)
 - ROSEMARY_SEEN_TTL_HOURS: Dedup TTL in hours (default: 12)
+- ROSEMARY_RECENT_PATH: Path to recent-utterance context cache JSON (default: ~/.cache/rosemary/cc_recent.json)
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from typing import Any
 
 DEFAULT_TIMEOUT_SECONDS = 1.5
 DEFAULT_SEEN_TTL_SECONDS = 12 * 3600
+SHORT_QUERY_CHAR_THRESHOLD = 20
 
 _HEARTBEAT_WORDS = frozenset(
     {
@@ -51,6 +59,137 @@ _HEARTBEAT_WORDS = frozenset(
         "测试",
         "test",
     }
+)
+
+_GREETING_EMOTION_WORDS = frozenset(
+    {
+        "早",
+        "早安",
+        "早上好",
+        "午安",
+        "中午好",
+        "下午好",
+        "晚上好",
+        "晚安",
+        "安安",
+        "hi",
+        "hello",
+        "hey",
+        "morning",
+        "goodmorning",
+        "goodnight",
+        "gn",
+        "拜拜",
+        "再见",
+        "bye",
+        "byebye",
+        "回来了",
+        "我回来了",
+        "出门了",
+        "到家了",
+        "睡了",
+        "去睡了",
+        "醒了",
+        "起床了",
+        "抱抱",
+        "贴贴",
+        "亲亲",
+        "摸摸",
+        "蹭蹭",
+        "拍拍",
+        "举高高",
+        "rua",
+        "mua",
+        "么么",
+        "么么哒",
+        "比心",
+        "好累",
+        "累了",
+        "好困",
+        "困了",
+        "好饿",
+        "饿了",
+        "开心",
+        "好开心",
+        "难过",
+        "伤心",
+        "气死",
+        "呜呜",
+        "呜呜呜",
+        "哈哈",
+        "哈哈哈",
+        "哈哈哈哈",
+        "呵呵",
+        "嘿嘿",
+        "嘻嘻",
+        "嗯",
+        "嗯嗯",
+        "嗯呐",
+        "哦",
+        "哦哦",
+        "好的",
+        "好滴",
+        "好哒",
+        "行",
+        "行吧",
+        "收到",
+        "明白",
+        "知道了",
+        "谢谢",
+        "谢谢你",
+        "感谢",
+        "多谢",
+        "辛苦了",
+        "不客气",
+        "没事",
+        "没关系",
+        "可以",
+        "对",
+        "对的",
+        "是的",
+        "没错",
+        "太好了",
+        "厉害",
+        "牛",
+        "赞",
+        "棒",
+        "666",
+        "lol",
+        "lmao",
+        "haha",
+        "hahaha",
+        "thanks",
+        "thankyou",
+        "thx",
+        "ty",
+        "yes",
+        "no",
+        "yeah",
+        "yep",
+        "nope",
+        "sure",
+        "nice",
+        "cool",
+        "wow",
+        "aww",
+    }
+)
+
+_RECALL_BYPASS_KEYWORDS: tuple[str, ...] = (
+    "还记得",
+    "记得吗",
+    "记得么",
+    "上次",
+    "那次",
+    "之前说过",
+    "之前提过",
+    "以前说过",
+    "前阵子",
+    "那天",
+    "那时候",
+    "曾经",
+    "以前",
+    "之前",
 )
 
 _MEDIA_PLACEHOLDER_RE = re.compile(
@@ -71,6 +210,29 @@ _SYSTEM_PREFIXES = (
 )
 
 _MEANINGFUL_CHAR_RE = re.compile(r"[\w\u4e00-\u9fff\u3400-\u4dbf]")
+_STRIP_PUNCT_RE = re.compile(r"[\s.!?,。！？，~～…、\-_·♡♥❤💕✨😊🥰😭😂]+")
+
+
+def has_recall_bypass_keyword(text: str) -> bool:
+    """Return True if text contains an explicit memory-recall cue that bypasses greeting filters."""
+    return any(kw in text for kw in _RECALL_BYPASS_KEYWORDS)
+
+
+def is_pure_greeting_or_emotion(text: str | None) -> bool:
+    """Return True if text is an exact-sentence pure greeting, action, or short emotion."""
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    lowered = stripped.lower()
+    if lowered.startswith("/") or any(lowered.startswith(p) for p in _SYSTEM_PREFIXES):
+        return False
+    without_media = _MEDIA_PLACEHOLDER_RE.sub("", stripped).strip()
+    if not without_media or has_recall_bypass_keyword(without_media):
+        return False
+    cleaned = _STRIP_PUNCT_RE.sub("", without_media.lower())
+    return bool(cleaned) and cleaned in _GREETING_EMOTION_WORDS
 
 
 def should_skip_message(text: str | None) -> bool:
@@ -92,18 +254,18 @@ def should_skip_message(text: str | None) -> bool:
         if lowered.startswith(prefix):
             return True
 
-    # Exact heartbeat / ping messages
-    if lowered in _HEARTBEAT_WORDS:
-        return True
-
     # Strip image/media placeholders; if nothing meaningful remains, skip (image-only).
     without_media = _MEDIA_PLACEHOLDER_RE.sub("", stripped).strip()
     if not without_media:
         return True
 
-    # Re-check heartbeat words after stripping punctuation
-    cleaned_word = re.sub(r"[\s.!?,。！？，~～]+", "", without_media.lower())
-    if not cleaned_word or cleaned_word in _HEARTBEAT_WORDS:
+    # Explicit recall keywords always bypass greeting / short-utterance filters.
+    if has_recall_bypass_keyword(without_media):
+        return False
+
+    # Exact heartbeat / greeting / pure-action / short-emotion sentence match
+    cleaned_word = _STRIP_PUNCT_RE.sub("", without_media.lower())
+    if not cleaned_word or cleaned_word in _HEARTBEAT_WORDS or cleaned_word in _GREETING_EMOTION_WORDS:
         return True
 
     # Skip messages with fewer than 2 meaningful word/CJK characters
@@ -114,7 +276,7 @@ def should_skip_message(text: str | None) -> bool:
 
 
 class SeenCache:
-    """Local 12-hour `seen.json` deduplication store (fail-safe on I/O errors)."""
+    """Local `seen.json` deduplication store (default 12h for CC; fail-safe on I/O errors)."""
 
     def __init__(
         self,
@@ -172,11 +334,99 @@ class SeenCache:
             return
 
 
+class RecentUtteranceCache:
+    """Recent user utterance buffer strictly isolated by `(chat_id, mode)` for <20 char follow-ups."""
+
+    def __init__(self, path: str | Path, *, max_items: int = 2) -> None:
+        self.path = Path(path)
+        self.max_items = max(1, int(max_items))
+
+    @staticmethod
+    def _scope_key(chat_id: str | int | None, mode: str) -> str:
+        chat_part = str(chat_id) if chat_id is not None and str(chat_id).strip() else "default"
+        mode_part = "dark" if mode == "dark" else "light"
+        return f"{chat_part}:{mode_part}"
+
+    def _read_all(self) -> dict[str, list[str]]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        cleaned: dict[str, list[str]] = {}
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, list):
+                cleaned[k] = [str(item).strip() for item in v if isinstance(item, str) and item.strip()]
+        return cleaned
+
+    def _write_all(self, data: dict[str, list[str]]) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp_path.write_text(
+                json.dumps(data, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.path)
+        except Exception:
+            return
+
+    def build_query_and_record(
+        self,
+        utterance: str,
+        *,
+        chat_id: str | int | None = None,
+        mode: str = "light",
+    ) -> str:
+        """For <20 char utterances, prepend latest 1-2 prior utterances from the same `(chat_id, mode)`."""
+        trimmed = utterance.strip()
+        if not trimmed:
+            return ""
+        scope = self._scope_key(chat_id, mode)
+        store = self._read_all()
+        history = list(store.get(scope, []))
+
+        effective_query = trimmed
+        if len(trimmed) < SHORT_QUERY_CHAR_THRESHOLD and history:
+            prior = [item for item in history[-self.max_items :] if item != trimmed]
+            if prior:
+                effective_query = " ".join([*prior, trimmed])
+
+        if not history or history[-1] != trimmed:
+            history.append(trimmed)
+        store[scope] = history[-self.max_items :]
+        self._write_all(store)
+        return effective_query
+
+
 def _default_seen_path() -> Path:
     env_path = os.environ.get("ROSEMARY_SEEN_PATH", "").strip()
     if env_path:
         return Path(env_path)
     return Path.home() / ".cache" / "rosemary" / "cc_seen.json"
+
+
+def _resolve_recent_path(seen_path: str | Path | None, recent_path: str | Path | None) -> Path:
+    if recent_path is not None:
+        return Path(recent_path)
+    if seen_path is not None:
+        sp = Path(seen_path)
+        return sp.with_name(f"{sp.stem}_recent.json")
+    env_path = os.environ.get("ROSEMARY_RECENT_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path.home() / ".cache" / "rosemary" / "cc_recent.json"
+
+
+def _parse_optional_float_env(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
 
 
 def fetch_recall_context(
@@ -188,24 +438,35 @@ def fetch_recall_context(
     limit: int = 2,
     exclude_recent_days: int = 3,
     min_score: float | None = None,
+    min_vector_similarity: float | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     seen_cache: SeenCache | None = None,
+    recent_cache: RecentUtteranceCache | None = None,
+    chat_id: str | int | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
     """Call `POST /recall-hook` with short timeout and silent fail-open error handling."""
     if not token or not base_url or should_skip_message(query):
         return None
 
+    effective_mode = "dark" if mode == "dark" else "light"
+    effective_query = (
+        recent_cache.build_query_and_record(query, chat_id=chat_id, mode=effective_mode)
+        if recent_cache is not None
+        else query.strip()
+    )
     exclude_entry_ids = seen_cache.get_exclude_ids(now=now) if seen_cache is not None else []
     body: dict[str, Any] = {
-        "query": query,
-        "mode": "dark" if mode == "dark" else "light",
+        "query": effective_query,
+        "mode": effective_mode,
         "limit": max(1, min(int(limit), 3)),
         "exclude_recent_days": max(0, int(exclude_recent_days)),
         "exclude_entry_ids": exclude_entry_ids,
     }
     if min_score is not None:
         body["min_score"] = float(min_score)
+    if min_vector_similarity is not None:
+        body["min_vector_similarity"] = float(min_vector_similarity)
 
     endpoint = f"{base_url.rstrip('/')}/recall-hook"
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -255,9 +516,12 @@ def handle_hook_payload(
     mode: str | None = None,
     limit: int | None = None,
     exclude_recent_days: int | None = None,
+    min_vector_similarity: float | None = None,
     timeout: float | None = None,
     seen_path: str | Path | None = None,
     seen_ttl_seconds: float | None = None,
+    recent_path: str | Path | None = None,
+    chat_id: str | int | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
     """Process a Claude Code `UserPromptSubmit` hook JSON payload; return output dict or None."""
@@ -271,6 +535,11 @@ def handle_hook_payload(
     if not isinstance(prompt, str) or should_skip_message(prompt):
         return None
 
+    resolved_chat_id = (
+        chat_id
+        if chat_id is not None
+        else (payload.get("chat_id") or payload.get("session_id") or payload.get("conversation_id"))
+    )
     resolved_url = (base_url if base_url is not None else os.environ.get("ROSEMARY_URL", "http://127.0.0.1:8000")).strip()
     resolved_token = (token if token is not None else os.environ.get("ROSEMARY_TOKEN", "")).strip()
     resolved_mode = (mode if mode is not None else os.environ.get("ROSEMARY_RECALL_MODE", "light")).strip().lower()
@@ -279,6 +548,11 @@ def handle_hook_payload(
         exclude_recent_days
         if exclude_recent_days is not None
         else int(os.environ.get("ROSEMARY_EXCLUDE_RECENT_DAYS", "3"))
+    )
+    resolved_min_sim = (
+        min_vector_similarity
+        if min_vector_similarity is not None
+        else _parse_optional_float_env("ROSEMARY_MIN_VECTOR_SIMILARITY")
     )
     resolved_timeout = (
         timeout
@@ -292,6 +566,7 @@ def handle_hook_payload(
     )
     cache_path = Path(seen_path) if seen_path is not None else _default_seen_path()
     seen_cache = SeenCache(cache_path, ttl_seconds=resolved_ttl)
+    recent_cache = RecentUtteranceCache(_resolve_recent_path(seen_path, recent_path))
 
     data = fetch_recall_context(
         prompt,
@@ -300,8 +575,11 @@ def handle_hook_payload(
         mode=resolved_mode,
         limit=resolved_limit,
         exclude_recent_days=resolved_recent,
+        min_vector_similarity=resolved_min_sim,
         timeout=resolved_timeout,
         seen_cache=seen_cache,
+        recent_cache=recent_cache,
+        chat_id=resolved_chat_id,
         now=now,
     )
     if not data:

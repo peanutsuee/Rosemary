@@ -847,9 +847,16 @@ async def test_phase15_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
     wake_mcp = await mcp.call_tool("wake", {"mode": "day", "now": now_str})
     assert not wake_mcp.is_error
     wake_data = json.loads(wake_mcp.content[0].text)
-    assert any(b["id"] == bm_id for b in wake_data["bookmarks"])
-    assert any(r["id"] == rem_id for r in wake_data["reminders"])
-    assert any(p["id"] == pc_id for p in wake_data["postcards"])
+    assert list(wake_data.keys()) == ["mode", "rendered_text", "truncated"]
+    assert wake_data["mode"] == "day"
+    assert "MCP测试书签" in wake_data["rendered_text"]
+    assert "MCP测试提醒" in wake_data["rendered_text"]
+    assert "MCP测试明信片" in wake_data["rendered_text"]
+    # Full structured dict remains available on service.wake() / REST /api/v1/wake
+    wake_full = svc.wake(mode="day", now=now_str, lazy_seal=False)
+    assert any(b["id"] == bm_id for b in wake_full["bookmarks"])
+    assert any(r["id"] == rem_id for r in wake_full["reminders"])
+    assert any(p["id"] == pc_id for p in wake_full["postcards"])
 
     # Direct MCP error case raises ToolError with structured code
     with pytest.raises(ToolError, match="missing_anchor_date"):

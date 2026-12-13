@@ -150,9 +150,10 @@ async def test_mcp_tool_registry_and_end_to_end_calls(tmp_path: Path) -> None:
     with pytest.raises(ToolError, match="purge_not_allowed"):
         await mcp.call_tool("mend", {"action": "purge", "entry_id": entry_id})
 
-    # wake via MCP
+    # wake via MCP (strictly slimmed & Prompt-Cache-ordered)
     wake_res = await mcp.call_tool("wake", {"mode": "day", "now": "2026-12-09T10:00:00+08:00"})
     wake_data = json.loads(wake_res.content[0].text)
+    assert list(wake_data.keys()) == ["mode", "rendered_text", "truncated"]
     assert wake_data["mode"] == "day"
 
 

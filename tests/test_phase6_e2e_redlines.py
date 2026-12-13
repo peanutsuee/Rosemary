@@ -622,7 +622,8 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
             "wake",
             {"mode": "day", "now": now_shanghai},
         )
-        assert wake_light["static_text"] == wake_light_mcp["static_text"]
+        assert list(wake_light_mcp.keys()) == ["mode", "rendered_text", "truncated"]
+        assert wake_light["rendered_text"] == wake_light_mcp["rendered_text"]
 
         static_text = wake_light["static_text"]
         rendered_light = wake_light["rendered_text"]
@@ -1233,12 +1234,14 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
 
     # wake(day) survives failing LLM AND reports ONLY 1 light failure (zero dark failure leak!)
     wake_light_off = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": t0_str})
-    assert wake_light_off["alerts"]["derivation_failed_count"] == 1
-    assert "派生失败 1 条" in wake_light_off["dynamic_text"]
+    assert list(wake_light_off.keys()) == ["mode", "rendered_text", "truncated"]
+    assert "派生失败 1 条" in wake_light_off["rendered_text"]
     assert "OFFLINE_DARK_FAILURE_SECRET" not in wake_light_off["rendered_text"]
+    assert service.wake(mode="day", now=t0_str, lazy_seal=False)["alerts"]["derivation_failed_count"] == 1
 
     wake_dark_off = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": t0_str})
-    assert wake_dark_off["alerts"]["derivation_failed_count"] == 2
+    assert "派生失败 2 条" in wake_dark_off["rendered_text"]
+    assert service.wake(mode="night", now=t0_str, lazy_seal=False)["alerts"]["derivation_failed_count"] == 2
 
     # leaf(derivation_status, include_dark=False) also hides the dark failure
     ds_light = await _call_mcp_json(
@@ -1430,12 +1433,15 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
 
     # wake(day) trash alert counts ONLY light (1), never dark (2)
     wake_trash_light = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": del_now})
-    assert wake_trash_light["alerts"]["trash"]["count"] == 1
-    assert wake_trash_light["alerts"]["trash"]["earliest_days_remaining"] == 30
-    assert "回收站现有 1 条，最早 30 天后清理" in wake_trash_light["dynamic_text"]
+    assert list(wake_trash_light.keys()) == ["mode", "rendered_text", "truncated"]
+    assert "回收站现有 1 条，最早 30 天后清理" in wake_trash_light["rendered_text"]
+    wake_trash_light_full = service.wake(mode="day", now=del_now, lazy_seal=False)
+    assert wake_trash_light_full["alerts"]["trash"]["count"] == 1
+    assert wake_trash_light_full["alerts"]["trash"]["earliest_days_remaining"] == 30
 
     wake_trash_dark = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": del_now})
-    assert wake_trash_dark["alerts"]["trash"]["count"] == 2
+    assert "回收站现有 2 条" in wake_trash_dark["rendered_text"]
+    assert service.wake(mode="night", now=del_now, lazy_seal=False)["alerts"]["trash"]["count"] == 2
 
     # Soft-deleted entry is invisible in recall
     assert (await _call_mcp_json(mcp, "recall", {"query": "松针茶"}))["total"] == 0
@@ -1745,7 +1751,7 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
     assert dry_report["total_buckets"] == 9
     assert dry_report["sensitivity_counts"]["conservative_dark"] == 2  # sealed + ambiguous
     assert dry_report["estimated_derivation"]["estimated_llm_split_jobs"] == 1
-    assert dry_report["estimated_derivation"]["older_than_35d_diary_days"] == 2  # 2026-09-15 & 2026-07-05
+    assert dry_report["estimated_derivation"]["older_than_35d_diary_days"] == 3  # 2026-09-15, 2026-07-05 & 1970-01-01 undated fallback
 
     # 2. Execute migration in split_mode="llm" with FakeEmbedProvider
     cfg_m = RosemaryConfig(
@@ -1818,7 +1824,7 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
     assert len(drained_m) >= 2
     assert all(item["status"] == "done" for item in drained_m)
 
-    wake_m_light = svc_m.wake(mode="day", now=ob_now)
+    wake_m_light = svc_m.wake(mode="day", now=ob_now, lazy_seal=True)
     assert "手冲咖啡" in wake_m_light["rendered_text"]
     assert "OB_RECENT_LIGHT_ANCHOR" in wake_m_light["rendered_text"]
     for dark_leak in ("OB_E2E_DARK_BOOT_MARKER", "OB_SEALED_SECRET_E2E", "OB_AMBIGUOUS_SECRET_E2E"):
@@ -1826,17 +1832,21 @@ def test_scenario4_backup_lifecycle_redaction_and_ob_migration_e2e(
     # Sealed-only day 2026-12-08 must NOT leak date stamp into day mode!
     assert "2026-12-08" not in wake_m_light["rendered_text"]
 
-    # Even AFTER wake(lazy_seal=True), >35d OB diaries STILL have ZERO summary rows!
+    # Even AFTER wake(lazy_seal=True), >35d OB diaries & undated fallback STILL have ZERO summary rows!
     with svc_m.db.read_conn() as conn:
         old_summaries_after_wake = conn.execute(
-            "SELECT COUNT(*) FROM summaries WHERE period_key IN ('2026-09-15', '2026-07-05')"
+            "SELECT COUNT(*) FROM summaries WHERE period_key IN ('2026-09-15', '2026-07-05', '1970-01-01')"
         ).fetchone()[0]
         assert old_summaries_after_wake == 0
 
-    wake_m_dark = svc_m.wake(mode="night", now=ob_now)
+    wake_m_dark = svc_m.wake(mode="night", now=ob_now, lazy_seal=True)
     assert "OB_E2E_DARK_BOOT_MARKER" in wake_m_dark["rendered_text"]
     assert "OB_SEALED_SECRET_E2E" in wake_m_dark["rendered_text"]
-    assert "OB_AMBIGUOUS_SECRET_E2E" in wake_m_dark["rendered_text"]
+    # Undated ambiguous bucket does NOT pollute today's wake(night); it is stored under 1970-01-01 and recallable with include_dark=True.
+    assert "OB_AMBIGUOUS_SECRET_E2E" not in wake_m_dark["rendered_text"]
+    ambig_hit = svc_m.recall("OB_AMBIGUOUS_SECRET_E2E", include_dark=True)
+    assert ambig_hit["total"] >= 1
+    assert ambig_hit["results"][0]["diary_date"] == "1970-01-01"
 
     wake_m_code = svc_m.wake(mode="code", now=ob_now)
     assert "所有测试必须落在临时目录" in wake_m_code["rendered_text"]

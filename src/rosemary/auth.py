@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
 import math
 import re
@@ -245,18 +246,69 @@ def install_log_redaction_filter(
     return filt
 
 
-def get_client_ip_from_scope(scope: Scope) -> str:
-    """Determine client IP string from ASGI scope (respecting first X-Forwarded-For hop if present)."""
-    headers = scope.get("headers") or ()
-    for raw_k, raw_v in headers:
-        if raw_k.lower() == b"x-forwarded-for":
-            first_hop = raw_v.decode("latin-1", errors="ignore").split(",", 1)[0].strip()
-            if first_hop:
-                return first_hop
+def _is_trusted_proxy(client_ip: str, trusted_proxies: Sequence[str]) -> bool:
+    """Return True if `client_ip` matches any configured trusted proxy IP, CIDR, or `*`."""
+    cleaned_ip = client_ip.strip()
+    if not cleaned_ip or not trusted_proxies:
+        return False
+
+    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        parsed_ip = ipaddress.ip_address(cleaned_ip)
+    except ValueError:
+        parsed_ip = None
+
+    for raw_entry in trusted_proxies:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        if entry == "*" or entry.lower() == cleaned_ip.lower():
+            return True
+        if parsed_ip is not None:
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if parsed_ip.version == network.version and parsed_ip in network:
+                return True
+    return False
+
+
+def get_client_ip_from_scope(
+    scope: Scope,
+    *,
+    trusted_proxies: Sequence[str] | None = None,
+) -> str:
+    """Determine client IP string from ASGI scope.
+
+    Always prefers the direct connecting peer IP (`scope['client']`).
+    Only consults `X-Forwarded-For` when `trusted_proxies` is explicitly configured
+    and the direct peer IP matches a trusted proxy entry.
+    """
     client = scope.get("client")
-    if client and len(client) >= 1 and client[0]:
-        return str(client[0])
-    return "unknown"
+    direct_ip = str(client[0]).strip() if (client and len(client) >= 1 and client[0]) else ""
+
+    proxies = tuple(str(p).strip() for p in (trusted_proxies or ()) if str(p).strip())
+    if proxies and direct_ip and _is_trusted_proxy(direct_ip, proxies):
+        headers = scope.get("headers") or ()
+        xff_hops: list[str] = []
+        for raw_k, raw_v in headers:
+            if raw_k.lower() == b"x-forwarded-for":
+                decoded = raw_v.decode("latin-1", errors="ignore")
+                for hop in decoded.split(","):
+                    cleaned_hop = hop.strip()
+                    if cleaned_hop:
+                        xff_hops.append(cleaned_hop)
+        if xff_hops:
+            if "*" in proxies:
+                return xff_hops[0]
+            # Walk right-to-left skipping trusted proxies to resist client-spoofed leftmost entries.
+            for hop in reversed(xff_hops):
+                if not _is_trusted_proxy(hop, proxies):
+                    return hop
+            return xff_hops[0]
+
+    return direct_ip if direct_ip else "unknown"
 
 
 class AccessLogRedactionMiddleware:
@@ -268,11 +320,15 @@ class AccessLogRedactionMiddleware:
         *,
         logger: logging.Logger | None = None,
         extra_secrets: Iterable[str] = (),
+        trusted_proxies: Sequence[str] = (),
     ) -> None:
         self.app = app
         self.logger = logger if logger is not None else logging.getLogger("rosemary.access")
         self._extra_secrets: tuple[str, ...] = tuple(
             sorted({s for s in extra_secrets if s}, key=len, reverse=True)
+        )
+        self._trusted_proxies: tuple[str, ...] = tuple(
+            str(p).strip() for p in trusted_proxies if str(p).strip()
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -286,7 +342,7 @@ class AccessLogRedactionMiddleware:
         raw_query = (scope.get("query_string") or b"").decode("latin-1", errors="replace")
         safe_query = redact_query_string(raw_query)
         target = f"{path}?{safe_query}" if safe_query else path
-        client_ip = get_client_ip_from_scope(scope)
+        client_ip = get_client_ip_from_scope(scope, trusted_proxies=self._trusted_proxies)
 
         auth_summary = ""
         for raw_k, raw_v in scope.get("headers") or ():

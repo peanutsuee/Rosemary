@@ -17,7 +17,7 @@ from rosemary.config import RosemaryConfig
 from rosemary.errors import ValidationError
 from rosemary.providers import EmbeddingProvider, pack_vector, rule_split_segment
 from rosemary.sensitivity import SensitivityScanner
-from rosemary.time_utils import compute_diary_date, iso_week_key, parse_iso, to_user_tz
+from rosemary.time_utils import compute_diary_date, get_zoneinfo, iso_week_key, parse_iso, to_user_tz
 
 if TYPE_CHECKING:
     from rosemary.service import RosemaryService
@@ -25,10 +25,13 @@ if TYPE_CHECKING:
 OB_SHORT_THRESHOLD = 800
 OB_SUMMARY_WINDOW_DAYS = 35
 OB_MIGRATION_JOB_PRIORITY = 10
-OB_RULE_SPLIT_CHUNK_CHARS = 600
+OB_RULE_SPLIT_CHUNK_CHARS = 700
+OB_UNDATED_FALLBACK_DATE = "1970-01-01"
 
 _VALID_SPLIT_MODES = frozenset({"rule", "llm"})
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_UNIX_LONG_DIGIT_RE = re.compile(r"^\d{9,}(?:\.\d+)?$")
+_UNIX_NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S")
 _SLUG_CLEAN_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
 
@@ -102,13 +105,30 @@ def _slugify(value: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _epoch_to_iso(ts_val: float, *, user_tz: str) -> str | None:
+    if not math.isfinite(ts_val):
+        return None
+    # Normalize microseconds (>= 1e14) or milliseconds (>= 1e11) into Unix seconds.
+    if abs(ts_val) >= 1e14:
+        ts_val = ts_val / 1_000_000.0
+    elif abs(ts_val) >= 1e11:
+        ts_val = ts_val / 1_000.0
+    try:
+        dt = datetime.fromtimestamp(ts_val, tz=get_zoneinfo(user_tz))
+        return dt.isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _parse_ob_timestamp(raw_ts: Any, *, user_tz: str) -> str | None:
-    if raw_ts is None:
+    if raw_ts is None or isinstance(raw_ts, bool):
         return None
     if isinstance(raw_ts, datetime):
         return parse_iso(raw_ts, default_tz=user_tz).isoformat(timespec="seconds")
     if isinstance(raw_ts, date):
         return parse_iso(f"{raw_ts.isoformat()}T12:00:00", default_tz=user_tz).isoformat(timespec="seconds")
+    if isinstance(raw_ts, (int, float)):
+        return _epoch_to_iso(float(raw_ts), user_tz=user_tz)
     if not isinstance(raw_ts, str):
         return None
     cleaned = raw_ts.strip()
@@ -117,9 +137,13 @@ def _parse_ob_timestamp(raw_ts: Any, *, user_tz: str) -> str | None:
     if _DATE_ONLY_RE.match(cleaned):
         # Anchor date-only strings at 12:00 local time so non-zero day_cutoff never shifts the date.
         cleaned = f"{cleaned}T12:00:00"
+    elif _UNIX_LONG_DIGIT_RE.match(cleaned):
+        return _epoch_to_iso(float(cleaned), user_tz=user_tz)
     try:
         return parse_iso(cleaned, default_tz=user_tz).isoformat(timespec="seconds")
     except (TypeError, ValueError):
+        if _UNIX_NUMERIC_RE.match(cleaned):
+            return _epoch_to_iso(float(cleaned), user_tz=user_tz)
         return None
 
 
@@ -345,6 +369,10 @@ def _plan_buckets(
 
     today_str = compute_diary_date(now_str, config.user_tz, config.day_cutoff)
     summary_cutoff_str = (date.fromisoformat(today_str) - timedelta(days=OB_SUMMARY_WINDOW_DAYS)).isoformat()
+    undated_fallback_ts = parse_iso(
+        f"{OB_UNDATED_FALLBACK_DATE}T12:00:00",
+        default_tz=config.user_tz,
+    ).isoformat(timespec="seconds")
 
     plans: list[PlannedBucket] = []
     for idx, raw in enumerate(raw_buckets):
@@ -369,6 +397,32 @@ def _plan_buckets(
         raw_kind = str(raw_kind_val).strip().lower() if raw_kind_val is not None else ""
         raw_status_val = _extract_first(raw, ("status", "state"))
         raw_status = str(raw_status_val).strip().lower() if raw_status_val is not None else ""
+
+        # Filter out soft-deleted OB buckets so deleted history is never resurrected.
+        raw_deleted_at = raw.get("deleted_at")
+        has_deleted_at = raw_deleted_at is not None and str(raw_deleted_at).strip() != ""
+        is_deleted = (
+            has_deleted_at
+            or _is_truthy(raw.get("is_deleted"))
+            or _is_truthy(raw.get("deleted"))
+            or raw_status in {"deleted", "soft_deleted", "trashed"}
+        )
+        if is_deleted:
+            plans.append(
+                PlannedBucket(
+                    ob_id=ob_id,
+                    idempotency_key=idempotency_key,
+                    action="skip",
+                    skip_reason="deleted",
+                    title=title,
+                    content=content,
+                    char_count=len(content),
+                    raw_kind=raw_kind,
+                    raw_status=raw_status,
+                    tags=tags,
+                )
+            )
+            continue
 
         if not content:
             plans.append(
@@ -413,14 +467,14 @@ def _plan_buckets(
             )
             continue
 
-        # Timestamp extraction
+        # Timestamp extraction: undated legacy buckets NEVER fall into today's diary or recent-35d summaries.
         raw_ts = _extract_first(
             raw,
             ("occurred_start", "occurred_at", "event_time", "created_at", "timestamp", "date", "updated_at"),
         )
         parsed_ts = _parse_ob_timestamp(raw_ts, user_tz=config.user_tz)
         missing_ts = parsed_ts is None
-        occurred_start = parsed_ts if parsed_ts is not None else now_str
+        occurred_start = parsed_ts if parsed_ts is not None else undated_fallback_ts
 
         # Classification: pinned -> boot, topic/project -> topic, diary/session -> diary, else ambiguous
         is_pinned = (
@@ -509,7 +563,11 @@ def _plan_buckets(
             target_slug = f"topic:{slug_name}"
             topic_category = _resolve_topic_category(raw, tags_lower=tags_lower)
         else:
-            diary_date = compute_diary_date(occurred_start, config.user_tz, config.day_cutoff)
+            diary_date = (
+                OB_UNDATED_FALLBACK_DATE
+                if missing_ts
+                else compute_diary_date(occurred_start, config.user_tz, config.day_cutoff)
+            )
             target_slug = f"diary:{diary_date}"
 
         # Derivation workload estimate
@@ -534,6 +592,7 @@ def _plan_buckets(
 
         in_recent_35d = bool(
             target_type == "diary"
+            and not missing_ts
             and diary_date is not None
             and diary_date >= summary_cutoff_str
         )
@@ -551,6 +610,7 @@ def _plan_buckets(
             "ob_title": title or None,
             "topic_category": topic_category,
             "ob_created_at": raw_ts if isinstance(raw_ts, str) else (str(raw_ts) if raw_ts is not None else None),
+            "missing_timestamp": missing_ts,
             "superseded": is_superseded,
             "conservative_dark": conservative_dark,
             "conservative_dark_reasons": conservative_reasons,
@@ -702,8 +762,11 @@ def dry_run_ob_migration(
     oversized_buckets: list[dict[str, Any]] = []
     ambiguous_items: list[dict[str, Any]] = []
     empty_content: list[dict[str, Any]] = []
+    deleted_skipped: list[dict[str, Any]] = []
 
     boot_merge_plan: dict[str, list[str]] = {}
+    boot_intimate_conservative_ids: list[str] = []
+    conservative_dark_reason_counts: dict[str, int] = {}
     recent_35d_days: set[str] = set()
     recent_35d_weeks: set[str] = set()
     older_diary_days: set[str] = set()
@@ -718,6 +781,8 @@ def dry_run_ob_migration(
             routing_counts["skipped"] += 1
             if plan.skip_reason == "empty_content":
                 empty_content.append({"ob_id": plan.ob_id})
+            elif plan.skip_reason == "deleted":
+                deleted_skipped.append({"ob_id": plan.ob_id, "raw_status": plan.raw_status})
             continue
 
         routing_counts[plan.target_type] += 1
@@ -727,6 +792,10 @@ def dry_run_ob_migration(
         sensitivity_counts[plan.sensitivity] += 1
         if plan.conservative_dark:
             sensitivity_counts["conservative_dark"] += 1
+            for reason_code in plan.conservative_dark_reasons:
+                conservative_dark_reason_counts[reason_code] = (
+                    conservative_dark_reason_counts.get(reason_code, 0) + 1
+                )
 
         sample = {
             "ob_id": plan.ob_id,
@@ -754,6 +823,7 @@ def dry_run_ob_migration(
                     "ob_id": plan.ob_id,
                     "title": plan.title,
                     "target_slug": plan.target_slug,
+                    "fallback_diary_date": OB_UNDATED_FALLBACK_DATE if plan.target_type == "diary" else None,
                 }
             )
         if plan.char_count > OB_SHORT_THRESHOLD:
@@ -777,6 +847,8 @@ def dry_run_ob_migration(
 
         if plan.target_type == "boot":
             boot_merge_plan.setdefault(plan.target_slug, []).append(plan.ob_id)
+            if plan.target_slug == "boot:intimate" and plan.conservative_dark:
+                boot_intimate_conservative_ids.append(plan.ob_id)
 
         if plan.char_count <= OB_SHORT_THRESHOLD:
             short_rule_direct_count += 1
@@ -795,6 +867,17 @@ def dry_run_ob_migration(
                 older_diary_days.add(plan.diary_date)
 
     estimated_batches = math.ceil(estimated_embedding_parts / 32) if estimated_embedding_parts > 0 else 0
+    boot_intimate_warning = (
+        f"有 {len(boot_intimate_conservative_ids)} 条未显式标明/暗的 pinned 桶被保守路由进 boot:intimate，请务必人工核对 boot_merge_plan"
+        if boot_intimate_conservative_ids
+        else None
+    )
+    conservative_dark_warning = (
+        f"有 {sensitivity_counts['conservative_dark']} 条桶被保守标暗（conservative_dark），正式导入前请人工抽检"
+        if sensitivity_counts["conservative_dark"] > 0
+        else None
+    )
+    review_warnings = [w for w in (boot_intimate_warning, conservative_dark_warning) if w]
 
     return {
         "dry_run": True,
@@ -805,6 +888,7 @@ def dry_run_ob_migration(
         "as_of": now_str,
         "current_business_date": today_str,
         "summary_cutoff_date": summary_cutoff_str,
+        "undated_fallback_date": OB_UNDATED_FALLBACK_DATE,
         "routing_counts": routing_counts,
         "sensitivity_counts": sensitivity_counts,
         "samples": {
@@ -817,8 +901,33 @@ def dry_run_ob_migration(
             "oversized_buckets": oversized_buckets,
             "ambiguous_classification": ambiguous_items,
             "empty_content": empty_content,
+            "soft_deleted_skipped": deleted_skipped,
         },
         "boot_merge_plan": boot_merge_plan,
+        "manual_review_highlights": {
+            "requires_review": bool(
+                boot_merge_plan or sensitivity_counts["conservative_dark"] > 0 or missing_timestamps
+            ),
+            "warnings": review_warnings,
+            "boot_merge_plan": {
+                "total_boot_items": routing_counts["boot"],
+                "by_target_slug": boot_merge_plan,
+                "boot_intimate_count": len(boot_merge_plan.get("boot:intimate", [])),
+                "boot_intimate_conservative_dark_ids": boot_intimate_conservative_ids,
+                "warning": boot_intimate_warning,
+            },
+            "conservative_dark": {
+                "count": sensitivity_counts["conservative_dark"],
+                "by_reason": conservative_dark_reason_counts,
+                "sample_ob_ids": [s["ob_id"] for s in conservative_review_samples],
+                "warning": conservative_dark_warning,
+            },
+            "missing_timestamps": {
+                "count": len(missing_timestamps),
+                "fallback_diary_date": OB_UNDATED_FALLBACK_DATE,
+                "skipped_recent_35d_summary": True,
+            },
+        },
         "estimated_derivation": {
             "short_rule_direct_count": short_rule_direct_count,
             "long_bucket_count": long_bucket_count,
@@ -1032,6 +1141,7 @@ def _migrate_boot_group(
             target_id=boot_slug,
             segments=[segment],
             idempotency_key=primary_idem_key,
+            allow_duplicate=True,
             occurred_start=new_items[0].occurred_start,
             author=new_items[0].author,
             meta=new_meta,
@@ -1129,6 +1239,38 @@ def _migrate_boot_group(
         "rule_direct": 0 if use_llm_split else len(new_items),
         "superseded": sum(1 for item in new_items if item.superseded),
     }
+
+
+def _fetch_missing_ob_migration_parts_for_embedding(
+    service: RosemaryService,
+    *,
+    model_name: str,
+) -> list[tuple[str, str]]:
+    """Query DB for active ob_migrate:* parts still missing embeddings for `model_name` (true resume)."""
+    sens_clause = "" if service.config.allow_external_dark_derivation else "AND p.sensitivity = 'light'"
+    with service.db.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT p.id, p.content
+            FROM parts p
+            JOIN entries e ON e.id = p.entry_id
+            LEFT JOIN part_embeddings pe
+              ON pe.part_id = p.id AND pe.model_name = ?
+            WHERE p.deleted_at IS NULL
+              AND e.deleted_at IS NULL
+              AND pe.part_id IS NULL
+              AND p.source != 'raw_fallback'
+              AND (
+                  e.idempotency_key LIKE 'ob_migrate:%'
+                  OR e.meta_json LIKE '%"source": "ob_migrate"%'
+                  OR e.meta_json LIKE '%"source":"ob_migrate"%'
+              )
+              {sens_clause}
+            ORDER BY e.created_at ASC, e.id ASC, p.part_index ASC, p.id ASC
+            """,
+            (model_name,),
+        ).fetchall()
+    return [(str(row["id"]), str(row["content"])) for row in rows]
 
 
 def _batch_embed_parts(
@@ -1286,6 +1428,7 @@ def run_ob_migration(
             fixed_sensitivity=plan.sensitivity if plan.target_type == "topic" else None,
             segments=[segment],
             idempotency_key=plan.idempotency_key,
+            allow_duplicate=True,
             occurred_start=plan.occurred_start,
             author=plan.author,
             meta=plan.provenance_meta,
@@ -1336,18 +1479,24 @@ def run_ob_migration(
         if plan.superseded:
             superseded_marked_count += 1
 
-    # 3. Batched embeddings for rule-direct / rule-split parts when embed_provider is supplied
+    # 3. Resumable batched embeddings: query DB for ob_migrate:* parts still missing vectors for current model.
     embedded_parts = 0
     embedding_batches = 0
     embed_model: str | None = None
-    if embed_provider is not None and parts_to_embed:
+    if embed_provider is not None:
         embed_model = getattr(embed_provider, "model_name", "").strip() or None
-        embedded_parts, embedding_batches = _batch_embed_parts(
-            service,
-            embed_provider,
-            parts_to_embed,
-            batch_size=embed_batch_size,
-        )
+        if embed_model:
+            missing_parts = _fetch_missing_ob_migration_parts_for_embedding(
+                service,
+                model_name=embed_model,
+            )
+            if missing_parts:
+                embedded_parts, embedding_batches = _batch_embed_parts(
+                    service,
+                    embed_provider,
+                    missing_parts,
+                    batch_size=embed_batch_size,
+                )
 
     # Refresh light boot tokenizer in case light boot docs were populated
     service.sync_light_boot_tokenizer()

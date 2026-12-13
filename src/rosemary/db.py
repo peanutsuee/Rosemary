@@ -330,11 +330,10 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)}")
         conn.execute("PRAGMA foreign_keys = ON")
-        if not self._is_memory:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
         if read_only:
             conn.execute("PRAGMA query_only = ON")
+        elif not self._is_memory:
+            conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
     def _get_memory_conn(self) -> sqlite3.Connection:
@@ -511,7 +510,14 @@ class Database:
                 )
 
     def init_db(self) -> None:
-        """Idempotently probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
+        """Idempotently enable WAL once, probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
+        if not self._is_memory:
+            wal_conn = self._open_connection(read_only=False)
+            try:
+                wal_conn.execute("PRAGMA journal_mode = WAL")
+            finally:
+                wal_conn.close()
+
         ts = now_iso(self.user_tz)
         with self.write_tx() as conn:
             self._check_fts5_available(conn)

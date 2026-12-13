@@ -498,14 +498,14 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         assert client.get("/api/v1/conflicts?status=pending", headers=headers).json()["total"] == 0
         assert client.get("/api/v1/conflicts?status=superseded", headers=headers).json()["total"] == 1
 
-        # REST POST /api/v1/recall mode="flashback"
+        # REST POST /api/v1/recall mode="flashback" (use now > 7 days after 2026-12-10 since empty pool returns [])
         r_fb = client.post(
             "/api/v1/recall",
             json={
                 "mode": "flashback",
                 "limit": 2,
                 "flashback_seed": 9,
-                "now": "2026-12-16T10:00:00+08:00",
+                "now": "2026-12-20T10:00:00+08:00",
             },
             headers=headers,
         )
@@ -518,7 +518,7 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         # MCP recall(mode="flashback")
         mcp_fb = await mcp.call_tool(
             "recall",
-            {"mode": "flashback", "limit": 2, "flashback_seed": 9, "now": "2026-12-16T10:00:00+08:00"},
+            {"mode": "flashback", "limit": 2, "flashback_seed": 9, "now": "2026-12-20T10:00:00+08:00"},
         )
         assert not mcp_fb.is_error
         assert json.loads(mcp_fb.content[0].text)["results"] == fb_json["results"]

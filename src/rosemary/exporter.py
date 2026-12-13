@@ -12,11 +12,29 @@ if TYPE_CHECKING:
     from rosemary.service import RosemaryService
 
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 _SUBDIR_BY_DOC_TYPE: dict[str, str] = {
     "boot": "boot",
     "topic": "topics",
     "diary": "diary",
 }
+
+
+def _escape_windows_reserved_stem(stem: str) -> str:
+    """Safely escape Windows reserved device names (including dotted stems like 'CON.notes')."""
+    base = stem.split(".", 1)[0].strip().upper()
+    if base in _WINDOWS_RESERVED_NAMES:
+        return f"_{stem}"
+    return stem
 
 
 def _safe_filename(slug: str, doc_type: str, doc_id: str) -> str:
@@ -26,6 +44,7 @@ def _safe_filename(slug: str, doc_type: str, doc_id: str) -> str:
     cleaned = _UNSAFE_FILENAME_RE.sub("_", raw.strip()).strip(" ._")
     if not cleaned:
         cleaned = _UNSAFE_FILENAME_RE.sub("_", doc_id).strip(" ._") or "document"
+    cleaned = _escape_windows_reserved_stem(cleaned)
     return f"{cleaned}.md"
 
 
@@ -126,6 +145,7 @@ def _write_partition(
         "topic": set(),
         "diary": set(),
     }
+    written_paths: set[Path] = set()
     total_entries = 0
     total_segments = 0
 
@@ -171,25 +191,36 @@ def _write_partition(
             continue
 
         filename = _safe_filename(doc["slug"] or doc["id"], doc_type, doc["id"])
-        if filename in used_names[doc_type]:
+        if filename.lower() in used_names[doc_type]:
             stem = Path(filename).stem
             suffix_idx = 2
-            while f"{stem}_{suffix_idx}.md" in used_names[doc_type]:
+            while f"{stem}_{suffix_idx}.md".lower() in used_names[doc_type]:
                 suffix_idx += 1
             filename = f"{stem}_{suffix_idx}.md"
-        used_names[doc_type].add(filename)
+        used_names[doc_type].add(filename.lower())
 
         subdir = root_dir / _SUBDIR_BY_DOC_TYPE[doc_type]
         target_path = subdir / filename
         markdown_text = _render_document_markdown(doc, filtered_entries, partition=partition)
         target_path.write_text(markdown_text, encoding="utf-8", newline="\n")
+        written_paths.add(target_path.resolve())
         bucket_files[doc_type].append(str(target_path))
+
+    # Clean stale obsolete .md files left behind from previous exports (e.g., light->dark or soft-deleted docs).
+    removed_stale_files: list[str] = []
+    for subdir in (boot_dir, topics_dir, diary_dir):
+        for existing in sorted(subdir.iterdir(), key=lambda p: p.name.lower()):
+            if existing.is_file() and existing.suffix.lower() == ".md":
+                if existing.resolve() not in written_paths:
+                    existing.unlink()
+                    removed_stale_files.append(str(existing))
 
     return {
         "root": str(root_dir),
         "boot_files": bucket_files["boot"],
         "topic_files": bucket_files["topic"],
         "diary_files": bucket_files["diary"],
+        "removed_stale_files": removed_stale_files,
         "total_files": len(bucket_files["boot"]) + len(bucket_files["topic"]) + len(bucket_files["diary"]),
         "total_entries": total_entries,
         "total_segments": total_segments,

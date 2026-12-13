@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import uuid
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -19,6 +21,10 @@ from rosemary.time_utils import compute_diary_date, parse_iso
 
 if TYPE_CHECKING:
     from rosemary.service import RosemaryService
+
+logger = logging.getLogger("rosemary.worker")
+
+DEFAULT_STALE_JOB_TIMEOUT_SECONDS = 900
 
 
 def _new_part_id() -> str:
@@ -240,6 +246,96 @@ class DerivationWorker:
             "attempts": attempts,
             "max_attempts": max_attempts,
             "outcome": outcome,
+        }
+
+    def recover_stale_running_jobs(
+        self,
+        *,
+        stale_after_seconds: int | None = None,
+        now: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Safely recover zombie `running` jobs back to `pending` after timeout (default >= 900s)."""
+        timeout = (
+            int(stale_after_seconds)
+            if stale_after_seconds is not None
+            else int(
+                getattr(
+                    self.service.config,
+                    "worker_stale_job_timeout_seconds",
+                    DEFAULT_STALE_JOB_TIMEOUT_SECONDS,
+                )
+            )
+        )
+        if timeout < 1:
+            raise ValueError("stale_after_seconds must be >= 1")
+
+        now_dt, now_str = self.service._resolve_now(now)
+        recovered_ids: list[str] = []
+
+        with self.service.db.write_tx() as conn:
+            running_rows = conn.execute(
+                """
+                SELECT id, job_type, payload_json, updated_at
+                FROM jobs
+                WHERE status = 'running'
+                ORDER BY updated_at ASC, id ASC
+                """
+            ).fetchall()
+
+            for row in running_rows:
+                updated_dt = parse_iso(row["updated_at"], default_tz=self.service.config.user_tz)
+                elapsed_seconds = (now_dt - updated_dt).total_seconds()
+                if elapsed_seconds < timeout:
+                    continue
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'pending',
+                        next_run_at = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (
+                        now_str,
+                        f"Recovered stale running job after {int(elapsed_seconds)}s timeout",
+                        now_str,
+                        row["id"],
+                    ),
+                )
+                if row["job_type"] == "derive_entry":
+                    try:
+                        payload = json.loads(row["payload_json"])
+                    except (TypeError, ValueError):
+                        payload = {}
+                    entry_id = payload.get("entry_id")
+                    expected_version = payload.get("expected_version")
+                    if entry_id and expected_version is not None:
+                        conn.execute(
+                            """
+                            UPDATE entries
+                            SET derivation_status = 'pending',
+                                updated_at = ?
+                            WHERE id = ? AND version = ? AND derivation_status = 'running' AND deleted_at IS NULL
+                            """,
+                            (now_str, entry_id, int(expected_version)),
+                        )
+                recovered_ids.append(str(row["id"]))
+
+        if recovered_ids:
+            logger.warning(
+                "Recovered %d stale running job(s) back to pending (timeout=%ds): %s",
+                len(recovered_ids),
+                timeout,
+                recovered_ids,
+            )
+
+        return {
+            "recovered_count": len(recovered_ids),
+            "recovered_job_ids": recovered_ids,
+            "stale_after_seconds": timeout,
+            "checked_at": now_str,
         }
 
     def drain(
@@ -469,23 +565,59 @@ class DerivationWorker:
             )
 
         conflicts_detected = 0
+        conflict_error: str | None = None
         if (
-            not bool(payload.get("skip_conflict_check", False))
+            bool(getattr(self.service.config, "conflict_detection_enabled", True))
+            and not bool(payload.get("skip_conflict_check", False))
             and doc["doc_type"] != "boot"
             and new_part_ids
         ):
-            created_conflicts = detect_and_record_conflicts(
-                self.service.db,
-                tokenizer=self.service.tokenizer,
-                entry_id=entry_id,
-                new_part_ids=new_part_ids,
-                llm_provider=self.llm_provider,
-                allow_external_dark_derivation=allow_ext_dark,
-                now_str=now_str,
-            )
-            conflicts_detected = len(created_conflicts)
+            try:
+                configured_embed_model = (
+                    self.embed_provider.model_name.strip()
+                    if (
+                        self.embed_provider is not None
+                        and getattr(self.embed_provider, "model_name", "").strip()
+                    )
+                    else None
+                )
+                conflict_kwargs: dict[str, Any] = {
+                    "tokenizer": self.service.tokenizer,
+                    "entry_id": entry_id,
+                    "new_part_ids": new_part_ids,
+                    "llm_provider": self.llm_provider,
+                    "allow_external_dark_derivation": allow_ext_dark,
+                    "now_str": now_str,
+                }
+                sig_params = inspect.signature(detect_and_record_conflicts).parameters
+                optional_map: dict[str, Any] = {
+                    "config": self.service.config,
+                    "embed_provider": self.embed_provider,
+                    "embed_model_name": embed_model_name or configured_embed_model,
+                    "conflict_min_similarity": getattr(self.service.config, "conflict_min_similarity", 0.68),
+                    "min_similarity": getattr(self.service.config, "conflict_min_similarity", 0.68),
+                    "conflict_detection_enabled": bool(
+                        getattr(self.service.config, "conflict_detection_enabled", True)
+                    ),
+                }
+                for key, val in optional_map.items():
+                    if key in sig_params:
+                        conflict_kwargs[key] = val
 
-        return {
+                created_conflicts = detect_and_record_conflicts(
+                    self.service.db,
+                    **conflict_kwargs,
+                )
+                conflicts_detected = len(created_conflicts)
+            except Exception as exc:
+                conflict_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Conflict detection failed for entry %s (derivation remains ready): %s",
+                    entry_id,
+                    conflict_error,
+                )
+
+        result: dict[str, Any] = {
             "action": "derived",
             "entry_id": entry_id,
             "version": expected_version,
@@ -494,6 +626,9 @@ class DerivationWorker:
             "embedded_model": embed_model_name,
             "conflicts_detected": conflicts_detected,
         }
+        if conflict_error is not None:
+            result["conflict_error"] = conflict_error
+        return result
 
     def _handle_refresh_summary(
         self,
@@ -534,3 +669,16 @@ class DerivationWorker:
                 allow_external_dark_derivation=allow_ext_dark,
             )
         raise ValueError(f"Unsupported summary granularity: {granularity!r}")
+
+
+def recover_stale_running_jobs(
+    service: RosemaryService,
+    *,
+    stale_after_seconds: int | None = None,
+    now: str | datetime | None = None,
+) -> dict[str, Any]:
+    """Convenience helper to recover zombie `running` jobs back to `pending`."""
+    return DerivationWorker(service).recover_stale_running_jobs(
+        stale_after_seconds=stale_after_seconds,
+        now=now,
+    )

@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from rosemary.db import Database
 from rosemary.errors import ValidationError
 from rosemary.providers import EmbeddingProvider, cosine_similarity, unpack_vector
 from rosemary.time_utils import DEFAULT_DAY_CUTOFF, DEFAULT_TZ, compute_diary_date, now_iso
-from rosemary.tokenizer import ChineseTokenizer
+from rosemary.tokenizer import ChineseTokenizer, is_stopword
 
 _VALID_RECALL_MODES = frozenset({"hybrid", "exact", "flashback"})
 _VALID_SCOPES_AS_DOC_TYPES = frozenset({"diary", "topic", "boot"})
@@ -25,16 +27,58 @@ _DELIMITED_TERM_RE = re.compile(
     r"[「『【《`\"]([^「」『』【】《》`\"\n]{2,16})[」』】》`\"]|\*\*([^\*\n]{2,16})\*\*"
 )
 _KV_LINE_RE = re.compile(
-    r"(?:^|\n)\s*[-*•]?\s*[\u4e00-\u9fffA-Za-z0-9_]{1,10}\s*[：:]\s*([^\n]+)"
+    r"(?:^|\n)\s*[-*•]?\s*([\u4e00-\u9fffA-Za-z0-9_]{1,10})\s*[：:]\s*([^\n]+)"
 )
-_TERM_SPLIT_RE = re.compile(r"[、,，/／|｜\s;；()（）]+")
-_CLEAN_TERM_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9_]{2,16}$")
+_TERM_SPLIT_RE = re.compile(r"[、,，/／|｜\s;；()（）「」『』【】《》]+")
+_CLEAN_DELIMITED_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9_]{2,16}$")
+_ASCII_TERM_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]{1,15}$")
+_CJK_PROPER_TERM_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbf]{2,6}$")
+_MIXED_PROPER_TERM_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9_]{2,10}$")
+_SENTENCE_PUNCT_RE = re.compile(r"[。！？!?]")
+_CLAUSE_CHAR_RE = re.compile(r"[的了着过不别要是就在有会能都很太请把被让给说写提用而但因所若]")
+_PROSE_KV_KEY_SUFFIXES: tuple[str, ...] = (
+    "规矩",
+    "规则",
+    "原则",
+    "底线",
+    "风格",
+    "说明",
+    "备注",
+    "习惯",
+    "注意",
+    "要求",
+    "偏好",
+    "总结",
+    "摘要",
+    "记录",
+    "简介",
+    "描述",
+    "目标",
+    "计划",
+    "约定",
+    "提醒",
+    "背景",
+    "正文",
+    "内容",
+    "原因",
+    "理由",
+)
 
 RRF_K = 60
+DEFAULT_MIN_VECTOR_SIMILARITY = 0.45
+
+# Cache light boot custom-dict sync per (tokenizer, db_file) keyed by latest boot watermark.
+_LIGHT_BOOT_CACHE: WeakKeyDictionary[
+    ChineseTokenizer,
+    dict[str, tuple[tuple[int, int, str, str], list[str]]],
+] = WeakKeyDictionary()
 
 
 def extract_custom_terms_from_text(text: str) -> list[str]:
-    """Extract candidate proper nouns / custom dictionary terms from light boot text."""
+    """Extract candidate proper nouns / custom dictionary terms from light boot text.
+
+    Strictly avoids swallowing long prose clauses after colons into jieba's custom dict.
+    """
     if not text:
         return []
 
@@ -43,60 +87,134 @@ def extract_custom_terms_from_text(text: str) -> list[str]:
 
     def _add(candidate: str) -> None:
         cleaned = candidate.strip()
-        if not cleaned or cleaned in seen:
+        if not cleaned or cleaned in seen or is_stopword(cleaned):
             return
-        if _CLEAN_TERM_RE.match(cleaned):
-            seen.add(cleaned)
-            terms.append(cleaned)
+        seen.add(cleaned)
+        terms.append(cleaned)
 
     for match in _DELIMITED_TERM_RE.finditer(text):
-        raw = match.group(1) or match.group(2) or ""
+        raw = (match.group(1) or match.group(2) or "").strip()
+        if not raw or not _CLEAN_DELIMITED_RE.match(raw):
+            continue
+        # Reject long prose phrases inside quotes/bold markers
+        if not raw.isascii() and len(raw) > 8 and _CLAUSE_CHAR_RE.search(raw):
+            continue
         _add(raw)
 
     for match in _KV_LINE_RE.finditer(text):
-        rhs = match.group(1).strip()
+        key = match.group(1).strip()
+        rhs = match.group(2).strip()
+        if not rhs:
+            continue
+        if any(key == suf or key.endswith(suf) for suf in _PROSE_KV_KEY_SUFFIXES):
+            continue
+        if _SENTENCE_PUNCT_RE.search(rhs):
+            continue
         for piece in _TERM_SPLIT_RE.split(rhs):
-            _add(piece)
+            cleaned = piece.strip()
+            if not cleaned:
+                continue
+            if _ASCII_TERM_RE.match(cleaned):
+                _add(cleaned)
+            elif _CJK_PROPER_TERM_RE.match(cleaned):
+                if not _CLAUSE_CHAR_RE.search(cleaned):
+                    _add(cleaned)
+            elif _MIXED_PROPER_TERM_RE.match(cleaned) and len(cleaned) <= 8:
+                if not _CLAUSE_CHAR_RE.search(cleaned):
+                    _add(cleaned)
 
     return terms
+
+
+def _get_main_db_file(conn: sqlite3.Connection) -> str:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return ""
+    for row in rows:
+        name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+        if name == "main":
+            file_path = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+            return str(file_path or "")
+    return ""
 
 
 def load_light_boot_custom_terms(
     conn: sqlite3.Connection,
     tokenizer: ChineseTokenizer,
+    *,
+    force: bool = False,
 ) -> list[str]:
     """Auto-load custom dictionary terms from ONLY light boot documents.
 
     Strictly filters `d.doc_type = 'boot' AND d.fixed_sensitivity = 'light'` so
     dark boot terms NEVER leak into the shared light tokenizer.
+    Caches sync by latest light boot watermark (`COUNT`, `SUM(version)`, `MAX(updated_at)`)
+    so repeated retrievals do not rescan/reparse light boot documents.
     """
-    rows = conn.execute(
+    wm_row = conn.execute(
         """
-        SELECT e.raw_segments_json
+        SELECT
+            COUNT(e.id) AS entry_cnt,
+            COALESCE(SUM(e.version), 0) AS version_sum,
+            COALESCE(MAX(e.updated_at), '') AS max_entry_updated,
+            COALESCE(MAX(d.updated_at), '') AS max_doc_updated
         FROM entries e
         JOIN documents d ON d.id = e.doc_id
         WHERE d.doc_type = 'boot'
           AND d.fixed_sensitivity = 'light'
           AND d.deleted_at IS NULL
           AND e.deleted_at IS NULL
-        ORDER BY d.slug ASC, e.seq ASC
         """
-    ).fetchall()
+    ).fetchone()
+    watermark = (
+        int(wm_row["entry_cnt"]),
+        int(wm_row["version_sum"]),
+        str(wm_row["max_entry_updated"]),
+        str(wm_row["max_doc_updated"]),
+    )
+
+    db_file = _get_main_db_file(conn)
+    if not force and db_file:
+        tok_cache = _LIGHT_BOOT_CACHE.get(tokenizer)
+        if tok_cache is not None:
+            cached = tok_cache.get(db_file)
+            if cached is not None and cached[0] == watermark:
+                return list(cached[1])
 
     candidates: list[str] = []
-    for row in rows:
-        try:
-            segments = json.loads(row["raw_segments_json"])
-        except (TypeError, json.JSONDecodeError):
-            continue
-        for seg in segments:
-            if isinstance(seg, dict) and seg.get("sensitivity") == "light":
-                content = seg.get("content")
-                if isinstance(content, str) and content.strip():
-                    candidates.extend(extract_custom_terms_from_text(content))
+    if watermark[0] > 0:
+        rows = conn.execute(
+            """
+            SELECT e.raw_segments_json
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE d.doc_type = 'boot'
+              AND d.fixed_sensitivity = 'light'
+              AND d.deleted_at IS NULL
+              AND e.deleted_at IS NULL
+            ORDER BY d.slug ASC, e.seq ASC
+            """
+        ).fetchall()
 
-    if candidates:
-        tokenizer.add_terms(candidates)
+        for row in rows:
+            try:
+                segments = json.loads(row["raw_segments_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            for seg in segments:
+                if isinstance(seg, dict) and seg.get("sensitivity") == "light":
+                    content = seg.get("content")
+                    if isinstance(content, str) and content.strip():
+                        candidates.extend(extract_custom_terms_from_text(content))
+
+        if candidates:
+            tokenizer.add_terms(candidates)
+
+    if db_file:
+        tok_cache = _LIGHT_BOOT_CACHE.setdefault(tokenizer, {})
+        tok_cache[db_file] = (watermark, list(candidates))
+
     return candidates
 
 
@@ -243,6 +361,88 @@ def _fetch_context_window(
     return before, after
 
 
+def _finalize_recall_hits(
+    conn: sqlite3.Connection,
+    *,
+    all_candidate_ids: list[str],
+    where_common: str,
+    base_params: list[Any],
+    lexical_ranks: dict[str, int],
+    vector_ranks: dict[str, int],
+    vector_sims: dict[str, float],
+    matched_via_map: dict[str, list[str]],
+    min_score: float | None,
+    limit: int,
+    context_window: int,
+    include_dark: bool,
+) -> list[dict[str, Any]]:
+    if not all_candidate_ids:
+        return []
+
+    placeholders = ",".join("?" for _ in all_candidate_ids)
+    meta_rows = conn.execute(
+        f"""
+        SELECT
+            p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
+            p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
+            e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
+            d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
+        FROM parts p
+        JOIN entries e ON e.id = p.entry_id
+        JOIN documents d ON d.id = p.doc_id
+        WHERE p.id IN ({placeholders})
+          AND {where_common}
+        """,
+        [*all_candidate_ids, *base_params],
+    ).fetchall()
+    row_by_id = {r["part_id"]: r for r in meta_rows}
+
+    fused: list[tuple[float, str, sqlite3.Row]] = []
+    for pid in all_candidate_ids:
+        row = row_by_id.get(pid)
+        if row is None:
+            continue
+        lex_r = lexical_ranks.get(pid)
+        vec_r = vector_ranks.get(pid)
+        score = (1.0 / (RRF_K + lex_r) if lex_r is not None else 0.0) + (
+            1.0 / (RRF_K + vec_r) if vec_r is not None else 0.0
+        )
+        if min_score is not None and score < min_score:
+            continue
+        fused.append((score, pid, row))
+
+    # Stable multi-key sort: score DESC, occurred_start DESC, part_id ASC
+    fused.sort(key=lambda item: item[1])
+    fused.sort(key=lambda item: item[2]["occurred_start"] or "", reverse=True)
+    fused.sort(key=lambda item: item[0], reverse=True)
+
+    selected = fused[:limit]
+    doc_parts_cache: dict[str, list[sqlite3.Row]] = {}
+    results: list[dict[str, Any]] = []
+    for score, pid, row in selected:
+        before, after = _fetch_context_window(
+            conn,
+            doc_id=row["doc_id"],
+            target_part_id=pid,
+            context_window=context_window,
+            include_dark=include_dark,
+            doc_parts_cache=doc_parts_cache,
+        )
+        results.append(
+            _format_hit(
+                row,
+                score=score,
+                bm25_rank=lexical_ranks.get(pid),
+                vector_rank=vector_ranks.get(pid),
+                vector_similarity=vector_sims.get(pid),
+                matched_via=matched_via_map.get(pid, []),
+                context_before=before,
+                context_after=after,
+            )
+        )
+    return results
+
+
 def recall_parts(
     db: Database,
     tokenizer: ChineseTokenizer,
@@ -261,6 +461,7 @@ def recall_parts(
     exclude_doc_types: Iterable[str] | None = None,
     exclude_entry_ids: Iterable[str] | None = None,
     min_score: float | None = None,
+    min_vector_similarity: float | None = None,
     embed_provider: EmbeddingProvider | None = None,
     flashback_seed: int | None = None,
     exclude_recent_days: int = 7,
@@ -281,10 +482,32 @@ def recall_parts(
     if not isinstance(exclude_recent_days, int) or isinstance(exclude_recent_days, bool) or exclude_recent_days < 0:
         raise ValidationError("exclude_recent_days must be an integer >= 0", code="invalid_exclude_recent_days")
 
+    if min_vector_similarity is not None:
+        if (
+            isinstance(min_vector_similarity, bool)
+            or not isinstance(min_vector_similarity, (int, float))
+            or not math.isfinite(float(min_vector_similarity))
+            or float(min_vector_similarity) < -1.0
+            or float(min_vector_similarity) > 1.0
+        ):
+            raise ValidationError(
+                "min_vector_similarity must be a finite float between -1.0 and 1.0",
+                code="invalid_min_vector_similarity",
+            )
+    effective_min_vec_sim = (
+        DEFAULT_MIN_VECTOR_SIMILARITY
+        if min_vector_similarity is None
+        else float(min_vector_similarity)
+    )
+
     if mode == "flashback":
         fb_excl_types: list[str] = list(exclude_doc_types) if exclude_doc_types is not None else []
         if "boot" not in fb_excl_types:
             fb_excl_types.append("boot")
+        # Default flashback pool excludes topic (diary-only) unless scope is explicitly specified.
+        if scope is None or not scope.strip():
+            if "topic" not in fb_excl_types:
+                fb_excl_types.append("topic")
         fb_excl_eids = list(exclude_entry_ids) if exclude_entry_ids is not None else None
 
         fb_clauses, fb_params = _build_common_filters(
@@ -334,13 +557,23 @@ def recall_parts(
                 ref_ts = now if now not in (None, "") else now_iso(user_tz)
                 today_str = compute_diary_date(ref_ts, user_tz, day_cutoff)
                 cutoff_str = (date.fromisoformat(today_str) - timedelta(days=exclude_recent_days)).isoformat()
-                older = [
+                pool = [
                     r
                     for r in all_rows
                     if (r["diary_date"] or str(r["occurred_start"])[:10]) <= cutoff_str
                 ]
-                if older:
-                    pool = older
+                # Never silently fall back into recent days when no older records exist.
+                if not pool:
+                    return {
+                        "mode": "flashback",
+                        "query": query,
+                        "results": [],
+                        "total": 0,
+                        "used_vector": False,
+                        "embed_model": None,
+                        "degraded_to_bm25": False,
+                        "like_fallback_used": False,
+                    }
 
             rng = random.Random(flashback_seed) if flashback_seed is not None else random.Random()
             remaining: list[tuple[sqlite3.Row, float]] = [
@@ -418,8 +651,24 @@ def recall_parts(
     where_common = " AND ".join(clauses)
     candidate_limit = max(limit * 4, 32)
 
+    want_vector = (
+        mode == "hybrid"
+        and bool(trimmed_query)
+        and embed_provider is not None
+        and bool(getattr(embed_provider, "model_name", "").strip())
+    )
+    active_embed_model: str | None = embed_provider.model_name.strip() if want_vector and embed_provider is not None else None
+
+    lexical_ids: list[str] = []
+    matched_via_map: dict[str, list[str]] = {}
+    like_fallback_used = False
+    emb_snapshot: list[tuple[str, int, bytes]] = []
+    used_vector = False
+    degraded_to_bm25 = False
+    degraded_reason: str | None = None
+
     with db.read_conn() as conn:
-        # Always keep light custom dictionary synced without ever touching dark boot docs.
+        # Cached light custom dictionary sync without ever touching dark boot docs.
         load_light_boot_custom_terms(conn, tokenizer)
 
         # Special case: empty query with only_key=True returns key_longer items directly.
@@ -441,7 +690,7 @@ def recall_parts(
                 [*base_params, limit],
             ).fetchall()
 
-            doc_parts_cache: dict[str, list[sqlite3.Row]] = {}
+            doc_parts_cache = {}
             results: list[dict[str, Any]] = []
             for idx, row in enumerate(key_rows, start=1):
                 before, after = _fetch_context_window(
@@ -478,7 +727,6 @@ def recall_parts(
         # 1. BM25 / FTS5 lexical channel
         fts_query = tokenizer.escape_fts_query(trimmed_query)
         fts_part_ids: list[str] = []
-        matched_via_map: dict[str, list[str]] = {}
 
         if fts_query:
             fts_rows = conn.execute(
@@ -502,8 +750,7 @@ def recall_parts(
                     matched_via_map[pid] = ["fts"]
 
         # 2. Short 1-2 CJK char LIKE fallback (and exact mode substring match)
-        like_fallback_used = False
-        lexical_ids: list[str] = list(fts_part_ids)
+        lexical_ids = list(fts_part_ids)
         is_short_cjk = bool(_SHORT_CJK_RE.match(trimmed_query))
         need_like = mode == "exact" or (is_short_cjk and len(fts_part_ids) < 3)
 
@@ -527,7 +774,6 @@ def recall_parts(
                 like_fallback_used = True
 
             if mode == "exact":
-                # In exact mode, prioritize literal substring hits, then keep FTS hits.
                 exact_ordered: list[str] = []
                 seen_exact: set[str] = set()
                 for r in like_rows:
@@ -552,18 +798,9 @@ def recall_parts(
                         lexical_ids.append(pid)
                         matched_via_map[pid] = ["like"]
 
-        lexical_ranks: dict[str, int] = {pid: rank for rank, pid in enumerate(lexical_ids, start=1)}
-
-        # 3. Vector channel (hybrid mode only, strict model_name isolation, graceful degradation)
-        vector_ranks: dict[str, int] = {}
-        vector_sims: dict[str, float] = {}
-        used_vector = False
-        degraded_to_bm25 = False
-        degraded_reason: str | None = None
-        active_embed_model: str | None = None
-
-        if mode == "hybrid" and embed_provider is not None and getattr(embed_provider, "model_name", "").strip():
-            active_embed_model = embed_provider.model_name.strip()
+        # Snapshot candidate embeddings for the active model while in read_conn,
+        # but NEVER call embed_provider.embed_texts() inside a SQLite read transaction.
+        if want_vector and active_embed_model is not None:
             emb_rows = conn.execute(
                 f"""
                 SELECT pe.part_id, pe.dim, pe.vector
@@ -576,51 +813,35 @@ def recall_parts(
                 """,
                 [active_embed_model, *base_params],
             ).fetchall()
-
             if not emb_rows:
                 degraded_to_bm25 = True
                 degraded_reason = f"no_embeddings_for_model:{active_embed_model}"
             else:
-                try:
-                    query_vecs = embed_provider.embed_texts([trimmed_query])
-                    if not query_vecs or not query_vecs[0]:
-                        raise ValueError("embed_provider returned empty query vector")
-                    q_vec = query_vecs[0]
-                except Exception as exc:
-                    degraded_to_bm25 = True
-                    degraded_reason = f"embed_provider_error:{type(exc).__name__}"
-                else:
-                    scored_vecs: list[tuple[float, str]] = []
-                    q_dim = len(q_vec)
-                    for erow in emb_rows:
-                        if int(erow["dim"]) != q_dim:
-                            continue
-                        p_vec = unpack_vector(erow["vector"], expected_dim=q_dim)
-                        sim = cosine_similarity(q_vec, p_vec)
-                        if sim > 0.0:
-                            scored_vecs.append((sim, erow["part_id"]))
+                emb_snapshot = [(str(r["part_id"]), int(r["dim"]), bytes(r["vector"])) for r in emb_rows]
 
-                    if scored_vecs:
-                        scored_vecs.sort(key=lambda item: (-item[0], item[1]))
-                        used_vector = True
-                        for rank, (sim, pid) in enumerate(scored_vecs[:candidate_limit], start=1):
-                            vector_ranks[pid] = rank
-                            vector_sims[pid] = sim
-                            matched_via_map.setdefault(pid, [])
-                            if "vector" not in matched_via_map[pid]:
-                                matched_via_map[pid].append("vector")
-                    else:
-                        degraded_to_bm25 = True
-                        degraded_reason = "no_positive_vector_matches"
+        lexical_ranks: dict[str, int] = {pid: rank for rank, pid in enumerate(lexical_ids, start=1)}
 
-        # 4. RRF fusion (k=60)
-        all_candidate_ids = list(dict.fromkeys([*lexical_ids, *vector_ranks.keys()]))
-        if not all_candidate_ids:
+        # Fast path: when no external embedding call is needed, finalize in this single read_conn.
+        if not emb_snapshot:
+            results = _finalize_recall_hits(
+                conn,
+                all_candidate_ids=list(dict.fromkeys(lexical_ids)),
+                where_common=where_common,
+                base_params=base_params,
+                lexical_ranks=lexical_ranks,
+                vector_ranks={},
+                vector_sims={},
+                matched_via_map=matched_via_map,
+                min_score=min_score,
+                limit=limit,
+                context_window=context_window,
+                include_dark=include_dark,
+            )
             response: dict[str, Any] = {
                 "mode": mode,
                 "query": query,
-                "results": [],
-                "total": 0,
+                "results": results,
+                "total": len(results),
                 "used_vector": used_vector,
                 "embed_model": active_embed_model,
                 "degraded_to_bm25": degraded_to_bm25,
@@ -630,73 +851,47 @@ def recall_parts(
                 response["degraded_reason"] = degraded_reason
             return response
 
-        placeholders = ",".join("?" for _ in all_candidate_ids)
-        meta_rows = conn.execute(
-            f"""
-            SELECT
-                p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
-                p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
-                e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
-                d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
-            FROM parts p
-            JOIN entries e ON e.id = p.entry_id
-            JOIN documents d ON d.id = p.doc_id
-            WHERE p.id IN ({placeholders})
-              AND {where_common}
-            """,
-            [*all_candidate_ids, *base_params],
-        ).fetchall()
-        row_by_id = {r["part_id"]: r for r in meta_rows}
-
-        fused: list[tuple[float, str, sqlite3.Row]] = []
-        for pid in all_candidate_ids:
-            row = row_by_id.get(pid)
-            if row is None:
+    # 3. Vector channel strictly OUTSIDE db.read_conn() (network call + cosine scoring)
+    vector_ranks: dict[str, int] = {}
+    vector_sims: dict[str, float] = {}
+    assert embed_provider is not None
+    try:
+        query_vecs = embed_provider.embed_texts([trimmed_query])
+        if not query_vecs or not query_vecs[0]:
+            raise ValueError("embed_provider returned empty query vector")
+        q_vec = query_vecs[0]
+    except Exception as exc:
+        degraded_to_bm25 = True
+        degraded_reason = f"embed_provider_error:{type(exc).__name__}"
+    else:
+        used_vector = True
+        scored_vecs: list[tuple[float, str]] = []
+        q_dim = len(q_vec)
+        for pid, dim, blob in emb_snapshot:
+            if dim != q_dim:
                 continue
-            lex_r = lexical_ranks.get(pid)
-            vec_r = vector_ranks.get(pid)
-            score = (1.0 / (RRF_K + lex_r) if lex_r is not None else 0.0) + (
-                1.0 / (RRF_K + vec_r) if vec_r is not None else 0.0
-            )
-            if min_score is not None and score < min_score:
-                continue
-            fused.append((score, pid, row))
+            p_vec = unpack_vector(blob, expected_dim=q_dim)
+            sim = cosine_similarity(q_vec, p_vec)
+            if sim >= effective_min_vec_sim and (effective_min_vec_sim != 0.0 or sim > 0.0):
+                scored_vecs.append((sim, pid))
 
-        # Stable multi-key sort: score DESC, occurred_start DESC, part_id ASC
-        fused.sort(key=lambda item: item[1])
-        fused.sort(key=lambda item: item[2]["occurred_start"] or "", reverse=True)
-        fused.sort(key=lambda item: item[0], reverse=True)
+        if scored_vecs:
+            scored_vecs.sort(key=lambda item: (-item[0], item[1]))
+            for rank, (sim, pid) in enumerate(scored_vecs[:candidate_limit], start=1):
+                vector_ranks[pid] = rank
+                vector_sims[pid] = sim
+                matched_via_map.setdefault(pid, [])
+                if "vector" not in matched_via_map[pid]:
+                    matched_via_map[pid].append("vector")
 
-        selected = fused[:limit]
-        doc_parts_cache = {}
-        results = []
-        for score, pid, row in selected:
-            before, after = _fetch_context_window(
-                conn,
-                doc_id=row["doc_id"],
-                target_part_id=pid,
-                context_window=context_window,
-                include_dark=include_dark,
-                doc_parts_cache=doc_parts_cache,
-            )
-            results.append(
-                _format_hit(
-                    row,
-                    score=score,
-                    bm25_rank=lexical_ranks.get(pid),
-                    vector_rank=vector_ranks.get(pid),
-                    vector_similarity=vector_sims.get(pid),
-                    matched_via=matched_via_map.get(pid, []),
-                    context_before=before,
-                    context_after=after,
-                )
-            )
-
+    # 4. RRF fusion (k=60) — strictly allows 0 recall when neither lexical nor vector meets floor.
+    all_candidate_ids = list(dict.fromkeys([*lexical_ids, *vector_ranks.keys()]))
+    if not all_candidate_ids:
         response = {
             "mode": mode,
             "query": query,
-            "results": results,
-            "total": len(results),
+            "results": [],
+            "total": 0,
             "used_vector": used_vector,
             "embed_model": active_embed_model,
             "degraded_to_bm25": degraded_to_bm25,
@@ -705,6 +900,36 @@ def recall_parts(
         if degraded_reason:
             response["degraded_reason"] = degraded_reason
         return response
+
+    with db.read_conn() as conn:
+        results = _finalize_recall_hits(
+            conn,
+            all_candidate_ids=all_candidate_ids,
+            where_common=where_common,
+            base_params=base_params,
+            lexical_ranks=lexical_ranks,
+            vector_ranks=vector_ranks,
+            vector_sims=vector_sims,
+            matched_via_map=matched_via_map,
+            min_score=min_score,
+            limit=limit,
+            context_window=context_window,
+            include_dark=include_dark,
+        )
+
+    response = {
+        "mode": mode,
+        "query": query,
+        "results": results,
+        "total": len(results),
+        "used_vector": used_vector,
+        "embed_model": active_embed_model,
+        "degraded_to_bm25": degraded_to_bm25,
+        "like_fallback_used": like_fallback_used,
+    }
+    if degraded_reason:
+        response["degraded_reason"] = degraded_reason
+    return response
 
 
 def _format_hit(

@@ -55,14 +55,22 @@ def create_mcp_server(
         flashback_seed: int | None = None,
     ) -> dict[str, Any]:
         try:
-            return service.wake(
+            full = service.wake(
                 mode=mode,
                 profile=profile,
                 channel=channel,
                 token_budget=token_budget,
                 now=now,
+                lazy_seal=False,
                 flashback_seed=flashback_seed,
             )
+            # Prompt Cache prefix rule: NEVER place dynamic fields (e.g. current_time)
+            # before rendered_text, and never duplicate static/dynamic/rendered copies.
+            return {
+                "mode": full["mode"],
+                "rendered_text": full["rendered_text"],
+                "truncated": full["truncated"],
+            }
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc
 

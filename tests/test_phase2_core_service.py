@@ -421,25 +421,30 @@ def test_zero_window_light_to_dark_with_and_without_remaining_light(tmp_path: Pa
         server_received_at="2026-12-09T21:00:00+08:00",
     )
 
-    # Populate both light and full day/week summaries with existing text
+    # Populate both light and full day/week summaries with existing sealed rows
     with svc.db.write_tx() as conn:
         for gran, pkey in (("day", day), ("week", week_key)):
             for track in ("light", "full"):
                 conn.execute(
                     """
-                    UPDATE summaries
-                    SET fine_text = '包含私密心事的旧摘要',
-                        coarse_text = '旧粗摘要',
-                        key_points_json = '["锚点"]',
-                        status = 'sealed',
-                        entry_count = 2
-                    WHERE granularity = ? AND period_key = ? AND track = ?
+                    INSERT INTO summaries (
+                        granularity, period_key, track, fine_text, coarse_text,
+                        key_points_json, status, entry_count, updated_at
+                    ) VALUES (?, ?, ?, '包含私密心事的旧摘要', '旧粗摘要', '["锚点"]', 'sealed', 2, '2026-12-14T10:00:00+08:00')
+                    ON CONFLICT(granularity, period_key, track) DO UPDATE SET
+                        fine_text = excluded.fine_text,
+                        coarse_text = excluded.coarse_text,
+                        key_points_json = excluded.key_points_json,
+                        status = excluded.status,
+                        entry_count = excluded.entry_count,
+                        updated_at = excluded.updated_at
                     """,
                     (gran, pkey, track),
                 )
 
-    # Case 1: Convert e2 to dark while e1 STILL remains light on that day & week
-    svc.mend("set_sensitivity", entry_id=e2["entry_id"], sensitivity="dark")
+    # Case 1: Convert e2 to dark while e1 STILL remains light on that day & finished week (2026-W50 ends 2026-12-13)
+    post_week_now = "2026-12-15T10:00:00+08:00"
+    svc.mend("set_sensitivity", entry_id=e2["entry_id"], sensitivity="dark", now=post_week_now)
 
     with svc.db.read_conn() as conn:
         for gran, pkey in (("day", day), ("week", week_key)):
@@ -469,7 +474,7 @@ def test_zero_window_light_to_dark_with_and_without_remaining_light(tmp_path: Pa
             assert fsum["status"] == "dirty"
 
     # Case 2: Convert the last remaining light entry (e1) to dark -> ZERO remaining light parts
-    svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="dark")
+    svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="dark", now=post_week_now)
 
     with svc.db.read_conn() as conn:
         for gran, pkey in (("day", day), ("week", week_key)):

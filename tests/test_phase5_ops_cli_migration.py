@@ -466,8 +466,8 @@ def test_ob_migration_dry_run_routing_idempotency_35d_cutoff_and_queue_protectio
     assert report["estimated_derivation"]["short_rule_direct_count"] == 9
     assert report["estimated_derivation"]["long_bucket_count"] == 1
     assert report["estimated_derivation"]["estimated_llm_split_jobs"] == 0
-    assert report["estimated_derivation"]["recent_35d_summary_days"] == 2  # 2026-12-01 + ambiguous fallback 2026-12-09
-    assert report["estimated_derivation"]["older_than_35d_diary_days"] == 3  # 2026-09-15, 2026-07-10, 2026-10-20
+    assert report["estimated_derivation"]["recent_35d_summary_days"] == 1  # 2026-12-01 only (undated skips 35d)
+    assert report["estimated_derivation"]["older_than_35d_diary_days"] == 4  # 2026-09-15, 2026-07-10, 2026-10-20, 1970-01-01
     assert report["estimated_derivation"]["estimated_embedding_batches"] >= 1
 
     # 2. Execute migration in rule mode with FakeEmbedProvider (batch_size=4)

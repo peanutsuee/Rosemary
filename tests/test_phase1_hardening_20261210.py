@@ -410,6 +410,7 @@ def test_worker_run_once_stale_summary_requeue_and_retry(tmp_path: Path) -> None
         "diary",
         [{"content": "原始明区条目准备被竞态修改", "sensitivity": "light"}],
         occurred_start="2026-12-10T10:00:00+08:00",
+        server_received_at="2026-12-10T10:00:00+08:00",
         enqueue_summary=True,
         enqueue_derive=False,
     )["entry_id"]

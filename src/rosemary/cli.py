@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from rosemary.auth import install_log_redaction_filter
 from rosemary.backup import create_hot_snapshot
 from rosemary.config import RosemaryConfig
 from rosemary.errors import RosemaryError
@@ -58,8 +59,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from rosemary.http_app import create_app
 
     config = _load_config(args)
+    extra_secrets: list[str] = list(config.auth_tokens)
+    for secret in (config.backup_token, config.llm_api_key, config.embed_api_key):
+        if secret:
+            extra_secrets.append(secret)
+    install_log_redaction_filter(extra_secrets=extra_secrets)
+
     service = _build_service(config, with_providers=True)
-    app = create_app(service)
+    app = create_app(
+        service,
+        enable_embedded_worker=config.embedded_worker_enabled,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
     return 0
 
@@ -87,6 +97,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         return 0
 
     # Continuous polling loop until Ctrl-C
+    worker.recover_stale_running_jobs()
     try:
         while True:
             results = worker.drain(max_jobs=args.max_jobs)

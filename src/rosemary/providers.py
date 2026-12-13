@@ -15,6 +15,8 @@ from rosemary.config import RosemaryConfig
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
+_HAS_SUMPROD = hasattr(math, "sumprod")
 
 
 # ---------------------------------------------------------------------------
@@ -48,15 +50,20 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     """Compute cosine similarity between two vectors; returns 0.0 on mismatch or zero norm."""
     if len(a) != len(b) or not a:
         return 0.0
-    dot = 0.0
-    norm_a = 0.0
-    norm_b = 0.0
-    for x, y in zip(a, b):
-        fx = float(x)
-        fy = float(y)
-        dot += fx * fy
-        norm_a += fx * fx
-        norm_b += fy * fy
+    if _HAS_SUMPROD:
+        dot = float(math.sumprod(a, b))
+        norm_a = float(math.sumprod(a, a))
+        norm_b = float(math.sumprod(b, b))
+    else:
+        dot = 0.0
+        norm_a = 0.0
+        norm_b = 0.0
+        for x, y in zip(a, b):
+            fx = float(x)
+            fy = float(y)
+            dot += fx * fy
+            norm_a += fx * fx
+            norm_b += fy * fy
     if norm_a <= 0.0 or norm_b <= 0.0:
         return 0.0
     return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
@@ -187,7 +194,7 @@ def rule_split_segment(
     content: str,
     *,
     context_hint: str = "",
-    max_chars: int = 400,
+    max_chars: int = 700,
 ) -> list[str]:
     """Deterministically split text into non-empty chunks without LLM calls.
 
@@ -307,7 +314,7 @@ def _extract_conflict_topic_tokens(text: str) -> set[str]:
 class RuleBasedLLMProvider:
     """Deterministic local rule-based fallback implementing LLMProvider."""
 
-    def __init__(self, *, split_max_chars: int = 400) -> None:
+    def __init__(self, *, split_max_chars: int = 700) -> None:
         self.split_max_chars = split_max_chars
 
     def split_segment(self, content: str, *, context_hint: str = "") -> list[str]:
@@ -500,7 +507,7 @@ def _build_endpoint(base_url: str, suffix: str) -> str:
 
 
 def _extract_json_payload(raw_text: str) -> Any:
-    text = raw_text.strip()
+    text = _THINK_BLOCK_RE.sub("", raw_text).strip()
     fence = _JSON_FENCE_RE.search(text)
     if fence is not None:
         text = fence.group(1).strip()
@@ -582,8 +589,10 @@ class OpenAICompatibleLLMProvider:
 
     def split_segment(self, content: str, *, context_hint: str = "") -> list[str]:
         system_prompt = (
-            "你是 Rosemary 记忆库的只读派生切片器。请把给定文本拆成适合检索的事件小段，"
-            "补全必要的主语与上下文，保留物件/场景线索与主观感受；严禁修改或评判密级。"
+            "你是 Rosemary 记忆库的只读派生切片器。请按完整事件/场景切分给定文本，"
+            "每段尽量保持在约 300–800 字的完整一幕，保留场景温度、情绪脉络、物件/环境线索与主观感受，"
+            "避免把连贯对话或同一场景切得过碎；若原文较短且属于同一场景可直接保持一整段。"
+            "同时补全必要的主语与上下文，严禁修改或评判密级。"
             '只输出 JSON：{"parts": ["片段1", "片段2"]}。'
         )
         user_prompt = json.dumps(

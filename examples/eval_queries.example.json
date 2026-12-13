@@ -1,0 +1,266 @@
+{
+  "description": "Rosemary 离线检索评测示例集（24 条合成查询：含正例关键词/长口语/专名/语义转述，以及应严格 0 召回的寒暄与无关负例）。可配合 scripts/eval_retrieval.py 标定不同 Embedding 模型的 min_vector_similarity 阈值。",
+  "boot_docs": [
+    {
+      "slug": "boot:profile",
+      "content": "称呼：小满\n常去门店：「星海迷迭馆」\n好友：林秋然\n常用工具：Neovim、SQLite"
+    }
+  ],
+  "corpus": [
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-10-12T19:30:00+08:00",
+      "content": "晚上在星海迷迭馆喝了桂花燕麦拿铁，店里放着爵士钢琴曲，和林秋然聊了两个小时关于京都红叶旅行的计划。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-10-18T14:00:00+08:00",
+      "content": "周末去植物园散步拍了银杏叶，回来的路上在巷口旧书店淘到一本绝版建筑摄影集。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-10-25T21:15:00+08:00",
+      "content": "最近胃不太舒服，医生建议少喝冰美式，已经决定把早上的冰美式换成温热洋甘菊花茶。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-11-02T17:45:00+08:00",
+      "content": "傍晚去海边吹风看夕阳，海浪声很治愈，顺便录了三分钟白噪音打算写代码时当背景音。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-11-08T11:20:00+08:00",
+      "content": "给家里新添了一台静音加湿器和一把矮轴机械键盘，敲字手感比旧薄膜键盘舒服太多了。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-11-14T20:00:00+08:00",
+      "content": "和朋友在家煮了番茄牛腩寿喜烧，配了无酒精梅子汽水，吃完一起看完了老电影《情书》。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-11-21T16:10:00+08:00",
+      "content": "去宠物医院带橘猫小橘打了年度疫苗，医生说体重偏重了半斤，以后要控制冻干零食。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-11-29T22:00:00+08:00",
+      "content": "把主力编辑器从 VSCode 换成了 Neovim，花了一整个下午折腾 LSP 和 Telescope 快捷键。"
+    },
+    {
+      "doc_type": "topic",
+      "target_id": "topic:rosemary_notes",
+      "occurred_start": "2026-11-30T15:00:00+08:00",
+      "content": "Rosemary 项目架构备忘：单文件 SQLite 配合 WAL 模式与 FTS5 索引，向量召回需要严格按 model_name 隔离并设置余弦相似度底线。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-12-03T18:40:00+08:00",
+      "content": "下班后下了今年第一场小雪，路灯下雪花飘得很慢，在便利店买了热红薯暖手。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-12-06T13:30:00+08:00",
+      "content": "整理了书房书架，把心理学和排版设计类书籍分开摆放，又换了一盏 4000K 护眼台灯。"
+    },
+    {
+      "doc_type": "diary",
+      "occurred_start": "2026-12-08T20:10:00+08:00",
+      "content": "定了明年春天去京都看樱花的粗略行程，准备优先逛哲学之道和岚山竹林。"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q01",
+      "query": "星海迷迭馆",
+      "category": "proper_noun",
+      "expect_zero_recall": false,
+      "expected_keywords": ["星海迷迭馆", "桂花燕麦拿铁"],
+      "notes": "开机自定义专名精确命中"
+    },
+    {
+      "id": "q02",
+      "query": "林秋然",
+      "category": "proper_noun",
+      "expect_zero_recall": false,
+      "expected_keywords": ["林秋然", "京都红叶"],
+      "notes": "人名专名精确命中"
+    },
+    {
+      "id": "q03",
+      "query": "你还记得我们上次在星海迷迭馆聊京都红叶那次喝的什么吗",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["星海迷迭馆", "桂花燕麦拿铁"],
+      "notes": "长口语追问（>=4 实词，测试停用词过滤 + OR BM25 排序）"
+    },
+    {
+      "id": "q04",
+      "query": "之前去植物园拍银杏叶顺便在旧书店买了什么书来着",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["植物园", "建筑摄影集"],
+      "notes": "长口语追问多实词共现"
+    },
+    {
+      "id": "q05",
+      "query": "为什么后来早上不喝冰美式改喝花茶了呀",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["冰美式", "洋甘菊花茶"],
+      "notes": "带否定与口语虚词的长句"
+    },
+    {
+      "id": "q06",
+      "query": "海边夕阳白噪音",
+      "category": "short_keyword",
+      "expect_zero_recall": false,
+      "expected_keywords": ["海边", "白噪音"],
+      "notes": "短实词组合命中"
+    },
+    {
+      "id": "q07",
+      "query": "机械键盘手感怎么样",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["机械键盘", "矮轴"],
+      "notes": "日常问答式检索"
+    },
+    {
+      "id": "q08",
+      "query": "上次在家煮寿喜烧配的什么饮料还看了一部老电影",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["寿喜烧", "情书"],
+      "notes": "多细节长口语查询"
+    },
+    {
+      "id": "q09",
+      "query": "小橘去宠物医院打疫苗医生说体重怎么了",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["小橘", "疫苗", "冻干"],
+      "notes": "宠物相关长口语"
+    },
+    {
+      "id": "q10",
+      "query": "猫",
+      "category": "short_keyword",
+      "expect_zero_recall": false,
+      "expected_keywords": ["橘猫", "小橘"],
+      "notes": "单字 CJK LIKE 兜底"
+    },
+    {
+      "id": "q11",
+      "query": "雪",
+      "category": "short_keyword",
+      "expect_zero_recall": false,
+      "expected_keywords": ["小雪", "热红薯"],
+      "notes": "单字 CJK LIKE 兜底"
+    },
+    {
+      "id": "q12",
+      "query": "Neovim Telescope 快捷键",
+      "category": "short_keyword",
+      "expect_zero_recall": false,
+      "expected_keywords": ["Neovim", "Telescope"],
+      "notes": "中英混合技术词"
+    },
+    {
+      "id": "q13",
+      "query": "SQLite WAL FTS5 model_name",
+      "category": "short_keyword",
+      "expect_zero_recall": false,
+      "expected_keywords": ["SQLite", "FTS5"],
+      "notes": "主题本英文关键词命中"
+    },
+    {
+      "id": "q14",
+      "query": "第一场雪那天在便利店买了什么暖手",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["热红薯", "小雪"],
+      "notes": "场景细节回忆"
+    },
+    {
+      "id": "q15",
+      "query": "书房新换的台灯色温是多少来着",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["4000K", "护眼台灯"],
+      "notes": "具体参数回忆"
+    },
+    {
+      "id": "q16",
+      "query": "明年春天去京都打算逛哪几个地方",
+      "category": "colloquial_long",
+      "expect_zero_recall": false,
+      "expected_keywords": ["哲学之道", "岚山竹林"],
+      "notes": "行程计划回忆"
+    },
+    {
+      "id": "q17",
+      "query": "早安呀",
+      "category": "negative_chitchat",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "纯寒暄，应严格 0 召回"
+    },
+    {
+      "id": "q18",
+      "query": "晚安好梦",
+      "category": "negative_chitchat",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "纯晚安寒暄，应严格 0 召回"
+    },
+    {
+      "id": "q19",
+      "query": "哈哈哈哈太好笑了",
+      "category": "negative_chitchat",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "纯情绪反应，应严格 0 召回"
+    },
+    {
+      "id": "q20",
+      "query": "嗯嗯好的我知道了",
+      "category": "negative_chitchat",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "纯确认口头禅，应严格 0 召回"
+    },
+    {
+      "id": "q21",
+      "query": "量子纠缠与超导磁悬浮列车原理",
+      "category": "negative_unrelated",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "库内完全无关的硬核百科问题，用于标定向量假阳性率"
+    },
+    {
+      "id": "q22",
+      "query": "明天的足球欧冠决赛谁会赢",
+      "category": "negative_unrelated",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "库内完全无关的体育闲聊，应严格 0 召回"
+    },
+    {
+      "id": "q23",
+      "query": "帮我算一下增值税发票税率怎么开",
+      "category": "negative_unrelated",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "库内无关财务事务，应严格 0 召回"
+    },
+    {
+      "id": "q24",
+      "query": "火星探测器着陆降落伞材料",
+      "category": "negative_unrelated",
+      "expect_zero_recall": true,
+      "expected_keywords": [],
+      "notes": "库内无关航天话题，应严格 0 召回"
+    }
+  ]
+}

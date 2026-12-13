@@ -37,6 +37,40 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
     "backup_alert_hours": ("ROSEMARY_BACKUP_ALERT_HOURS", "BACKUP_ALERT_HOURS"),
     "backup_endpoint_enabled": ("ROSEMARY_BACKUP_ENDPOINT_ENABLED", "BACKUP_ENDPOINT_ENABLED"),
     "backup_token": ("ROSEMARY_BACKUP_TOKEN", "BACKUP_TOKEN"),
+    "embedded_worker_enabled": (
+        "ROSEMARY_EMBEDDED_WORKER",
+        "EMBEDDED_WORKER",
+        "ROSEMARY_EMBEDDED_WORKER_ENABLED",
+        "EMBEDDED_WORKER_ENABLED",
+    ),
+    "embedded_worker_poll_interval": (
+        "ROSEMARY_EMBEDDED_WORKER_POLL_INTERVAL",
+        "EMBEDDED_WORKER_POLL_INTERVAL",
+    ),
+    "embedded_worker_maintenance_interval": (
+        "ROSEMARY_EMBEDDED_WORKER_MAINTENANCE_INTERVAL",
+        "EMBEDDED_WORKER_MAINTENANCE_INTERVAL",
+    ),
+    "worker_stale_job_timeout_seconds": (
+        "ROSEMARY_WORKER_STALE_JOB_TIMEOUT_SECONDS",
+        "WORKER_STALE_JOB_TIMEOUT_SECONDS",
+    ),
+    "min_vector_similarity": (
+        "ROSEMARY_MIN_VECTOR_SIMILARITY",
+        "MIN_VECTOR_SIMILARITY",
+    ),
+    "conflict_detection_enabled": (
+        "ROSEMARY_CONFLICT_DETECTION_ENABLED",
+        "CONFLICT_DETECTION_ENABLED",
+    ),
+    "conflict_min_similarity": (
+        "ROSEMARY_CONFLICT_MIN_SIMILARITY",
+        "CONFLICT_MIN_SIMILARITY",
+    ),
+    "trusted_proxy_ips": (
+        "ROSEMARY_TRUSTED_PROXY_IPS",
+        "TRUSTED_PROXY_IPS",
+    ),
 }
 
 
@@ -73,6 +107,22 @@ class RosemaryConfig(BaseModel):
     backup_endpoint_enabled: bool = Field(default=False)
     backup_token: str = Field(default="")
 
+    # Embedded single-container background worker & zombie job recovery
+    embedded_worker_enabled: bool = Field(default=True)
+    embedded_worker_poll_interval: float = Field(default=5.0)
+    embedded_worker_maintenance_interval: float = Field(default=300.0)
+    worker_stale_job_timeout_seconds: int = Field(default=900)
+
+    # Retrieval vector similarity floor (strictly permits 0-recall below threshold)
+    min_vector_similarity: float = Field(default=0.45)
+
+    # Conflict detection switch & configurable vector candidate threshold
+    conflict_detection_enabled: bool = Field(default=True)
+    conflict_min_similarity: float = Field(default=0.68)
+
+    # Explicitly trusted reverse-proxy IPs / CIDRs for X-Forwarded-For (empty = ignore XFF)
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
+
     @field_validator("user_tz")
     @classmethod
     def _validate_user_tz(cls, value: str) -> str:
@@ -87,9 +137,9 @@ class RosemaryConfig(BaseModel):
         parse_day_cutoff(cleaned)
         return cleaned
 
-    @field_validator("auth_tokens", mode="before")
+    @field_validator("auth_tokens", "trusted_proxy_ips", mode="before")
     @classmethod
-    def _parse_auth_tokens(cls, value: Any) -> list[str]:
+    def _parse_str_list(cls, value: Any) -> list[str]:
         if value is None:
             return []
         if isinstance(value, str):
@@ -97,16 +147,16 @@ class RosemaryConfig(BaseModel):
         elif isinstance(value, (list, tuple, set)):
             raw_items = [str(item) for item in value]
         else:
-            raise TypeError(f"auth_tokens must be a list[str] or comma-separated str, got {type(value).__name__}")
+            raise TypeError(f"Expected list[str] or comma-separated str, got {type(value).__name__}")
 
         seen: set[str] = set()
-        tokens: list[str] = []
+        items: list[str] = []
         for item in raw_items:
-            token = item.strip()
-            if token and token not in seen:
-                seen.add(token)
-                tokens.append(token)
-        return tokens
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                items.append(cleaned)
+        return items
 
     @field_validator("sensitive_wordlist_path", mode="before")
     @classmethod
@@ -156,6 +206,27 @@ class RosemaryConfig(BaseModel):
         if value < 1:
             raise ValueError("backup_alert_hours must be >= 1")
         return value
+
+    @field_validator("embedded_worker_poll_interval", "embedded_worker_maintenance_interval")
+    @classmethod
+    def _validate_positive_interval(cls, value: float) -> float:
+        if value <= 0.0:
+            raise ValueError("embedded worker intervals must be > 0")
+        return float(value)
+
+    @field_validator("worker_stale_job_timeout_seconds")
+    @classmethod
+    def _validate_stale_job_timeout(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("worker_stale_job_timeout_seconds must be >= 1")
+        return value
+
+    @field_validator("min_vector_similarity", "conflict_min_similarity")
+    @classmethod
+    def _validate_cosine_threshold(cls, value: float) -> float:
+        if value < -1.0 or value > 1.0:
+            raise ValueError("cosine similarity threshold must be between -1.0 and 1.0")
+        return float(value)
 
     @property
     def day_cutoff_delta(self) -> timedelta:
