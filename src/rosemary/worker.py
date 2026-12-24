@@ -14,7 +14,13 @@ from rosemary.conflicts import (
     resolve_preserved_supersession,
     snapshot_part_supersessions,
 )
-from rosemary.providers import EmbeddingProvider, LLMProvider, pack_vector, rule_split_segment
+from rosemary.providers import (
+    EmbeddingProvider,
+    LLMProvider,
+    normalize_cues,
+    pack_vector,
+    rule_split_segment,
+)
 from rosemary.retrieval import load_light_boot_custom_terms
 from rosemary.summaries import generate_day_summary, generate_week_summary
 from rosemary.time_utils import compute_diary_date, parse_iso
@@ -31,6 +37,12 @@ def _new_part_id() -> str:
     return f"prt_{uuid.uuid4().hex[:16]}"
 
 
+def _build_part_fts_text(content: str, cues: list[str] | None) -> str:
+    if not cues:
+        return content
+    return "\n".join([content, *cues])
+
+
 class DerivationWorker:
     """Priority-ordered SQLite job worker with exponential backoff and stale-write protection."""
 
@@ -40,12 +52,28 @@ class DerivationWorker:
         *,
         llm_provider: LLMProvider | None = None,
         embed_provider: EmbeddingProvider | None = None,
+        gate_llm_provider: LLMProvider | None = None,
         base_backoff_seconds: float = 10.0,
     ) -> None:
         self.service = service
+        self._explicit_llm = llm_provider is not None
         self.llm_provider: LLMProvider | None = (
-            llm_provider if llm_provider is not None else getattr(service, "llm_provider", None)
+            llm_provider
+            if llm_provider is not None
+            else (
+                getattr(service, "summary_llm_provider", None)
+                or getattr(service, "llm_provider", None)
+            )
         )
+        if gate_llm_provider is not None:
+            self.gate_llm_provider: LLMProvider | None = gate_llm_provider
+        elif self._explicit_llm:
+            self.gate_llm_provider = llm_provider
+        else:
+            self.gate_llm_provider = (
+                getattr(service, "gate_llm_provider", None)
+                or self.llm_provider
+            )
         self.embed_provider: EmbeddingProvider | None = (
             embed_provider if embed_provider is not None else getattr(service, "embed_provider", None)
         )
@@ -381,6 +409,7 @@ class DerivationWorker:
 
         segments = json.loads(entry["raw_segments_json"])
         context_hint = f"{doc['slug']} ({entry['occurred_start']})"
+        entry_allow_resurface = bool(entry["allow_resurface"])
 
         allow_ext_dark = bool(self.service.config.allow_external_dark_derivation)
 
@@ -391,6 +420,10 @@ class DerivationWorker:
             is_verbatim = bool(seg.get("verbatim", False))
             is_playful = bool(seg.get("playful", False))
             keep_longer = bool(seg.get("keep_longer", False))
+            if "allow_resurface" in seg:
+                allow_resurface = bool(seg["allow_resurface"])
+            else:
+                allow_resurface = entry_allow_resurface
             seg_id = seg["seg_id"]
             raw_content = str(seg["content"])
 
@@ -405,39 +438,69 @@ class DerivationWorker:
                         "is_verbatim": 1,
                         "is_playful": int(is_playful),
                         "keep_longer": int(keep_longer),
+                        "allow_resurface": int(allow_resurface),
+                        "cues": [],
                     }
                 )
             else:
+                structured_pieces: list[dict[str, Any]] = []
                 if sensitivity == "dark" and not allow_ext_dark:
                     cleaned_pieces = rule_split_segment(raw_content, context_hint=context_hint) or [raw_content.strip()]
+                    structured_pieces = [{"content": piece, "cues": []} for piece in cleaned_pieces]
                     source = "rule_split"
                 elif self.llm_provider is not None:
-                    pieces = self.llm_provider.split_segment(raw_content, context_hint=context_hint)
-                    cleaned_pieces = [str(p).strip() for p in pieces if isinstance(p, str) and p.strip()]
-                    if not cleaned_pieces:
-                        cleaned_pieces = [raw_content.strip()]
+                    if hasattr(self.llm_provider, "split_segment_with_cues"):
+                        raw_items = self.llm_provider.split_segment_with_cues(
+                            raw_content,
+                            context_hint=context_hint,
+                        )
+                        for item in raw_items:
+                            if isinstance(item, dict):
+                                piece_text = str(item.get("content") or "").strip()
+                                if piece_text:
+                                    structured_pieces.append(
+                                        {
+                                            "content": piece_text,
+                                            "cues": normalize_cues(item.get("cues")),
+                                        }
+                                    )
+                            elif isinstance(item, str) and item.strip():
+                                structured_pieces.append({"content": item.strip(), "cues": []})
+                    else:
+                        pieces = self.llm_provider.split_segment(raw_content, context_hint=context_hint)
+                        structured_pieces = [
+                            {"content": str(p).strip(), "cues": []}
+                            for p in pieces
+                            if isinstance(p, str) and p.strip()
+                        ]
+                    if not structured_pieces:
+                        structured_pieces = [{"content": raw_content.strip(), "cues": []}]
                     source = "llm_split"
                 else:
                     cleaned_pieces = rule_split_segment(raw_content, context_hint=context_hint) or [raw_content.strip()]
+                    structured_pieces = [{"content": piece, "cues": []} for piece in cleaned_pieces]
                     source = "rule_split"
 
-                for piece in cleaned_pieces:
+                for item in structured_pieces:
                     derived_specs.append(
                         {
                             "seg_id": seg_id,
                             "source": source,
-                            "content": piece,
+                            "content": item["content"],
                             # Strictly inherit original sensitivity (read-only derivation).
                             "sensitivity": sensitivity,
                             "is_verbatim": 0,
                             "is_playful": int(is_playful),
                             "keep_longer": int(keep_longer),
+                            "allow_resurface": int(allow_resurface),
+                            "cues": item["cues"],
                         }
                     )
 
         # Compute embeddings outside the write lock if an embedding provider is configured.
-        # When allow_external_dark_derivation is False, never send dark parts to external embeddings.
+        # When allow_external_dark_derivation is False, never send dark parts or cues to external embeddings.
         vectors_by_index: dict[int, list[float]] = {}
+        cue_vectors_by_key: dict[tuple[int, int], list[float]] = {}
         embed_model_name: str | None = None
         if (
             derived_specs
@@ -460,6 +523,19 @@ class DerivationWorker:
                     )
                 for idx, vec in zip(eligible_indices, embedded_vectors):
                     vectors_by_index[idx] = vec
+
+                cue_jobs: list[tuple[int, int, str]] = []
+                for idx in eligible_indices:
+                    for cue_idx, cue_text in enumerate(derived_specs[idx]["cues"]):
+                        cue_jobs.append((idx, cue_idx, cue_text))
+                if cue_jobs:
+                    cue_vecs = self.embed_provider.embed_texts([c[2] for c in cue_jobs])
+                    if len(cue_vecs) != len(cue_jobs):
+                        raise ValueError(
+                            f"Embedding provider returned {len(cue_vecs)} cue vectors for {len(cue_jobs)} cues"
+                        )
+                    for (part_idx, cue_idx, _), vec in zip(cue_jobs, cue_vecs):
+                        cue_vectors_by_key[(part_idx, cue_idx)] = vec
 
         # Stale Write Guard inside BEGIN IMMEDIATE: verify version & deleted_at before committing!
         with self.service.db.write_tx() as conn:
@@ -485,6 +561,7 @@ class DerivationWorker:
             if old_part_ids:
                 placeholders = ",".join("?" for _ in old_part_ids)
                 conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({placeholders})", old_part_ids)
+                conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
                 conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
                 conn.execute(
                     f"DELETE FROM conflicts WHERE new_part_id IN ({placeholders}) OR existing_part_id IN ({placeholders})",
@@ -509,15 +586,18 @@ class DerivationWorker:
                     by_seg_content=by_seg_content,
                     uniform_by_seg=uniform_by_seg,
                 )
+                cues = spec["cues"]
+                cues_json = json.dumps(cues, ensure_ascii=False) if cues else None
                 conn.execute(
                     """
                     INSERT INTO parts (
                         id, entry_id, doc_id, seg_id, part_index, source, content,
                         sensitivity, is_verbatim, is_playful, keep_longer,
+                        allow_resurface, cues_json,
                         superseded_at, superseded_by_part_id, supersede_reason,
                         deleted_at, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         part_id,
@@ -531,13 +611,16 @@ class DerivationWorker:
                         spec["is_verbatim"],
                         spec["is_playful"],
                         spec["keep_longer"],
+                        spec["allow_resurface"],
+                        cues_json,
                         sup_at,
                         sup_by,
                         sup_reason,
                         now_str,
                     ),
                 )
-                tokens = self.service.tokenizer.tokenize_for_fts(spec["content"])
+                fts_text = _build_part_fts_text(spec["content"], cues)
+                tokens = self.service.tokenizer.tokenize_for_fts(fts_text)
                 conn.execute(
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part_id, tokens),
@@ -551,6 +634,17 @@ class DerivationWorker:
                         """,
                         (part_id, embed_model_name, len(vec), pack_vector(vec)),
                     )
+                if embed_model_name is not None and cues:
+                    for cue_idx in range(len(cues)):
+                        c_vec = cue_vectors_by_key.get((part_index, cue_idx))
+                        if c_vec is not None:
+                            conn.execute(
+                                """
+                                INSERT INTO part_cue_embeddings (part_id, cue_index, model_name, dim, vector)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (part_id, cue_idx, embed_model_name, len(c_vec), pack_vector(c_vec)),
+                            )
                 new_part_ids.append(part_id)
 
             conn.execute(
@@ -585,7 +679,7 @@ class DerivationWorker:
                     "tokenizer": self.service.tokenizer,
                     "entry_id": entry_id,
                     "new_part_ids": new_part_ids,
-                    "llm_provider": self.llm_provider,
+                    "llm_provider": self.gate_llm_provider,
                     "allow_external_dark_derivation": allow_ext_dark,
                     "now_str": now_str,
                 }

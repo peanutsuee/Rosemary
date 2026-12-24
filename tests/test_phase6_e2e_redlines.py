@@ -30,7 +30,7 @@ from rosemary.migrate_ob import run_ob_migration
 from rosemary.providers import EmbeddingProvider, LLMProvider, RuleBasedLLMProvider
 from rosemary.service import RosemaryService
 from rosemary.summaries import compute_wake_windows, seal_overdue_summaries
-from rosemary.time_utils import format_absolute_date, get_zoneinfo, iso_week_key
+from rosemary.time_utils import format_absolute_date, get_zoneinfo, iso_week_key, parse_iso
 from rosemary.tokenizer import ChineseTokenizer
 from rosemary.worker import DerivationWorker
 
@@ -1212,9 +1212,10 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         base_backoff_seconds=10.0,
     )
     # Remove summary refresh jobs for clean focus on derive_entry retries (or let all fail 3x)
-    # Advance through 3 retry rounds (t0, t0+15s, t0+40s, t0+100s)
+    # Advance through 3 retry rounds (base, +15s, +45s, +100s) using wall-clock-safe base
+    drain_base = max(t0, parse_iso(dark_off["created_at"]))
     for delta_sec in (0, 15, 45, 100):
-        step_now = (t0 + timedelta(seconds=delta_sec)).isoformat(timespec="seconds")
+        step_now = (drain_base + timedelta(seconds=delta_sec)).isoformat(timespec="seconds")
         failing_worker.drain(max_jobs=50, now=step_now)
 
     with service.db.read_conn() as conn:
@@ -1265,6 +1266,8 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
     )
     stale_eid = stale_ink["entry_id"]
 
+    stale_base = max(parse_iso("2026-12-16T10:10:10+08:00"), parse_iso(stale_ink["created_at"]))
+
     def _mutate_entry_mid_flight() -> None:
         service.mend(
             action="edit_entry",
@@ -1272,7 +1275,7 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
             expected_version=1,
             segments=[{"seg_id": "seg_1", "content": "新计划：周末改去美术馆看展。", "sensitivity": "light"}],
             reason="mid-flight user edit",
-            now="2026-12-16T10:10:05+08:00",
+            now=stale_base.isoformat(timespec="seconds"),
         )
 
     stale_worker = DerivationWorker(
@@ -1281,7 +1284,7 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         embed_provider=embedder,
     )
     # Run the v1 derive job (mid-flight mutates entry to v2) -> MUST discard stale v1 result!
-    stale_outcome = stale_worker.run_once(now="2026-12-16T10:10:10+08:00")
+    stale_outcome = stale_worker.run_once(now=(stale_base + timedelta(seconds=1)).isoformat(timespec="seconds"))
     assert stale_outcome is not None
     assert stale_outcome["status"] == "done"
     assert stale_outcome["outcome"]["action"] == "stale_discarded"
@@ -1296,7 +1299,7 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         assert any("美术馆" in c for c in parts_after_stale)
 
     # Drain the v2 job -> derives cleanly with embeddings!
-    v2_outcomes = stale_worker.drain(max_jobs=10, now="2026-12-16T10:10:15+08:00")
+    v2_outcomes = stale_worker.drain(max_jobs=10, now=(stale_base + timedelta(seconds=5)).isoformat(timespec="seconds"))
     assert any(
         o["job_type"] == "derive_entry"
         and o["status"] == "done"
@@ -1400,7 +1403,11 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
             "segments": [{"content": "TRASH_DARK_ITEM_SECRET：暗区回收站测试条目。", "sensitivity": "dark"}],
         },
     )
-    healthy_worker.drain(max_jobs=50, now="2026-12-16T10:22:00+08:00")
+    trash_drain_now = max(
+        parse_iso("2026-12-16T10:22:00+08:00"),
+        parse_iso(t_dark["created_at"]),
+    ).isoformat(timespec="seconds")
+    healthy_worker.drain(max_jobs=50, now=trash_drain_now)
 
     # Capture exact embeddings before soft_delete
     with service.db.read_conn() as conn:

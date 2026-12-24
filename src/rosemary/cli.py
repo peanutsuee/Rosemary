@@ -17,7 +17,12 @@ from rosemary.errors import RosemaryError
 from rosemary.exporter import export_markdown
 from rosemary.mcp_server import run_stdio
 from rosemary.migrate_ob import dry_run_ob_migration, run_ob_migration
-from rosemary.providers import build_embed_provider, build_llm_provider
+from rosemary.providers import (
+    build_embed_provider,
+    build_gate_llm_provider,
+    build_llm_provider,
+    build_summary_llm_provider,
+)
 from rosemary.reindex import reindex_embeddings
 from rosemary.service import RosemaryService
 from rosemary.summaries import seal_overdue_summaries
@@ -45,11 +50,17 @@ def _load_config(args: argparse.Namespace) -> RosemaryConfig:
 
 def _build_service(config: RosemaryConfig, *, with_providers: bool = True) -> RosemaryService:
     llm_provider = build_llm_provider(config) if with_providers else None
+    gate_llm_provider = build_gate_llm_provider(config) if with_providers else None
+    summary_llm_provider = build_summary_llm_provider(config) if with_providers else None
+    if llm_provider is None and summary_llm_provider is not None:
+        llm_provider = summary_llm_provider
     embed_provider = build_embed_provider(config) if with_providers else None
     return RosemaryService(
         config,
         llm_provider=llm_provider,
         embed_provider=embed_provider,
+        gate_llm_provider=gate_llm_provider,
+        summary_llm_provider=summary_llm_provider,
     )
 
 
@@ -60,7 +71,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     config = _load_config(args)
     extra_secrets: list[str] = list(config.auth_tokens)
-    for secret in (config.backup_token, config.llm_api_key, config.embed_api_key):
+    for secret in (
+        config.backup_token,
+        config.llm_api_key,
+        config.gate_llm_api_key,
+        config.summary_llm_api_key,
+        config.embed_api_key,
+    ):
         if secret:
             extra_secrets.append(secret)
     install_log_redaction_filter(extra_secrets=extra_secrets)
@@ -231,7 +248,7 @@ def _cmd_seal_summaries(args: argparse.Namespace) -> int:
     result = seal_overdue_summaries(
         service.db,
         config=service.config,
-        llm_provider=service.llm_provider,
+        llm_provider=service.summary_llm_provider,
         now=args.now,
     )
     _print_json(result)

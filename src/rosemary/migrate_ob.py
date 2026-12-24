@@ -1316,6 +1316,7 @@ def _replace_with_rule_parts(
         if old_part_ids:
             placeholders = ",".join("?" for _ in old_part_ids)
             conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({placeholders})", old_part_ids)
+            conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
             conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
             conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
 

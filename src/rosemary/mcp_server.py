@@ -202,9 +202,9 @@ def create_mcp_server(
     @mcp.tool(
         name="mend",
         description=(
-            "Modify, patch, undo, reclassify, soft-delete, restore, archive, supersede outdated parts, "
-            "dismiss conflicts, or retry derivation. "
-            "Allowed actions: 'patch_entry', 'edit_entry', 'undo_entry', 'set_sensitivity', "
+            "Modify, patch, undo, reclassify, toggle resurface eligibility, soft-delete, restore, archive, "
+            "supersede outdated parts, dismiss conflicts, or retry derivation. "
+            "Allowed actions: 'patch_entry', 'edit_entry', 'undo_entry', 'set_sensitivity', 'set_resurface', "
             "'soft_delete', 'restore', 'set_doc_status', 'retry_derivation', 'supersede_part', 'dismiss_conflict'. "
             "Irreversible 'purge' is strictly forbidden on MCP."
         ),
@@ -224,6 +224,7 @@ def create_mcp_server(
         seg_ids: list[str] | None = None,
         confirm_remove_dark: bool = False,
         confirm_declassify: bool = False,
+        allow_resurface: bool | None = None,
         status: Literal["active", "archived"] | None = None,
         reason: str | None = None,
         now: str | None = None,
@@ -249,6 +250,7 @@ def create_mcp_server(
                 seg_ids=seg_ids,
                 confirm_remove_dark=confirm_remove_dark,
                 confirm_declassify=confirm_declassify,
+                allow_resurface=allow_resurface,
                 status=status,
                 reason=reason,
                 now=now,

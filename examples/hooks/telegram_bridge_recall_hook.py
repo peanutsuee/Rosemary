@@ -441,6 +441,16 @@ class RecentUtteranceCache:
         except Exception:
             return
 
+    def get_recent(
+        self,
+        *,
+        chat_id: str | int | None = None,
+        mode: str = "light",
+    ) -> list[str]:
+        """Return latest stored utterances isolated strictly by `(chat_id, mode)`."""
+        scope = self._scope_key(chat_id, mode)
+        return list(self._read_all().get(scope, []))[-self.max_items :]
+
     def build_query_and_record(
         self,
         utterance: str,
@@ -757,6 +767,7 @@ def recall_for_telegram_message(
         default_filename="tg_recent.json",
     )
     recent_cache = RecentUtteranceCache(recent_cache_path)
+    prior_turns = recent_cache.get_recent(chat_id=chat_id, mode=effective_mode)
     query = recent_cache.build_query_and_record(raw_query, chat_id=chat_id, mode=effective_mode)
 
     resolved_limit = max(1, min(int(limit if limit is not None else os.environ.get("ROSEMARY_RECALL_LIMIT", "2")), 3))
@@ -783,6 +794,8 @@ def recall_for_telegram_message(
         "exclude_recent_days": resolved_recent,
         "exclude_entry_ids": exclude_ids,
     }
+    if prior_turns:
+        payload["recent_turns"] = prior_turns
     if min_score is not None:
         payload["min_score"] = float(min_score)
     if resolved_min_sim is not None:

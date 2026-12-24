@@ -7,7 +7,7 @@ import math
 import re
 import struct
 from collections.abc import Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
@@ -15,8 +15,13 @@ from rosemary.config import RosemaryConfig
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
-_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thinking)\b[^>]*>.*?</(?:think|thinking)>", re.DOTALL | re.IGNORECASE)
 _HAS_SUMPROD = hasattr(math, "sumprod")
+
+DEFAULT_GATE_TIMEOUT_SECONDS = 6.0
+DEFAULT_REWRITE_TIMEOUT_SECONDS = 4.0
+MAX_CUES_PER_PART = 3
+MAX_CUE_CHARS = 80
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +171,33 @@ def _truncate_clean(text: str, max_chars: int) -> str:
     if max_chars <= 1:
         return cleaned[:max_chars]
     return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def normalize_cues(
+    raw_cues: Any,
+    *,
+    max_cues: int = MAX_CUES_PER_PART,
+    max_chars: int = MAX_CUE_CHARS,
+) -> list[str]:
+    """Clean, truncate, deduplicate (case-insensitively), and cap associative cues."""
+    if not isinstance(raw_cues, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_cues:
+        if not isinstance(item, str):
+            continue
+        text = _truncate_clean(item, max_chars)
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(text)
+        if len(cleaned) >= max_cues:
+            break
+    return cleaned
 
 
 def _one_sentence(text: str, max_chars: int = 120) -> str:
@@ -319,6 +351,11 @@ class RuleBasedLLMProvider:
 
     def split_segment(self, content: str, *, context_hint: str = "") -> list[str]:
         return rule_split_segment(content, context_hint=context_hint, max_chars=self.split_max_chars)
+
+    def split_segment_with_cues(self, content: str, *, context_hint: str = "") -> list[dict[str, Any]]:
+        """Return structured parts with empty cues while preserving subclass `split_segment` overrides."""
+        pieces = self.split_segment(content, context_hint=context_hint)
+        return [{"content": piece, "cues": []} for piece in pieces if isinstance(piece, str) and piece.strip()]
 
     @staticmethod
     def _summarize_text(
@@ -551,29 +588,57 @@ class OpenAICompatibleLLMProvider:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def _chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-        payload = {
+    def _post_chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+    ) -> httpx.Response:
+        if self._external_client is not None:
+            return self._external_client.post(
+                self.endpoint,
+                headers=self._headers(),
+                json=payload,
+                timeout=timeout,
+            )
+        with httpx.Client(timeout=timeout) as http_client:
+            return http_client.post(
+                self.endpoint,
+                headers=self._headers(),
+                json=payload,
+            )
+
+    def _chat_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+        timeout: float | None = None,
+        disable_thinking: bool = False,
+        extra_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        eff_temp = self.temperature if temperature is None else float(temperature)
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+        payload: dict[str, Any] = {
             "model": self.model_name,
-            "temperature": self.temperature,
+            "temperature": eff_temp,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if self._external_client is not None:
-            resp = self._external_client.post(
-                self.endpoint,
-                headers=self._headers(),
-                json=payload,
-                timeout=self.timeout,
-            )
-        else:
-            with httpx.Client(timeout=self.timeout) as http_client:
-                resp = http_client.post(
-                    self.endpoint,
-                    headers=self._headers(),
-                    json=payload,
-                )
+        if disable_thinking:
+            payload["enable_thinking"] = False
+        if extra_body:
+            payload.update(extra_body)
+
+        resp = self._post_chat(payload, timeout=eff_timeout)
+        if disable_thinking and resp.status_code in (400, 422) and "enable_thinking" in payload:
+            fallback_payload = dict(payload)
+            fallback_payload.pop("enable_thinking", None)
+            resp = self._post_chat(fallback_payload, timeout=eff_timeout)
+
         resp.raise_for_status()
         body = resp.json()
         choices = body.get("choices") or []
@@ -587,13 +652,20 @@ class OpenAICompatibleLLMProvider:
             raise ValueError(f"Expected JSON object from LLM, got {type(parsed).__name__}")
         return parsed
 
-    def split_segment(self, content: str, *, context_hint: str = "") -> list[str]:
+    def split_segment_with_cues(self, content: str, *, context_hint: str = "") -> list[dict[str, Any]]:
+        """Split a non-verbatim segment into event parts plus 0-3 cross-topic associative cues per part.
+
+        Backward-compatible with LLM responses returning either:
+        - {"parts": [{"content": "...", "cues": ["...", "..."]}]}
+        - {"parts": ["片段1", "片段2"]} (legacy string list -> cues=[])
+        """
         system_prompt = (
             "你是 Rosemary 记忆库的只读派生切片器。请按完整事件/场景切分给定文本，"
             "每段尽量保持在约 300–800 字的完整一幕，保留场景温度、情绪脉络、物件/环境线索与主观感受，"
             "避免把连贯对话或同一场景切得过碎；若原文较短且属于同一场景可直接保持一整段。"
             "同时补全必要的主语与上下文，严禁修改或评判密级。"
-            '只输出 JSON：{"parts": ["片段1", "片段2"]}。'
+            "请为每段额外生成 1–3 条跨话题联想线索（cues）：写出未来聊天时可能自然触发这段回忆的处境、问法或独特细节。"
+            '只输出 JSON：{"parts": [{"content": "片段1", "cues": ["线索1", "线索2"]}]}。'
         )
         user_prompt = json.dumps(
             {"context_hint": context_hint, "content": content},
@@ -603,8 +675,141 @@ class OpenAICompatibleLLMProvider:
         raw_parts = data.get("parts")
         if not isinstance(raw_parts, list):
             raise ValueError("LLM split_segment JSON missing 'parts' list")
-        parts = [str(p).strip() for p in raw_parts if isinstance(p, str) and p.strip()]
+
+        structured: list[dict[str, Any]] = []
+        for item in raw_parts:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    structured.append({"content": text, "cues": []})
+            elif isinstance(item, dict):
+                text = str(item.get("content") or item.get("text") or "").strip()
+                if text:
+                    cues = normalize_cues(item.get("cues"))
+                    structured.append({"content": text, "cues": cues})
+
+        if not structured:
+            fallback = content.strip()
+            return [{"content": fallback, "cues": []}] if fallback else []
+        return structured
+
+    def split_segment(self, content: str, *, context_hint: str = "") -> list[str]:
+        items = self.split_segment_with_cues(content, context_hint=context_hint)
+        parts = [item["content"] for item in items if item.get("content")]
         return parts or [content.strip()]
+
+    def gate_recall_candidates(
+        self,
+        query: str,
+        candidates: Sequence[dict[str, Any]],
+        *,
+        limit: int = 2,
+        recent_turns: Sequence[str] | None = None,
+        timeout: float = DEFAULT_GATE_TIMEOUT_SECONDS,
+    ) -> list[str]:
+        """Companion relevance gate for /recall-hook (temperature=0, thinking disabled, 6s default timeout).
+
+        Returns a validated subset of candidate `part_id`s (up to `limit`, may be empty `[]`).
+        """
+        if not candidates or limit < 1:
+            return []
+
+        valid_ids: list[str] = []
+        valid_set: set[str] = set()
+        compact_candidates: list[dict[str, Any]] = []
+        for cand in candidates:
+            pid = str(cand.get("part_id") or "").strip()
+            if not pid or pid in valid_set:
+                continue
+            valid_ids.append(pid)
+            valid_set.add(pid)
+            compact_candidates.append(
+                {
+                    "part_id": pid,
+                    "occurred_start": cand.get("occurred_start") or cand.get("diary_date") or "",
+                    "doc_slug": cand.get("doc_slug") or "",
+                    "content": _truncate_clean(str(cand.get("content") or ""), 240),
+                }
+            )
+
+        if not compact_candidates:
+            return []
+
+        system_prompt = (
+            "你是 Rosemary 记忆库的伴侣相关性小闸（只读筛选器）。"
+            "判据只有一句：一个用心的伴侣此刻会不会自然想到这件事？"
+            "撞词、泛情绪相近、眼前对话里已有的内容不选；沉重旧事除非正在谈同一件否则不选；"
+            f"宁可少选，最多选 {int(limit)} 条，返回空数组 [] 是完全正常的。"
+            '只输出 JSON：{"selected_part_ids": ["prt_..."]}。'
+        )
+        payload_obj: dict[str, Any] = {
+            "query": query,
+            "limit": int(limit),
+            "candidates": compact_candidates,
+        }
+        if recent_turns:
+            payload_obj["recent_turns"] = [
+                _truncate_clean(str(t), 200) for t in recent_turns[-4:] if str(t).strip()
+            ]
+        user_prompt = json.dumps(payload_obj, ensure_ascii=False)
+
+        data = self._chat_json(
+            system_prompt,
+            user_prompt,
+            temperature=0.0,
+            timeout=timeout,
+            disable_thinking=True,
+        )
+        raw_selected = (
+            data.get("selected_part_ids")
+            if "selected_part_ids" in data
+            else data.get("selected_ids", data.get("selected"))
+        )
+        if not isinstance(raw_selected, list):
+            raise ValueError("LLM gate_recall_candidates JSON missing 'selected_part_ids' list")
+
+        selected: list[str] = []
+        seen: set[str] = set()
+        for raw_id in raw_selected:
+            pid = str(raw_id).strip()
+            if pid in valid_set and pid not in seen:
+                seen.add(pid)
+                selected.append(pid)
+                if len(selected) >= limit:
+                    break
+        return selected
+
+    def rewrite_short_query(
+        self,
+        query: str,
+        recent_turns: Sequence[str],
+        *,
+        timeout: float = DEFAULT_REWRITE_TIMEOUT_SECONDS,
+    ) -> str:
+        """Rewrite a short/coreferential query using recent 1-2 turns into a standalone search query."""
+        cleaned_query = query.strip()
+        cleaned_turns = [_truncate_clean(str(t), 240) for t in recent_turns[-4:] if str(t).strip()]
+        if not cleaned_query or not cleaned_turns:
+            return cleaned_query
+
+        system_prompt = (
+            "你是 Rosemary 检索查询补全器。用户最新一句较短或包含指代词（如“那个”“后来”“它”），"
+            "请结合近 1–2 轮上下文补全成一句简短、独立、适合检索记忆库的查询；不要扩写无关内容。"
+            '只输出 JSON：{"rewritten_query": "..."}。'
+        )
+        user_prompt = json.dumps(
+            {"query": cleaned_query, "recent_turns": cleaned_turns},
+            ensure_ascii=False,
+        )
+        data = self._chat_json(
+            system_prompt,
+            user_prompt,
+            temperature=0.0,
+            timeout=timeout,
+            disable_thinking=True,
+        )
+        rewritten = str(data.get("rewritten_query") or data.get("query") or "").strip()
+        return _truncate_clean(rewritten, 200) if rewritten else cleaned_query
 
     def summarize_day(
         self,
@@ -813,14 +1018,60 @@ class OpenAICompatibleEmbeddingProvider:
         return all_vectors
 
 
-def build_llm_provider(config: RosemaryConfig) -> LLMProvider | None:
-    """Build OpenAICompatibleLLMProvider from RosemaryConfig if configured, else None."""
+def build_gate_llm_provider(
+    config: RosemaryConfig,
+    *,
+    client: httpx.Client | None = None,
+) -> OpenAICompatibleLLMProvider | None:
+    """Build OpenAICompatibleLLMProvider for the gate/classification slot (falls back to llm_*)."""
+    slot = config.resolve_gate_llm_config()
+    if not slot.is_configured:
+        return None
+    return OpenAICompatibleLLMProvider(
+        base_url=slot.base_url,
+        api_key=slot.api_key,
+        model_name=slot.model,
+        timeout=config.recall_hook_gate_timeout_seconds,
+        temperature=0.0,
+        client=client,
+    )
+
+
+def build_summary_llm_provider(
+    config: RosemaryConfig,
+    *,
+    client: httpx.Client | None = None,
+) -> OpenAICompatibleLLMProvider | None:
+    """Build OpenAICompatibleLLMProvider for the summary/writing slot (falls back to llm_*)."""
+    slot = config.resolve_summary_llm_config()
+    if not slot.is_configured:
+        return None
+    return OpenAICompatibleLLMProvider(
+        base_url=slot.base_url,
+        api_key=slot.api_key,
+        model_name=slot.model,
+        client=client,
+    )
+
+
+def build_llm_provider(
+    config: RosemaryConfig,
+    *,
+    slot: Literal["default", "gate", "summary"] = "default",
+    client: httpx.Client | None = None,
+) -> LLMProvider | None:
+    """Build OpenAICompatibleLLMProvider from RosemaryConfig for the given slot if configured, else None."""
+    if slot == "gate":
+        return build_gate_llm_provider(config, client=client)
+    if slot == "summary":
+        return build_summary_llm_provider(config, client=client)
     if not config.llm_base_url or not config.llm_model:
         return None
     return OpenAICompatibleLLMProvider(
         base_url=config.llm_base_url,
         api_key=config.llm_api_key,
         model_name=config.llm_model,
+        client=client,
     )
 
 

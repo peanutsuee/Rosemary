@@ -657,6 +657,7 @@ def test_allow_external_dark_derivation_config_and_strict_boundary(tmp_path: Pat
             {"content": dark_text, "sensitivity": "dark"},
         ],
         occurred_start="2026-11-24T21:00:00+08:00",
+        server_received_at="2026-12-16T09:50:00+08:00",
         enqueue_summary=False,
         enqueue_derive=True,
     )["entry_id"]

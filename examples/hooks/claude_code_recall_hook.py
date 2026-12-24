@@ -372,6 +372,16 @@ class RecentUtteranceCache:
         except Exception:
             return
 
+    def get_recent(
+        self,
+        *,
+        chat_id: str | int | None = None,
+        mode: str = "light",
+    ) -> list[str]:
+        """Return latest stored utterances isolated strictly by `(chat_id, mode)`."""
+        scope = self._scope_key(chat_id, mode)
+        return list(self._read_all().get(scope, []))[-self.max_items :]
+
     def build_query_and_record(
         self,
         utterance: str,
@@ -450,6 +460,11 @@ def fetch_recall_context(
         return None
 
     effective_mode = "dark" if mode == "dark" else "light"
+    prior_turns = (
+        recent_cache.get_recent(chat_id=chat_id, mode=effective_mode)
+        if recent_cache is not None
+        else []
+    )
     effective_query = (
         recent_cache.build_query_and_record(query, chat_id=chat_id, mode=effective_mode)
         if recent_cache is not None
@@ -463,6 +478,8 @@ def fetch_recall_context(
         "exclude_recent_days": max(0, int(exclude_recent_days)),
         "exclude_entry_ids": exclude_entry_ids,
     }
+    if prior_turns:
+        body["recent_turns"] = prior_turns
     if min_score is not None:
         body["min_score"] = float(min_score)
     if min_vector_similarity is not None:

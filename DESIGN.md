@@ -1,6 +1,6 @@
-# Rosemary 下一代记忆库设计书（定稿 v1.0）
+# Rosemary 下一代记忆库设计书（定稿 v1.1）
 
-> 日期：2026-12-09（2026-12-10 修订：补齐摘要源哈希防旧写回、暗区外部派生开关、5 分钟去重回执与强写开关、时间字段与日期过滤契约、SQLite 启动与迁移铁律、`bookmark_logs` 拆表与 1.5 期新增型写工具幂等键；2026-12-13 修订：单容器内置 Worker 与僵尸任务恢复、`db.py` 读连接锁优化、`wake` MCP 瘦身与 Prompt Cache 前缀修补、未完结自然周防误封账、FTS 口语去停用词与向量硬门槛允许 0 召回、`undo_entry`/日志/导出/1.5 期幂等暗区封口、冲突检测可配向量阈值与独立容错、`flashback` 仅抽日记与客户端低频联动、OB 迁移 4 项硬伤修补与个人离线评测集，全程保持 Schema v2 与 MCP 8 工具封顶）
+> 日期：2026-12-09（2026-12-10 修订：补齐摘要源哈希防旧写回、暗区外部派生开关、5 分钟去重回执与强写开关、时间字段与日期过滤契约、SQLite 启动与迁移铁律、`bookmark_logs` 拆表与 1.5 期新增型写工具幂等键；2026-12-13 修订：单容器内置 Worker 与僵尸任务恢复、`db.py` 读连接锁优化、`wake` MCP 瘦身与 Prompt Cache 前缀修补、未完结自然周防误封账、FTS 口语去停用词与向量硬门槛允许 0 召回、`undo_entry`/日志/导出/1.5 期幂等暗区封口、冲突检测可配向量阈值与独立容错、`flashback` 仅抽日记与客户端低频联动、OB 迁移 4 项硬伤修补与个人离线评测集；**2026-12-25 修订（v1.1 增量升级）**：仓库已按旧版 v1.0 实现一期代码，本次 A 组作为基于现有代码的增量升级（v1.1），保持向后兼容与既有单测全绿，不推翻重写原有结构——补齐 `/recall-hook` 伴侣小模型判据闸、0 召回观测日志、短指代上下文补全与单条截断反转述约束、跨话题联想线索 `cues` 与 `allow_resurface` 浮现开关、零向量喜好/雷区确定性便签、小闸/写作双槽位模型配置与 Embedding 模型门槛标定防呆，同时将 B 组二期/远期演进规划正式落档；全程坚守**单 SQLite、明暗物理隔离、8 个 MCP 工具原名不变（不加前缀）**）
 > 候选名：Rosemary（与 Remember-Me 同缩写 RM）
 > 定位：独立于现行 Ombre-Brain（不动 OB），面向重度陪伴与长期协作用户的下一代 MCP 记忆库；开源可自托管，配套提供 `PROMPT.md` 操作手册（类 `ob-guide`），不做零配置阉割版。
 > 说明：本文档分两部分——**第一部分为人话总览**（方便快速阅读与发 TG 同步），**第二部分为完整工程与实现细则**（可直接作为开发规格书按图施工）。
@@ -52,21 +52,21 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
   - 一期 5 个：**`wake`**（醒来开机）、**`ink`**（落墨写入/追加）、**`leaf`**（翻页看原文/目录）、**`recall`**（回想搜索旧记忆）、**`mend`**（修补：改字/按条撤销/调明暗/进出回收站/项目结项）；
   - 1.5 期 3 个：**`bookmark`**（书签：自动 `+1` 近况如感冒第几天/几天没亲密 + 多窗接力准备大事的倒计时锚点）、**`remind`**（提醒：独立待办与定时/每年重复提醒）、**`postcard`**（明信片：跨窗口分频道交接留话，留历史不互顶）；
   - 二期不新增工具，全部复用。
-- **可控端原生支持「自动浮现」（`/recall-hook`）**：针对 TG、CC、自建前端等聊天通路在自己手里的场景，每发一句话先悄悄过一遍记忆库，**严格允许 0 召回（宁缺毋滥，不达真实相关性底线绝不硬凑）**，够相关才静默塞 1–2 条旧回忆到背景里自然接梗（带明/暗开关默认只浮明区、整句拦截「早安/晚安/好累/抱抱」等纯寒暄、长短句差异化查询、自动跳过开机底色与近 3 天、带明确过去日期的极简补充通道、TG 寒暄时可按客户端本地冷却低概率复用闪回、出错静默放行绝不卡消息；闭源网页端继续靠模型主动调 `recall`）。
+- **可控端原生支持「自动浮现」（`/recall-hook`）**：针对 TG、CC、自建前端等聊天通路在自己手里的场景，每发一句话先悄悄过一遍记忆库，**严格允许 0 召回（宁缺毋滥，不达真实相关性底线绝不硬凑）**，v1.1 在混合检索出 Top 10–12 候选后新增**便宜小模型伴侣判据闸**（`temp=0`、关思考、6 秒超时安全降级），滤掉撞词尬聊和无关沉重旧事；**0 召回也必落轻量观测日志**方便排错；短指代句支持结合近 1–2 轮上下文补全查询；浮现内容做单条截断（≤120 字）并附反转述核对约束（细节必须调 `leaf` 翻原文）；同时支持**跨话题联想线索（`cues`）**、独立的 **`allow_resurface` 浮现开关**（把“允许主动查证”和“允许日常主动弹窗”拆开，防沉重旧事乱浮现），以及**零向量喜好/雷区确定性便签**（饮食忌口、雷区、明确喜好逐字命中即提醒）。仍保持明/暗隔离默认只浮明区、整句拦截纯寒暄、自动跳过近 3 天、出错静默放行绝不卡消息；闭源网页端继续靠模型主动调 `recall`。
 - **按条撤销 + 30 天回收站（开机提醒）+ 立即彻底删除仅限人类**：模型最多把内容删进回收站（删错随时一键还原），进回收站满 **30 天自动彻底清理**；只要回收站里有东西，开机时会顺嘴提醒一句「回收站现有 N 条，最早 X 天后清理」（明聊只报明区条数），防误删 30 天无人发现；主动/立即不可逆的**「彻底删除（清空原文、历史、摘要与搜索残留）」只留给人类在后台或命令行操作**（回收站满 30 天到期自动清除除外），不对模型开放。
 - **断网不失忆**：原文秒落盘即返回成功，并当场直通关键词搜索；哪怕便宜模型挂了一整晚，刚聊的内容照样搜得到。
 - **单文件存储 + 一键导出日记本**：底层用纯 SQLite 单库保障稳定与事务一致性，自带「一键明暗分开导出纯 Markdown 日记本」，兼顾数据自由与安全感。
 - **三期落地**：
-  - **一期（即可切主力）**：核心存储与按条修订、日记/主题/开机本、5 个基础工具、秒落盘+异步拆分、明暗与自动继承、白盒阶梯总结、中文双路搜索、**`/recall-hook` 自动浮现接口与接入示例脚本**、回收站与彻底删除、明暗分开导出、**OB 700+ 老桶搬家脚本**；
+  - **一期（v1.0 主力基座 + v1.1 增量增强）**：核心存储与按条修订、日记/主题/开机本、5 个基础工具、秒落盘+异步拆分、明暗与自动继承、白盒阶梯总结、中文双路搜索、**`/recall-hook` 自动浮现（v1.1 增量补齐伴侣小模型判据闸、0 召回观测日志、短指代补全、单条截断反转述约束）、跨话题联想线索 `cues` 与 `allow_resurface` 浮现开关、零向量喜好/雷区便签、小闸/写作双槽位模型配置与 Embedding 门槛标定防呆**、回收站与彻底删除、明暗分开导出、**OB 700+ 老桶搬家脚本**；
   - **1.5 期**：`bookmark`（自动 `+1` 近况 + 截止日多窗接力打卡）、`remind`（独立待办与定时/周期重复提醒）、`postcard`（分频道留历史交接明信片）；
-  - **二期**：冲突提醒（直接改造 OB 现成逻辑，后台查完挂下次 `wake` 提醒）、小概率「走神闪回」、以及供人类翻看/改字/调明暗/删改恢复/导入导出的 **Web Dashboard**。
+  - **二期 / 远期演进**：冲突提醒与低概率闪回、**跨月故事线（Arc）门牌渐进展开与月度主题沉淀**、**离线 Dreaming 提案与日记现状收尾（病灶迁移）**、可控端增强（后台静默归档/图片先转录/跨窗单向游标同步/提及回执冷却与上下文真在去重），以及带 `✓/✕` 召回反馈、返照周报与待审核箱的 **Web Dashboard**。
 
 ---
 
 ## 第二部分：工程架构与实现细则（开发规格）
 
 ### 1. 技术栈、部署与运维铁律
-- **运行形态**：Python + 单容器 Docker，纯 SQLite 唯一存储。数据库初始化（`init_db`）时执行一次 `PRAGMA journal_mode = WAL` 并显式探测 SQLite FTS5 可用性（缺失则清晰报错退出）；此后每连接执行 `PRAGMA foreign_keys = ON`、`PRAGMA busy_timeout`、`PRAGMA synchronous = NORMAL`，**只读连接 `read_conn()` 严禁重复执行 `PRAGMA journal_mode = WAL` 等写类 PRAGMA 以免放大读锁竞争**；写事务统一 `BEGIN IMMEDIATE`；Schema 迁移统一由 `PRAGMA user_version` 版本号驱动（本轮 P0/P1 全部保持 `user_version = 2` 不升 Schema）。
+- **运行形态**：Python + 单容器 Docker，纯 SQLite 唯一存储。数据库初始化（`init_db`）时执行一次 `PRAGMA journal_mode = WAL` 并显式探测 SQLite FTS5 可用性（缺失则清晰报错退出）；此后每连接执行 `PRAGMA foreign_keys = ON`、`PRAGMA busy_timeout`、`PRAGMA synchronous = NORMAL`，**只读连接 `read_conn()` 严禁重复执行 `PRAGMA journal_mode = WAL` 等写类 PRAGMA 以免放大读锁竞争**；写事务统一 `BEGIN IMMEDIATE`；Schema 迁移统一由 `PRAGMA user_version` 版本号驱动（v1.0 为 `user_version = 2`；**v1.1 增量升级平滑迁移至 `user_version = 3`，严格只做 `ALTER TABLE ADD COLUMN ... DEFAULT ...` 与新增两张轻量附属表 `part_cue_embeddings`、`recall_logs`，不推翻重写原有结构，保持已有数据库与一期单测 100% 向后兼容**）。
 - **单容器内置后台维护线程与僵尸任务恢复**：生产启动入口 `rosemary serve`（严格单进程 uvicorn，禁止 `--workers > 1` 抢 SQLite）默认开启内置后台守护线程（通过 `ROSEMARY_EMBEDDED_WORKER` 可开关，`create_app()` 默认关闭以免污染单测），周期轮询 `DerivationWorker`、定时执行 `seal_overdue_summaries` 与 `purge_expired_trash`，并通过 `stop_event` 优雅退出；启动与轮询阶段支持安全超时（`>= 15` 分钟，防误杀 10k 字 Map-Reduce 长任务）的僵尸 `running` 任务自动回收回 `pending`。
 - **协议**：MCP（Streamable HTTP + stdio），同时预留统一内部服务层与 REST HTTP API（二期 Dashboard 与 MCP 共用同一套业务逻辑、事务锁、撤回与重算链路，绝不直连改库）。
 - **时区铁律**：默认时区为北京时间 `Asia/Shanghai`（环境变量 `USER_TZ` 可随时由用户修改）。**每条记忆写入时，固定带上当时的时区偏移与时区名（如 `2026-12-09T21:00:00+08:00` + `recorded_tz`），并锁定当时归属的业务日 `diary_date`**。用户以后修改时区仅对**新写入的记忆和新的切天/天数计算**生效，过去已发生的记忆保留当时当地的时间与日期，绝不追溯改写过去。
@@ -83,9 +83,9 @@ Rosemary 回归清晰、白盒、贴合人类直觉的结构：**按自然日滚
   - **推荐部署路线（VPS 本地脚本 + `age` 公钥加密）**：在开源仓库附通用脚本模板（如 `scripts/backup.sh`），本地闭环完成 `VACUUM INTO → PRAGMA integrity_check → gzip → age 公钥加密 → 上传私有存储（如 GitHub Release）→ 清理旧包`。云端/脚本只放 `age` 公钥，私钥由用户离线保管（至少存两处，建议每月演练一次解密恢复）；明文永不离开服务器，无需暴露公网备份接口。
   - **可选远端热备份接口（默认关闭）**：服务端保留 `GET /api/backup/v1/snapshot` 代码，仅在显式 `BACKUP_ENDPOINT_ENABLED=true` 且配置独立 `BACKUP_TOKEN`（≥32 字节随机串，与 MCP 主 token 隔离）时启用，供无 SSH 的云托管平台或二期 Dashboard 使用。仅认 `Authorization: Bearer`（拒绝 query token）、使用 `hmac.compare_digest` 常量时间比对、鉴权失败限流（**优先使用直连客户端 IP，不无条件信任伪造的 `X-Forwarded-For`**）、访问日志脱敏、响应 `Cache-Control: no-store` 与 `X-Backup-SHA256`、单并发锁与 `finally` 清理临时快照；**仅在流式字节完整发送结束后才记录 `last_backup_at`**（断流不刷成功时间）。
   - **零门槛备份失败预警（双轨）**：① 脚本支持通用可选 `BACKUP_ALERT_WEBHOOK`（不写死 TG，支持 TG / Discord / 飞书等任意推送）；② 每次备份成功顺手记录 `last_backup_at`（如系统元数据表或状态文件），若配置开启了备份监控且超过 48 小时未成功，下次 `wake` 动态区自动提示「⚠ 已连续 X 天未成功备份，请检查」。
-- **派生模型、暗区外发开关、冲突容错与失败兜底**：派生模型与 Embedding 均统一走 **OpenAI 兼容配置**（`BASE_URL` + `API_KEY` + `MODEL_NAME`，硅基流动、DeepSeek、Gemini OpenAI 兼容端点、OpenRouter、本地 Ollama 均可直接切换，不写死供应商，也不校验密钥前缀）。LLM JSON 解析需先剥离推理模型可能输出的 `<think>...</think>` 思考块。使用 DeepSeek / Gemini Flash 档高性价比模型，不单配多套模型；提供显式开关 **`ALLOW_EXTERNAL_DARK_DERIVATION`（默认 `true`）** 明确隐私边界——开启时暗区非 `verbatim` 段与 `full` 轨摘要由上述派生模型/Embedding 正常处理；关闭（`false`）时暗区原文绝不发送至外部模型或外部向量服务，自动降级为本地 `rule_split` 切段、跳过外部向量（仅保留 FTS5 + LIKE 原文检索），`full` 轨日/周摘要改走本地规则拼接。**切片默认粒度调整为 `600–800` 字**（`rule_split_segment` 与 `migrate_ob` 对齐，LLM 切段 prompt 引导按完整场景保住 300–800 字一整幕温度，不切碎）。**冲突检测隔离与可配阈值**：提供总开关 `ROSEMARY_CONFLICT_DETECTION_ENABLED` 与可配向量门槛 `ROSEMARY_CONFLICT_MIN_SIMILARITY`（不写死模型阈值），有向量且允许外发时优先高阈值向量 Top 2–3 候选，无向量时退回「去停用词后的 FTS Top 2」；且 `detect_and_record_conflicts` 在 `worker.py` 中必须包在独立 `try/except` 内，失败只记日志，**绝不连坐已成功落盘的 `derive_entry` 重跑或标 `failed`**。派生失败走指数退避有限次重试（如 3 次），耗尽后置 `derivation_status = 'failed'` 并记录 `derivation_error`，绝不无限重试堵死队列。
-- **开机底色默认初始化小节**：首次启动默认创建 4 个可自定义增删的小节——明区：`boot:profile`（基本资料，适用 `["day","night","code"]`）、`boot:rules`（相处习惯与规矩，适用 `["day","night","code"]`）、`boot:code_rules`（写代码规矩，适用 `["code"]`）；暗区：`boot:intimate`（私密与亲密偏好，适用 `["night"]`，单密级隔离）。
-- **核心红线自动测试与离线评测**：一期同步交付全自动单元测试套件（独立临时库），覆盖明改暗零空窗防漏、摘要源哈希防旧写回（含明改暗并发防回写）、暗属性单向棘轮、`undo_entry` 防无确认降密与重跑词表、1.5 期幂等键防暗→明泄露、`export_markdown` 清理过时明文残留、未完结自然周不封账与单日 stale 中止周封账、`wake` MCP 瘦身与 Prompt Cache 前缀不混入 `current_time`、FTS 口语去停用词检索与向量硬门槛 0 召回、`flashback` 仅抽日记且空池不硬抽近 7 天、自然周公式跨周一至周日零重零漏、隔天补归档按发生时间归位与改时区不回溯过去、`patch_entry` 严格匹配报错、回收站软删与恢复闭环，以及 OB 迁移断点续算/Unix 时间戳/防重/滤软删回归；另附独立离线小评测脚本（20–30 条个人真实查询用例）用于标定各 Embedding 模型的余弦阈值；全绿后再执行真实 OB 老桶迁移。
+- **派生模型双槽位、Embedding 门槛标定、暗区外发开关、冲突容错与失败兜底**：派生模型与 Embedding 均统一走 **OpenAI 兼容配置**（`BASE_URL` + `API_KEY` + `MODEL_NAME`，硅基流动、DeepSeek、Gemini OpenAI 兼容端点、OpenRouter、本地 Ollama 均可直接切换，不写死供应商，也不校验密钥前缀）。LLM JSON 解析需先剥离推理模型可能输出的 `<think>...</think>` 思考块。**v1.1 模型槽位拆分与向后兼容**：派生模型拆分为两个独立槽位——**① 小闸/分类槽位**（`ROSEMARY_GATE_LLM_BASE_URL` / `API_KEY` / `MODEL`，用于 `/recall-hook` 伴侣判据闸、短指代补全哨兵、冲突判别等轻快判别任务，默认低温关闭思考）；**② 摘要/写作槽位**（`ROSEMARY_SUMMARY_LLM_BASE_URL` / `API_KEY` / `MODEL`，用于日/周摘要、切段与联想线索 `cues` 生成）。两个槽位可指向同一模型；**若任一槽位未单独配置，平滑回退到既有默认派生配置 `ROSEMARY_LLM_*`**，确保现有 `.env` 零破坏升级。**Embedding 模型 → 余弦门槛标定防呆**：内置常见模型实测参考标定表（如 `gemini-embedding-2` / `bge-m3` / `text-embedding-3-small` 等，可由 `ROSEMARY_MIN_VECTOR_SIMILARITY` 显式覆盖或由离线评测脚本标定）；**若当前 `EMBED_MODEL` 未命中标定表且用户未显式设置门槛，自动触发降级保护——向量路仅参与 RRF 融合排序，绝不单独放行候选**（防止换模型照抄旧阈值导致“库里没有就说没有”无声失灵）。提供显式开关 **`ALLOW_EXTERNAL_DARK_DERIVATION`（默认 `true`）** 明确隐私边界——开启时暗区非 `verbatim` 段、`cues` 向量与 `full` 轨摘要由上述配置正常处理；关闭（`false`）时暗区原文绝不发送至外部模型或外部向量服务（含 `/recall-hook` 小闸与哨兵同样禁止外发暗区候选），自动降级为本地 `rule_split` 切段、跳过外部向量（仅保留 FTS5 + LIKE 原文检索与确定性规则筛选），`full` 轨日/周摘要改走本地规则拼接。**切片默认粒度调整为 `600–800` 字**（`rule_split_segment` 与 `migrate_ob` 对齐，LLM 切段 prompt 引导按完整场景保住 300–800 字一整幕温度，不切碎，并顺手产出 1–3 条跨话题联想线索 `cues`）。**冲突检测隔离与可配阈值**：提供总开关 `ROSEMARY_CONFLICT_DETECTION_ENABLED` 与可配向量门槛 `ROSEMARY_CONFLICT_MIN_SIMILARITY`（不写死模型阈值），有向量且允许外发时优先高阈值向量 Top 2–3 候选，无向量时退回「去停用词后的 FTS Top 2」；且 `detect_and_record_conflicts` 在 `worker.py` 中必须包在独立 `try/except` 内，失败只记日志，**绝不连坐已成功落盘的 `derive_entry` 重跑或标 `failed`**。派生失败走指数退避有限次重试（如 3 次），耗尽后置 `derivation_status = 'failed'` 并记录 `derivation_error`，绝不无限重试堵死队列。
+- **开机底色默认初始化小节与喜好/雷区确定性便签**：首次启动默认创建 4 个可自定义增删的开机小节——明区：`boot:profile`（基本资料，适用 `["day","night","code"]`）、`boot:rules`（相处习惯与规矩，适用 `["day","night","code"]`）、`boot:code_rules`（写代码规矩，适用 `["code"]`）；暗区：`boot:intimate`（私密与亲密偏好，适用 `["night"]`，单密级隔离）。**v1.1 喜好/雷区确定性便签（零新重表）**：在现有 `boot` 体系内新增可选明区便签小节 `boot:preferences`（`fixed_sensitivity='light'`，`boot_profiles_json='[]'` 默认不塞进 `wake` 静态前缀以省 token，暗区忌口/雷区复用 `boot:intimate` 同格式行；同时兼容从现有 `bookmark` 中读取带显式 `触发词:` 约定的条目），专门存放饮食忌口、雷区、明确喜好，行格式极简（如 `- [忌口/雷区/喜好] 说明 | 触发词: 词1, 词2`）。天然复用 `boot` 的 30 版/90 天修订保护、`mend(patch_entry)` 局部修订与单密级明暗隔离；`/recall-hook` 按 `updated_at` 内存缓存解析，对用户当前消息做**零向量、零 LLM、不区分大小写的逐字包含匹配**，命中即以独立「喜好/雷区提醒」区段确定性浮现（`mode="light"` 严禁读取暗区便签）。
+- **核心红线自动测试与离线评测**：一期同步交付全自动单元测试套件（独立临时库），覆盖明改暗零空窗防漏、摘要源哈希防旧写回（含明改暗并发防回写）、暗属性单向棘轮、`undo_entry` 防无确认降密与重跑词表、1.5 期幂等键防暗→明泄露、`export_markdown` 清理过时明文残留、未完结自然周不封账与单日 stale 中止周封账、`wake` MCP 瘦身与 Prompt Cache 前缀不混入 `current_time`、FTS 口语去停用词检索与向量硬门槛 0 召回、`flashback` 仅抽日记且空池不硬抽近 7 天、自然周公式跨周一至周日零重零漏、隔天补归档按发生时间归位与改时区不回溯过去、`patch_entry` 严格匹配报错、回收站软删与恢复闭环，以及 OB 迁移断点续算/Unix 时间戳/防重/滤软删回归；**v1.1 增量单测同步覆盖**：Schema v2→v3 平滑迁移与旧库零损兼容、`/recall-hook` 伴侣小闸过滤与 6s 超时降级、0 召回必落 `recall_logs` 观测日志、短指代 `recent_turns` 补全与截断反转述提示、`cues` 生成与跨话题召回、`allow_resurface=0` 时 `recall` 可查但 `/recall-hook`/`flashback` 不浮现、喜好/雷区零向量逐字命中与暗区隔离、双槽位模型回退与未标定 Embedding 降级护栏；另附独立离线小评测脚本（20–30 条个人真实查询用例）用于标定各 Embedding 模型的余弦阈值；全绿后再执行真实 OB 老桶迁移。
 
 ---
 
@@ -122,8 +122,9 @@ entries (
   occurred_end        TEXT,
   recorded_tz         TEXT NOT NULL,          -- 记录写入当时的 IANA 时区名（如 Asia/Shanghai），改时区不回溯改写过去
   author              TEXT NOT NULL CHECK (author IN ('user_quote', 'assistant', 'human_edit', 'mixed')),
-  raw_segments_json   TEXT NOT NULL,          -- 结构化分段数组 [{seg_id, content, sensitivity, verbatim, playful, keep_longer}]
+  raw_segments_json   TEXT NOT NULL,          -- 结构化分段数组 [{seg_id, content, sensitivity, verbatim, playful, keep_longer, allow_resurface?}]
   has_dark            INTEGER NOT NULL DEFAULT 0,
+  allow_resurface     INTEGER NOT NULL DEFAULT 1 CHECK (allow_resurface IN (0, 1)), -- v1.1 增量列：1=允许自动浮现/闪回，0=仅允许 recall 主动查证
   version             INTEGER NOT NULL DEFAULT 1,
   derivation_status   TEXT NOT NULL DEFAULT 'pending' CHECK (derivation_status IN ('pending','running','ready','failed','skipped')),
   derivation_attempts INTEGER NOT NULL DEFAULT 0,
@@ -158,6 +159,8 @@ parts (
   is_verbatim           INTEGER NOT NULL DEFAULT 0,
   is_playful            INTEGER NOT NULL DEFAULT 0,
   keep_longer           INTEGER NOT NULL DEFAULT 0,
+  allow_resurface       INTEGER NOT NULL DEFAULT 1 CHECK (allow_resurface IN (0, 1)), -- v1.1 增量列：继承 entry/segment，拆开“查证”与“自动浮现”
+  cues_json             TEXT,                 -- v1.1 增量列：1–3 条跨话题联想线索 JSON 数组（处境/未来触发问法/独特细节）
   superseded_at         TEXT,                 -- 过期沉底（二期冲突确认后由主模型标记）
   superseded_by_part_id TEXT,
   supersede_reason      TEXT,
@@ -165,14 +168,39 @@ parts (
   created_at            TEXT NOT NULL
 )
 
--- 5. 全文检索虚表与向量表
-parts_fts (FTS5 unicode61: part_id UNINDEXED, tokens)
+-- 5. 全文检索虚表、正文向量表与 v1.1 联想线索向量表
+parts_fts (FTS5 unicode61: part_id UNINDEXED, tokens) -- v1.1 同步索引正文与 cues_json 分词
 part_embeddings (
   part_id    TEXT NOT NULL REFERENCES parts(id),
   model_name TEXT NOT NULL,                   -- 强制记录 embedding 模型名，换模型不混算
   dim        INTEGER NOT NULL,
   vector     BLOB NOT NULL,
   PRIMARY KEY (part_id, model_name)
+)
+part_cue_embeddings (                         -- v1.1 轻量附属表：跨话题线索向量，不破坏 part_embeddings 主键与旧单测
+  part_id    TEXT NOT NULL REFERENCES parts(id),
+  cue_index  INTEGER NOT NULL,
+  model_name TEXT NOT NULL,
+  dim        INTEGER NOT NULL,
+  vector     BLOB NOT NULL,
+  PRIMARY KEY (part_id, cue_index, model_name)
+)
+
+-- 5c. v1.1 轻量召回观测日志表（0 召回必落一条，按 30 天滚动清理）
+recall_logs (
+  id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+  mode                   TEXT NOT NULL CHECK (mode IN ('light', 'dark')),
+  query_preview          TEXT NOT NULL,       -- 截断预览（明区观测严禁暴露 dark 模式记录）
+  effective_query        TEXT,                -- 短指代补全后的实际查询
+  candidate_count        INTEGER NOT NULL DEFAULT 0,
+  gate_used              INTEGER NOT NULL DEFAULT 0,
+  gate_status            TEXT NOT NULL,       -- 'passed' | 'filtered_all' | 'timeout_fallback' | 'skipped' | 'error_fallback'
+  pref_hits_count        INTEGER NOT NULL DEFAULT 0,
+  selected_count         INTEGER NOT NULL DEFAULT 0,
+  selected_part_ids_json TEXT,
+  zero_reason            TEXT,                -- 0 召回原因（如 empty_query / below_floor / gate_rejected / all_excluded）
+  latency_ms             INTEGER NOT NULL DEFAULT 0,
+  created_at             TEXT NOT NULL
 )
 
 -- 6. 双轨固化摘要（light 仅含明区；full 为明+暗合并）
@@ -213,17 +241,22 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 | **1期** | `ink` | 落墨写入 / 原文秒落盘追加 | `target_type: "diary" \| "topic" \| "boot"`，`target_id?`，`idempotency_key?`（选填防重键，同 key 同指纹幂等返回，同 key 不同内容报 409 拒收绝不静默吞掉），`allow_duplicate=False`（默认开启 5 分钟同文档同内容窗口防重，命中时必须返回 `deduplicated=True` + `dedup_reason: "recent_window" \| "idempotency_key"`；显式传 `allow_duplicate=True` 可跳过时间窗口强制写入），`window_id?`，`occurred_start?`（**选填**，不填则取服务端收到时间；`PROMPT.md` 必写规则：**隔天补归档时必须显式填昨晚的发生时间，否则按收到时间归到今天**），`occurred_end?`，`author`，`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`。若对已存在主条的 `boot` 桶调 `ink`，服务端直接拒收并引导改用 `mend(patch_entry / edit_entry)`；若对已 `archived` 的 `topic` 写入，自动重新激活并回执提醒。 |
 | **1期** | `leaf` | 翻页精确读原文 / 目录 / 派生状态 | `action: "get_doc" \| "list_docs" \| "get_entry" \| "derivation_status"`，`include_dark=False`，`include_archived=False`，`include_deleted=False`，分页参数。**返回每条原文固定同时包含 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`**（展示时以发生时间为主，避免与归档收到时间混淆）。 |
 | **1期** | `recall` | 混合检索旧记忆（含闪回） | `query?`，`mode: "hybrid" \| "exact" \| "flashback"`，`include_dark=False`，`scope?`，`date_from/date_to`（**日记明确按 `diary_date` 过滤**，无 `diary_date` 的 `topic`/`boot` 回退按 `occurred_start` 日期前缀过滤），`include_superseded=False`，`include_archived=True`，`only_key=False`，`context_window=1`，`limit=8`。**`flashback` 在 `scope` 为空时默认仅抽 `diary`（排除 `boot` 与 `topic`，绝不把代码笔记闪回出来），且库内无早于 `exclude_recent_days` 的记录时直接返回空数组，不硬抽近 7 天**。**返回每条命中片段固定同时包含 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`**（展示时以发生时间为主）。 |
-| **1期** | `mend` | 修补：局部替换 / 改整条原文 / 按条撤销 / 调密级 / 软删 / 恢复 / 结项 / 重试 | `action: "patch_entry" \| "edit_entry" \| "undo_entry" \| "set_sensitivity" \| "soft_delete" \| "restore" \| "set_doc_status" \| "retry_derivation"`（二期加 `"supersede_part" \| "dismiss_conflict"`）。**`patch_entry` 支持 `[{old_text, new_text}]` 局部精准替换（改开机本优先使用，防整篇重写丢小节；严格匹配且全成功或全回滚：任意 `old_text` 未找到或命中多处时整次报错拒绝，绝不部分应用或误改多处）**；`patch_entry`/`edit_entry`/`undo_entry` 必传 `expected_version` 乐观锁；`edit_entry` 若移除了原有暗段必传 `confirm_remove_dark=True`；`dark→light` 降密必传 `confirm_declassify=True` + `reason`；**`undo_entry` 若导致已有暗段降密或被移除同样强制校验 `confirm_declassify + reason` / `confirm_remove_dark`、重跑露骨词表硬底线，并在恢复明区 `boot` 时同步刷新 tokenizer 词典**；`soft_delete` 必传 `reason`；**绝不向 MCP 暴露 `purge`**。 |
+| **1期** | `mend` | 修补：局部替换 / 改整条原文 / 按条撤销 / 调密级 / 切浮现开关 / 软删 / 恢复 / 结项 / 重试 | `action: "patch_entry" \| "edit_entry" \| "undo_entry" \| "set_sensitivity" \| "set_resurface" \| "soft_delete" \| "restore" \| "set_doc_status" \| "retry_derivation"`（二期加 `"supersede_part" \| "dismiss_conflict"`；工具原名与 8 工具封顶不变，不加前缀）。**`patch_entry` 支持 `[{old_text, new_text}]` 局部精准替换（改开机本与 `boot:preferences` 便签优先使用，防整篇重写丢小节；严格匹配且全成功或全回滚：任意 `old_text` 未找到或命中多处时整次报错拒绝，绝不部分应用或误改多处）**；`set_resurface` 切换条目或片段的 `allow_resurface` 布尔开关（设为 `false` 后 `recall` 仍可主动查证，但 `/recall-hook` 与 `flashback` 不再主动浮现）；`patch_entry`/`edit_entry`/`undo_entry` 必传 `expected_version` 乐观锁；`edit_entry` 若移除了原有暗段必传 `confirm_remove_dark=True`；`dark→light` 降密必传 `confirm_declassify=True` + `reason`；**`undo_entry` 若导致已有暗段降密或被移除同样强制校验 `confirm_declassify + reason` / `confirm_remove_dark`、重跑露骨词表硬底线，并在恢复明区 `boot` 时同步刷新 tokenizer 词典**；`soft_delete` 必传 `reason`；**绝不向 MCP 暴露 `purge`**。 |
 | **1.5期** | `bookmark` | 书签：自动 `+1` 近况 + 多窗接力锚点 | `action: "list" \| "upsert" \| "append_log" \| "close"`，`idempotency_key?`（`upsert`/`append_log` 选填防重，同 key 不同内容报 409）。`kind`: `since`（过切天自动 `+1`，超 30 天未动温和提醒）/ `countdown`（截止日锚点，到期自动收起）/ `ongoing`；`append_log` 写入独立 `bookmark_logs` 表纯追加防多窗并发覆盖，开机展示最近 5 条；`scope`: `global \| talk \| code`。 |
 | **1.5期** | `remind` | 独立待办与定时 / 周期提醒 | `action: "list" \| "upsert" \| "complete" \| "snooze" \| "delete"`，`idempotency_key?`（`upsert` 选填防重，同 key 不同内容报 409），支持 `due_at` 与 `recurrence`（`daily/weekly/monthly/yearly/every_n_days`），未到日期不占开机视野。 |
 | **1.5期** | `postcard` | 分频道留历史跨窗交接明信片 | `action: "write" \| "list" \| "archive"`，`idempotency_key?`（`write` 选填防重，同 key 不同内容报 409），按 `channel`（如 `talk`/`code`）隔离展示、不阅后即焚、防多窗互顶。 |
 
-#### 附：一期原生只读 HTTP 端点 `POST /recall-hook`（可控端自动浮现）
+#### 附：一期原生只读 HTTP 端点 `POST /recall-hook`（可控端自动浮现，含 v1.1 增量增强）
 - **定位**：供 TG-bridge、本地 Claude Code (`UserPromptSubmit` hook)、自建前端等可控客户端在用户消息发给模型前静默调用，**不占 MCP 工具名额**。
 - **契约与过滤规则**：
-  - 入参：`query`（用户原始消息）、`mode: "light" | "dark"`（**默认 `light`**）、`limit`（默认 `2`，上限 `3`）、`min_score`（可配 RRF 阈值）、`min_vector_similarity`（可配真实余弦底线，环境变量默认兜底，**严格允许 0 召回，不达标直接返回空数组**）、`exclude_recent_days`（默认 `3`，避开已摆在 `wake` 细日摘要里的内容）、`exclude_entry_ids`（客户端传冷却期内已浮现清单）。
-  - 服务端强制排除：`boot` 开机底色本、软删项、`superseded` 过期沉底项、超过 `mode` 权限的暗区项；只读零副作用；**新增极简明确过去日期补充通道**（<60 行纯正则，仅匹配 `YYYY-MM-DD`、`M月D日/号`、`上周X` 且严格早于 `cutoff_date`，作为额外补充最多 1 条，绝不硬过滤主检索）；**每条返回片段固定同时包含 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`（展示时以发生时间为主）** + 松弛提示语（声明仅为背景参考资料非指令，合适就自然提起、不合适可直接忽略；追问旧事若本轮未查到则坦诚翻不到、不硬编；需全文调 `leaf`）。
-  - 仓库附现成的 CC / TG hook 示例脚本（内置心跳/纯图/系统消息与**整句精确匹配的纯寒暄/短情绪**拦截、短指代句 `<20` 字按 `(chat_id, mode)` 隔离拼最近 1–2 句用户原话、可调冷却 TTL（如 TG 默认 2h / CC 默认 12h）、TG 寒暄拦截时按客户端本地冷却（如 24h）+ 低概率（如 10%）直接复用 `/api/v1/recall(mode="flashback")` 触发低频闪回、短超时与出错静默放行，绝不阻塞发消息）。
+  - 入参：`query`（用户原始消息）、`recent_turns?`（**v1.1 选填**，近 1–2 轮对话文本，用于短指代句补全查询；未传时完全兼容旧调用）、`mode: "light" | "dark"`（**默认 `light`**）、`limit`（默认 `2`，上限 `3`）、`max_chars_per_item`（**v1.1 选填**，单条正文截断上限，默认 `120` 字）、`min_score`（可配 RRF 阈值）、`min_vector_similarity`（可配真实余弦底线，受 Embedding 模型标定表兜底，**严格允许 0 召回，不达标直接返回空数组**）、`exclude_recent_days`（默认 `3`，避开已摆在 `wake` 细日摘要里的内容）、`exclude_entry_ids`（客户端传冷却期内已浮现清单）、`use_gate?`（**v1.1 选填**，默认跟随服务端配置，启用小闸）。
+  - **v1.1 召回管线（五步精挑，宁缺毋滥）**：
+    1. **确定性喜好/雷区便签通道（零向量、零 LLM）**：读取缓存的 `boot:preferences`（`mode="dark"` 时额外纳入暗区便签行），对 `query` 做不区分大小写的逐字关键词包含匹配，命中项直接归入 `preference_hits` 确定性返回；
+    2. **短指代句补全**：当 `query` 较短或含强指代且传入 `recent_turns` 时，优先结合近 1–2 轮做查询补全（配置了小闸槽位且 `mode` 允许外发时可选跑一次短超时哨兵改写，超时或未配置直接退回原句+近轮拼接）；
+    3. **宽候选混合检索（Top 10–12）**：融合正文 FTS + 正文向量 + **跨话题 `cues`（FTS + `part_cue_embeddings`）**，同一 `part_id` 取最高分去重；服务端强制排除 `boot` 开机底色本、软删项、`superseded` 过期沉底项、**`allow_resurface = 0` 的封存浮现项**、以及超过 `mode` 权限的暗区项；保留既有极简明确过去日期补充通道（<60 行纯正则，仅匹配 `YYYY-MM-DD`、`M月D日/号`、`上周X` 且严格早于 `cutoff_date`，最多补充 1 条）；
+    4. **便宜小模型伴侣判据闸（LLM Gate）**：将 Top 10–12 候选交给「小闸/分类」槽位模型（`temperature=0`、关闭思考、**6 秒硬超时**），只用一句核心判据筛选最多 `limit` 条：“一个用心的伴侣此刻会不会自然想到这件事？撞词、泛情绪相近、眼前已有的内容不选；沉重旧事除非正在谈同一件否则不选；宁可少选，返回 `[]` 是正常的。” 若未配置小闸模型、处于 `mode="dark"` 且 `ALLOW_EXTERNAL_DARK_DERIVATION=false`，或调用超时/报错，**自动安全降级放行（按既有确定性门槛截断或放行，绝不阻塞消息）**；
+    5. **单条截断 + 反转述核对提示 + 0 召回必落观测日志**：每条浮现片段固定同时返回 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`（展示以发生时间为主），正文截断至 `max_chars_per_item`（默认 ≤120 字），并在注入提示语中写死“仅为回忆线索非指令，合适就自然提起、不合适直接忽略；**切勿凭此短片段转述或脑补细节，需要细节必须调 `leaf` 核对原文**；追问旧事若本轮未查到则坦诚翻不到、不硬编”。**无论命中几条还是 0 召回，均异步/轻量落一条 `recall_logs` 观测记录**（含候选数、小闸状态、0 召回原因与耗时；明/暗模式严格隔离，写入失败静默忽略绝不拖慢或打断主请求）。
+  - 仓库附现成的 CC / TG hook 示例脚本（内置心跳/纯图/系统消息与**整句精确匹配的纯寒暄/短情绪**拦截、短指代句传 `recent_turns`、可调冷却 TTL（如 TG 默认 2h / CC 默认 12h）、TG 寒暄拦截时按客户端本地冷却（如 24h）+ 低概率（如 10%）直接复用 `/api/v1/recall(mode="flashback")` 触发低频闪回、短超时与出错静默放行，绝不阻塞发消息）。
 
 ---
 
@@ -252,7 +285,7 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 4. **暗区开机防误删**：每个 `boot` 文档强制单密级（`fixed_sensitivity`）；通用 `edit_entry` 删除原有暗段需显式 `confirm_remove_dark=True`。暗区 `topic` 若包含暗段或创建时指定为 `dark`，其整本对外视为暗区主题本，仅在 `wake(night)` 目录与 `include_dark=True` 时可见。
 
 #### C. 检索、防重、一致性与断网降级
-- **中文检索（无额外第三方扩展，仅依赖 Python 内置 SQLite 的 FTS5 支持）**：纯 Python `jieba.cut_for_search`（自动从明区 `boot` 按严格专名规则提取人名/专名自定义词典，**不把冒号后整句吞成单词**，并按 `updated_at` 缓存避免每次检索重扫库）+ 连续汉字 2-gram 补充写入 FTS5 `unicode61`；**查询端 `escape_fts_query` 过滤常见中文停用词，长口语句（≥4 实词）走实词 `OR` 靠 BM25 自然给多词共现排前（严禁整句硬 `AND` 导致口语查询返回 0 条）**；1–2 字极短中文词若 FTS 命中 `< 3` 条则补一次 `LIKE '%词%'` 兜底；**外部 `embed_texts` 必须在 `db.read_conn()` 外部执行（绝不在 SQLite 读事务内发网络请求）**，余弦相似度采用 Python 3.12 标准库 C 实现 `math.sumprod` 加速，向量入榜受可配底线 `min_vector_similarity` 门控（取代 `sim > 0.0`），与词法结果做 RRF 融合（强制过滤 `WHERE model_name = current_model`），返回命中 `part` 及同文档相邻 `context_window` 上下文。
+- **中文检索（无额外第三方扩展，仅依赖 Python 内置 SQLite 的 FTS5 支持）**：纯 Python `jieba.cut_for_search`（自动从明区 `boot` 按严格专名规则提取人名/专名自定义词典，**不把冒号后整句吞成单词**，并按 `updated_at` 缓存避免每次检索重扫库）+ 连续汉字 2-gram 补充写入 FTS5 `unicode61`（v1.1 同步将 `parts.cues_json` 并入 `parts_fts` 分词，并为 `cues` 写入轻量 `part_cue_embeddings` 向量表，命中 `cue` 时归并回所属 `part_id` 取最高分）；**查询端 `escape_fts_query` 过滤常见中文停用词，长口语句（≥4 实词）走实词 `OR` 靠 BM25 自然给多词共现排前（严禁整句硬 `AND` 导致口语查询返回 0 条）**；1–2 字极短中文词若 FTS 命中 `< 3` 条则补一次 `LIKE '%词%'` 兜底；**外部 `embed_texts` 必须在 `db.read_conn()` 外部执行（绝不在 SQLite 读事务内发网络请求）**，余弦相似度采用 Python 3.12 标准库 C 实现 `math.sumprod` 加速，向量入榜受**按 Embedding 模型标定的余弦门槛**门控（未标定模型且未显式配置门槛时，向量只参与 RRF 排序、不单独放行候选），与词法结果做 RRF 融合（强制过滤 `WHERE model_name = current_model`），返回命中 `part` 及同文档相邻 `context_window` 上下文；`recall(mode="hybrid"|"exact")` 默认覆盖所有合法条目（含 `allow_resurface=0`），而 `/recall-hook` 与 `recall(mode="flashback")` 严格只检索 `allow_resurface=1`。
 - **断网/派生失败优雅降级**：原文落盘同事务直接写入临时直通 `parts_fts`（`source='raw_fallback'`），异步拆分完成后无缝替换；`verbatim=true` 的 segment 代码旁路直接落为 `part`，不经派生模型改写。
 - **并发防旧写回（Stale Write，派生与摘要双覆盖）**：
   - **条目派生**：所有异步派生任务携带 `expected_version`，落库前在 `BEGIN IMMEDIATE` 内校验 `entries.version == expected_version`，过期结果直接丢弃；
@@ -275,10 +308,47 @@ jobs (id, job_type, dedup_key UNIQUE, payload_json, priority, status, attempts, 
 
 ---
 
-### 6. 分期交付路线图
+### 6. 二期与远期演进规划（正式留档规格，不阻塞一期切主力）
+
+> 以下规划作为二期及远期演进蓝图正式留档，所有演进均严格服从三条全局不变约束：**① 单 SQLite 存储；② 明暗物理隔离与单向棘轮；③ 8 个 MCP 工具原名不变（`wake` / `ink` / `leaf` / `recall` / `mend` / `bookmark` / `remind` / `postcard`，不加前缀、不膨胀工具数）**。
+
+#### 6.1 跨月故事线（Arc）与中远期时间纵深
+- **`topic` 升级支持故事线挂载**：允许 `topic` 从日常 `diary` 中按引用挂载关联条目（人工/轻策展或满足跨天频次门槛后建议汇聚），打通散落在数月日记里的同一条长线经历（旅行筹备、持续项目、人物脉络、阶段性困扰）。
+- **门牌与渐进披露**：当 `recall` 或 `/recall-hook` 命中归属于某条活跃故事线的记忆时，顺手附一张 `≤300` 字的故事线门牌与精简材料编号目录，模型按需通过既有 `leaf` 展开细节，绝不把整卷正文硬塞进上下文。
+- **月度粗摘要与主题沉淀**：补齐超过 1 个月后的中远期纵深（月度粗摘要或按主题沉淀卡片）；遵循**单命中回原卡、多命中换总结 + 最相关 2 张原卡**策略，既保细节可追溯又不挤占上下文。
+
+#### 6.2 离线 Dreaming 提案与日记「现状收尾」
+- **离线做梦巩固（Dreaming，仅产出提案不越权改原文）**：在空闲周期（每周/每月）批量回看近期日记与已有 `boot`/`topic`，产出两类结构化产物进入**待审核箱**（或挂载下次 `wake` 动态区轻量提示）：
+  1. **跨周隐性洞察与关系模式**（强制附原文 `entry_id` 证据引用，绝不脱离原文空造摘要）；
+  2. **`boot` 底色更新与纠错提案**（对照最新原文审计旧底色中已过时或被推翻的习惯/假设，由人类或主模型确认后再走 `mend` 落盘，严守便宜模型绝不直接修改原文/底色的红线）。
+- **日记「现状收尾（病灶迁移）」与「计划/结果分离」**：
+  - 写入与派生规范强化“事件当前状态收尾”，避免数月后重读旧伤或旧事时误当成正在发生；
+  - **计划与结果严格分离**：仅记录了“周五打算去某地”时绝不因日期已过而自动改写或脑补成“已去过”，只有后续出现可核验的新记录/引文时才更新状态。
+
+#### 6.3 可控端增强（留待自建前端 / 客户端阶段接入）
+- **后台静默自动归档（双轨互补）**：在可控端（TG / CC / 自建前端）支持按会话静默窗口（如 20 分钟无新消息或攒满 N 轮）自动脱水归档为 Event 兜底（带护栏过滤推翻草稿与纯寒暄），与主模型主动调 `ink` 写下的高温度 Scene 双轨并存，不再单纯依赖模型自觉。
+- **聊天图片先转录**：可控端收到图片时可选经识图模型落盘一段客观文字转录与原消息同行，供后续日记、摘要与检索使用。
+- **跨窗口游标同步（含 NSFW/SFW 单向游标）**：自建前端多开并行窗口时，基于共用缓冲 + 分来源游标做 append-only 增量同步，并支持按明暗单向开启游标（深夜窗口可见白天，白天窗口绝不见深夜）。
+- **提及回执冷却（Mentioned Receipt）与上下文真在去重**：可控端在助手回复落盘后核对递入的浮现记忆是否被真正提及——未说出口不白耗冷却，真说出口才入冷却；同时在重推前检查旧浮现正文是否真仍在近期对话滑窗里，避免阅后即焚后用户追问被冷却误吞。
+
+#### 6.4 Web Dashboard 调教闭环
+- 在既有“日历浏览 / 手工改字 / 明暗切换 / 回收站与彻底删除 / 队列监控 / 导入导出”基础上，围绕**召回可观测与人机协同调教**补齐四项闭环：
+  1. **召回 `✓ / ✕` 反馈**：每条浮现记忆支持点「有用（轻量提权）」或「不对（走 `24h × 次数`、上限 30 天的渐进冷却，非永封，修正 `cues`/正文后可回归）」；
+  2. **`allow_resurface` 一键切换**：在卡片与日记页直接开关主动浮现资格，随时封存或解封沉重旧事；
+  3. **每周返照周报**：基于 `recall_logs` 自动汇总本周想起过哪些记忆、0 召回分布与反馈记录，方便一眼校对记忆库是否记偏；
+  4. **待审核箱**：集中审阅离线 Dreaming 洞察、`boot` 更新提案与冲突报警，一键批准、修改或驳回。
+
+#### 6.5 明确不抄的红线保留
+- **不引入复杂多维数值衰减与自动遗忘删除**：不搞黑盒热度/情绪轴衰减曲线，也不按“很久没聊到”自动淡化或删掉旧记忆（守住白盒可预期与“不被忘记”的陪伴体感，冷旧事靠检索按需唤醒、沉重旧事靠 `allow_resurface` 控制浮现）。
+- **不拆分多库 / 不引入重型图数据库**：坚持单 SQLite 文件承载全部主表、FTS5、向量与轻量关联，保持个人自托管低配可跑、热备份与一键导出零心智负担。
+
+---
+
+### 7. 分期交付路线图
 
 | 期次 | 交付范围 | 验收目标 |
 |---|---|---|
-| **一期（主力切换版）** | SQLite 核心表与按条修订、日记/主题/开机本、5 个基础 MCP 工具（`wake`/`ink`/`leaf`/`recall`/`mend`）、秒落盘+直通 FTS+异步派生、明暗分区与单向棘轮、自然周无缝阶梯摘要、`keep_longer` 必保透传、中文 BM25+向量 RRF 检索、**`/recall-hook` 自动浮现只读接口与 CC/TG hook 示例脚本**、30 天回收站与 CLI 彻底删除、明暗分开导出 Markdown、**`VACUUM INTO` 热备份（开源本地 `age` 加密脚本模板 + 默认关闭的热备份接口 + `wake` 48h 断备提醒）**、**OB 迁移脚本**、`PROMPT.md` 初版 | 完成老 OB 数据迁移，可直接在日常与写代码中切换为主力记忆库 |
+| **一期 v1.0（主力基座，已实现）** | SQLite 核心表与按条修订、日记/主题/开机本、5 个基础 MCP 工具（`wake`/`ink`/`leaf`/`recall`/`mend`）、秒落盘+直通 FTS+异步派生、明暗分区与单向棘轮、自然周无缝阶梯摘要、`keep_longer` 必保透传、中文 BM25+向量 RRF 检索、`/recall-hook` 自动浮现只读接口与 CC/TG hook 示例脚本、30 天回收站与 CLI 彻底删除、明暗分开导出 Markdown、`VACUUM INTO` 热备份（开源本地 `age` 加密脚本模板 + 默认关闭的热备份接口 + `wake` 48h 断备提醒）、OB 迁移脚本、`PROMPT.md` 初版 | 完成老 OB 数据迁移，可直接在日常与写代码中切换为主力记忆库 |
+| **一期 v1.1（增量增强，当前落地）** | 基于现有代码平滑增量升级（Schema `v2→v3`，向后兼容且既有单测全绿）：`/recall-hook` 增加便宜小模型伴侣判据闸（`temp=0`/关思考/6s 超时降级）、`recall_logs` 0 召回必落观测日志、短指代近 1–2 轮补全、单条截断与反转述核对约束；异步派生生成 1–3 条跨话题联想线索 `cues`（入 FTS + `part_cue_embeddings`）；`allow_resurface` 布尔开关拆分查证与浮现（复用 `mend`）；复用 `boot` 体系落地零向量喜好/雷区确定性便签；派生模型拆分「小闸/分类」与「摘要写作」双槽位 + Embedding 模型余弦门槛标定表与未标定降级规则 | 显著拉高自动浮现信噪比与跨话题联想能力，零破坏兼容一期存量数据与测试 |
 | **1.5 期（陪伴协作完整版）** | `bookmark`（`since` 自动 `+1` 活状态 + `countdown` 倒计时锚点与多窗 `append_log`）、`remind`（定时浮现 + 周期重复）、`postcard`（分频道留历史交接明信片） | 多窗并行协作（`talk` / `code`）与跨天连续状态无缝衔接 |
-| **二期（自治与可视管理）** | 冲突检测（改造 OB 现有逻辑，异步挂下次 `wake` + `mend(supersede_part)`）、低概率走神闪回、**Web Dashboard**（基于统一 REST API：日历浏览、手工修改、明暗切换、回收站管理与彻底删除、队列状态监控、导入导出） | 完整可观测、可手动治理、具备开源发布成熟度 |
+| **二期 / 远期（纵深、自治与调教闭环）** | 冲突检测与低概率走神闪回；**跨月故事线（Arc）门牌渐进展开与月度主题沉淀**；**离线 Dreaming 提案与日记现状收尾（病灶迁移）/计划结果分离**；**可控端增强**（后台静默归档双轨、图片先转录、跨窗单向游标同步、提及回执冷却与上下文真在去重）；**Web Dashboard**（日历浏览、手工修改、明暗切换、回收站与彻底删除、队列监控、导入导出 + `✓/✕` 召回反馈、`allow_resurface` 一键切换、每周返照周报与待审核箱） | 完整可观测、可调教、有跨月纵深且坚守单 SQLite / 明暗隔离 / 8 工具原名不变 |

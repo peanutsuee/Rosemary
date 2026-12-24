@@ -255,7 +255,7 @@ def test_reindex_embeddings_model_transition_live_bm25_fallback_and_cleanup(tmp_
     assert counts == {"model-a": 5, "model-b": 5}
 
     # Recall under model-b now hits vectors (even for semantic match "latte" -> "咖啡"/"星巴克")
-    vec_hit = svc.recall("latte", mode="hybrid", limit=5)
+    vec_hit = svc.recall("latte", mode="hybrid", limit=5, min_vector_similarity=0.45)
     assert vec_hit["used_vector"] is True
     assert vec_hit["degraded_to_bm25"] is False
     assert vec_hit["embed_model"] == "model-b"

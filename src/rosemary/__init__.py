@@ -18,7 +18,13 @@ from rosemary.backup import (
     create_hot_snapshot,
     verify_sqlite_integrity,
 )
-from rosemary.config import RosemaryConfig
+from rosemary.config import (
+    EMBEDDING_FLOOR_CALIBRATION,
+    LLMSlotConfig,
+    RosemaryConfig,
+    VectorFloorResolution,
+    lookup_calibrated_vector_floor,
+)
 from rosemary.conflicts import detect_and_record_conflicts
 from rosemary.db import CURRENT_SCHEMA_VERSION, DEFAULT_BOOT_DOCS, Database
 from rosemary.errors import (
@@ -45,6 +51,13 @@ from rosemary.migrate_ob import (
     run_ob_migration,
     split_ob_content_by_rules,
 )
+from rosemary.preferences import (
+    PreferenceNote,
+    clear_preference_notes_cache,
+    get_cached_preference_notes,
+    match_preference_notes,
+    parse_preference_lines,
+)
 from rosemary.providers import (
     EmbeddingProvider,
     LLMProvider,
@@ -52,8 +65,11 @@ from rosemary.providers import (
     OpenAICompatibleLLMProvider,
     RuleBasedLLMProvider,
     build_embed_provider,
+    build_gate_llm_provider,
     build_llm_provider,
+    build_summary_llm_provider,
     cosine_similarity,
+    normalize_cues,
     pack_vector,
     rule_split_segment,
     unpack_vector,
@@ -93,6 +109,18 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "RosemaryConfig",
+    "EMBEDDING_FLOOR_CALIBRATION",
+    "LLMSlotConfig",
+    "VectorFloorResolution",
+    "lookup_calibrated_vector_floor",
+    "PreferenceNote",
+    "clear_preference_notes_cache",
+    "get_cached_preference_notes",
+    "match_preference_notes",
+    "parse_preference_lines",
+    "build_gate_llm_provider",
+    "build_summary_llm_provider",
+    "normalize_cues",
     "Database",
     "CURRENT_SCHEMA_VERSION",
     "DEFAULT_BOOT_DOCS",

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from rosemary.errors import ValidationError
-from rosemary.providers import EmbeddingProvider, pack_vector
+from rosemary.providers import EmbeddingProvider, normalize_cues, pack_vector
 
 if TYPE_CHECKING:
     from rosemary.service import RosemaryService
@@ -40,7 +41,7 @@ def reindex_embeddings(
     with service.db.read_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT p.id AS part_id, p.content
+            SELECT p.id AS part_id, p.content, p.cues_json
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
             JOIN documents d ON d.id = p.doc_id
@@ -58,11 +59,28 @@ def reindex_embeddings(
         if isinstance(row["content"], str) and row["content"].strip()
     ]
 
+    cues_to_index: list[tuple[str, int, str]] = []
+    for row in rows:
+        raw_cues_json = row["cues_json"]
+        if not raw_cues_json:
+            continue
+        try:
+            parsed_cues = json.loads(raw_cues_json)
+        except (TypeError, ValueError):
+            continue
+        cleaned_cues = normalize_cues(parsed_cues)
+        part_id = str(row["part_id"])
+        for cue_idx, cue_text in enumerate(cleaned_cues):
+            cues_to_index.append((part_id, cue_idx, cue_text))
+
     total_parts = len(parts_to_index)
     indexed_parts = 0
+    indexed_cues = 0
     skipped_deleted_during_run = 0
     batch_count = 0
     vector_dim: int | None = None
+
+    active_sens_clause = "" if allow_ext_dark else "AND sensitivity = 'light'"
 
     for start in range(0, total_parts, batch_size):
         batch = parts_to_index[start : start + batch_size]
@@ -78,7 +96,6 @@ def reindex_embeddings(
         batch_ids = [pid for pid, _ in batch]
         placeholders = ",".join("?" for _ in batch_ids)
 
-        active_sens_clause = "" if allow_ext_dark else "AND sensitivity = 'light'"
         with service.db.write_tx() as conn:
             still_active = {
                 row["id"]
@@ -110,7 +127,51 @@ def reindex_embeddings(
                 )
                 indexed_parts += 1
 
+    # Reindex cross-topic cue embeddings (only calls embed_texts when cues exist).
+    for start in range(0, len(cues_to_index), batch_size):
+        cue_batch = cues_to_index[start : start + batch_size]
+        cue_texts = [cue_text for _, _, cue_text in cue_batch]
+        cue_vectors = embed_provider.embed_texts(cue_texts)
+        if len(cue_vectors) != len(cue_batch):
+            raise ValidationError(
+                f"Embedding provider returned {len(cue_vectors)} cue vectors for batch of {len(cue_batch)} cues",
+                code="embed_count_mismatch",
+            )
+
+        cue_part_ids = list(dict.fromkeys(pid for pid, _, _ in cue_batch))
+        placeholders = ",".join("?" for _ in cue_part_ids)
+        with service.db.write_tx() as conn:
+            still_active = {
+                row["id"]
+                for row in conn.execute(
+                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND deleted_at IS NULL {active_sens_clause}",
+                    cue_part_ids,
+                ).fetchall()
+            }
+            for (part_id, cue_idx, _), vec in zip(cue_batch, cue_vectors):
+                if part_id not in still_active:
+                    continue
+                dim = len(vec)
+                if dim <= 0:
+                    raise ValidationError(
+                        f"Embedding provider returned empty cue vector for part {part_id} cue {cue_idx}",
+                        code="empty_embedding_vector",
+                    )
+                vector_dim = dim
+                conn.execute(
+                    """
+                    INSERT INTO part_cue_embeddings (part_id, cue_index, model_name, dim, vector)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(part_id, cue_index, model_name) DO UPDATE SET
+                        dim    = excluded.dim,
+                        vector = excluded.vector
+                    """,
+                    (part_id, cue_idx, model_name, dim, pack_vector(vec)),
+                )
+                indexed_cues += 1
+
     cleared_old_models = 0
+    cleared_old_cue_models = 0
     if clear_old_models:
         with service.db.write_tx() as conn:
             cur = conn.execute(
@@ -118,14 +179,21 @@ def reindex_embeddings(
                 (model_name,),
             )
             cleared_old_models = int(cur.rowcount)
+            cue_cur = conn.execute(
+                "DELETE FROM part_cue_embeddings WHERE model_name != ?",
+                (model_name,),
+            )
+            cleared_old_cue_models = int(cue_cur.rowcount)
 
     return {
         "model_name": model_name,
         "batch_size": batch_size,
         "total_parts": total_parts,
         "indexed_parts": indexed_parts,
+        "indexed_cues": indexed_cues,
         "skipped_concurrently_deleted": skipped_deleted_during_run,
         "batches": batch_count,
         "dim": vector_dim,
         "cleared_old_models": cleared_old_models,
+        "cleared_old_cue_models": cleared_old_cue_models,
     }

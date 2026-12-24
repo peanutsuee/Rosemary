@@ -1073,7 +1073,7 @@ def test_recall_vector_model_isolation_rrf_degradation_and_context_window(tmp_pa
     #    - "整理照片和咖啡笔记" hits BOTH BM25 ("咖啡") + Vector (coffee axis) -> highest RRF score!
     #    - "热拿铁拉花" & "coffee豆子" hit via Vector (coffee axis under model-A)
     #    - "海边看夕阳" has coffee vector ONLY under model-B -> MUST NOT be boosted under model-A!
-    res_hybrid = svc.recall("咖啡", mode="hybrid", context_window=0, limit=5)
+    res_hybrid = svc.recall("咖啡", mode="hybrid", context_window=0, limit=5, min_vector_similarity=0.45)
     assert res_hybrid["used_vector"] is True
     assert res_hybrid["embed_model"] == "model-A"
     assert res_hybrid["degraded_to_bm25"] is False

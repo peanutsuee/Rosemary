@@ -93,11 +93,11 @@ def _make_service(
 
 @pytest.mark.asyncio
 async def test_global_hardening_invariants(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 2
+    assert CURRENT_SCHEMA_VERSION == 3
     svc = _make_service(tmp_path)
     with svc.db.read_conn() as conn:
         uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    assert uv == 2
+    assert uv == 3
 
     mcp = create_mcp_server(svc)
     tools = await mcp.list_tools()

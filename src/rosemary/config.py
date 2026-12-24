@@ -4,13 +4,86 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from rosemary.time_utils import DEFAULT_DAY_CUTOFF, DEFAULT_TZ, get_zoneinfo, parse_day_cutoff
+
+# Empirical cosine similarity floors per embedding model family (lowercase keys).
+# Matched by exact normalized name, basename (after '/'), or longest substring match.
+EMBEDDING_FLOOR_CALIBRATION: dict[str, float] = {
+    "gemini-embedding-2": 0.61,
+    "gemini-embedding-exp": 0.61,
+    "text-embedding-004": 0.55,
+    "bge-m3": 0.45,
+    "bge-large-zh-v1.5": 0.52,
+    "bge-base-zh-v1.5": 0.50,
+    "bge-small-zh-v1.5": 0.50,
+    "text-embedding-3-small": 0.30,
+    "text-embedding-3-large": 0.35,
+    "text-embedding-ada-002": 0.72,
+    "qwen3-embedding-8b": 0.45,
+    "qwen3-embedding-4b": 0.45,
+    "qwen3-embedding-0.6b": 0.45,
+    "bce-embedding-base_v1": 0.48,
+    "m3e-base": 0.55,
+    "nomic-embed-text": 0.50,
+}
+
+_CALIBRATION_KEYS_DESC: tuple[str, ...] = tuple(
+    sorted(EMBEDDING_FLOOR_CALIBRATION.keys(), key=len, reverse=True)
+)
+
+
+@dataclass(frozen=True)
+class LLMSlotConfig:
+    """Resolved OpenAI-compatible configuration for a specific LLM slot."""
+
+    base_url: str
+    api_key: str
+    model: str
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.base_url and self.model)
+
+
+@dataclass(frozen=True)
+class VectorFloorResolution:
+    """Result of resolving the cosine similarity floor for a given embedding model."""
+
+    threshold: float | None
+    calibrated: bool
+    source: Literal["explicit", "calibrated_table", "uncalibrated"]
+    model_name: str | None = None
+    matched_calibration_key: str | None = None
+
+
+def lookup_calibrated_vector_floor(model_name: str | None) -> tuple[str, float] | None:
+    """Look up an empirically calibrated cosine floor for `model_name`.
+
+    Normalizes case/whitespace, checks exact full name and basename after '/',
+    then performs longest-key substring matching against EMBEDDING_FLOOR_CALIBRATION.
+    """
+    if not isinstance(model_name, str):
+        return None
+    normalized = model_name.strip().lower()
+    if not normalized:
+        return None
+
+    basename = normalized.rsplit("/", 1)[-1].strip()
+    for candidate in (normalized, basename):
+        if candidate in EMBEDDING_FLOOR_CALIBRATION:
+            return candidate, EMBEDDING_FLOOR_CALIBRATION[candidate]
+
+    for key in _CALIBRATION_KEYS_DESC:
+        if key in basename or key in normalized:
+            return key, EMBEDDING_FLOOR_CALIBRATION[key]
+    return None
 
 _ENV_MAP: dict[str, tuple[str, ...]] = {
     "db_path": ("ROSEMARY_DB_PATH", "DB_PATH"),
@@ -20,6 +93,12 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
     "llm_base_url": ("ROSEMARY_LLM_BASE_URL", "LLM_BASE_URL"),
     "llm_api_key": ("ROSEMARY_LLM_API_KEY", "LLM_API_KEY"),
     "llm_model": ("ROSEMARY_LLM_MODEL", "LLM_MODEL"),
+    "gate_llm_base_url": ("ROSEMARY_GATE_LLM_BASE_URL", "GATE_LLM_BASE_URL"),
+    "gate_llm_api_key": ("ROSEMARY_GATE_LLM_API_KEY", "GATE_LLM_API_KEY"),
+    "gate_llm_model": ("ROSEMARY_GATE_LLM_MODEL", "GATE_LLM_MODEL"),
+    "summary_llm_base_url": ("ROSEMARY_SUMMARY_LLM_BASE_URL", "SUMMARY_LLM_BASE_URL"),
+    "summary_llm_api_key": ("ROSEMARY_SUMMARY_LLM_API_KEY", "SUMMARY_LLM_API_KEY"),
+    "summary_llm_model": ("ROSEMARY_SUMMARY_LLM_MODEL", "SUMMARY_LLM_MODEL"),
     "embed_base_url": ("ROSEMARY_EMBED_BASE_URL", "EMBED_BASE_URL"),
     "embed_api_key": ("ROSEMARY_EMBED_API_KEY", "EMBED_API_KEY"),
     "embed_model": ("ROSEMARY_EMBED_MODEL", "EMBED_MODEL"),
@@ -59,6 +138,14 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
         "ROSEMARY_MIN_VECTOR_SIMILARITY",
         "MIN_VECTOR_SIMILARITY",
     ),
+    "recall_hook_gate_enabled": (
+        "ROSEMARY_RECALL_HOOK_GATE_ENABLED",
+        "RECALL_HOOK_GATE_ENABLED",
+    ),
+    "recall_hook_gate_timeout_seconds": (
+        "ROSEMARY_RECALL_HOOK_GATE_TIMEOUT_SECONDS",
+        "RECALL_HOOK_GATE_TIMEOUT_SECONDS",
+    ),
     "conflict_detection_enabled": (
         "ROSEMARY_CONFLICT_DETECTION_ENABLED",
         "CONFLICT_DETECTION_ENABLED",
@@ -91,6 +178,15 @@ class RosemaryConfig(BaseModel):
     llm_api_key: str = Field(default="")
     llm_model: str = Field(default="")
 
+    # v1.1 dual-slot optional overrides (smoothly fall back to llm_* when omitted)
+    gate_llm_base_url: str = Field(default="")
+    gate_llm_api_key: str = Field(default="")
+    gate_llm_model: str = Field(default="")
+
+    summary_llm_base_url: str = Field(default="")
+    summary_llm_api_key: str = Field(default="")
+    summary_llm_model: str = Field(default="")
+
     # OpenAI-compatible Embedding configuration (provider-agnostic, no key prefix checks)
     embed_base_url: str = Field(default="")
     embed_api_key: str = Field(default="")
@@ -115,6 +211,10 @@ class RosemaryConfig(BaseModel):
 
     # Retrieval vector similarity floor (strictly permits 0-recall below threshold)
     min_vector_similarity: float = Field(default=0.45)
+
+    # /recall-hook companion LLM gate settings (v1.1)
+    recall_hook_gate_enabled: bool = Field(default=True)
+    recall_hook_gate_timeout_seconds: float = Field(default=6.0)
 
     # Conflict detection switch & configurable vector candidate threshold
     conflict_detection_enabled: bool = Field(default=True)
@@ -174,6 +274,12 @@ class RosemaryConfig(BaseModel):
         "llm_base_url",
         "llm_api_key",
         "llm_model",
+        "gate_llm_base_url",
+        "gate_llm_api_key",
+        "gate_llm_model",
+        "summary_llm_base_url",
+        "summary_llm_api_key",
+        "summary_llm_model",
         "embed_base_url",
         "embed_api_key",
         "embed_model",
@@ -207,11 +313,15 @@ class RosemaryConfig(BaseModel):
             raise ValueError("backup_alert_hours must be >= 1")
         return value
 
-    @field_validator("embedded_worker_poll_interval", "embedded_worker_maintenance_interval")
+    @field_validator(
+        "embedded_worker_poll_interval",
+        "embedded_worker_maintenance_interval",
+        "recall_hook_gate_timeout_seconds",
+    )
     @classmethod
     def _validate_positive_interval(cls, value: float) -> float:
         if value <= 0.0:
-            raise ValueError("embedded worker intervals must be > 0")
+            raise ValueError("interval/timeout settings must be > 0")
         return float(value)
 
     @field_validator("worker_stale_job_timeout_seconds")
@@ -232,6 +342,102 @@ class RosemaryConfig(BaseModel):
     def day_cutoff_delta(self) -> timedelta:
         """Return day_cutoff as a timedelta."""
         return parse_day_cutoff(self.day_cutoff)
+
+    @property
+    def min_vector_similarity_is_explicit(self) -> bool:
+        """Return True iff `min_vector_similarity` was explicitly supplied via constructor or env."""
+        return "min_vector_similarity" in self.model_fields_set
+
+    def resolve_gate_llm_config(self) -> LLMSlotConfig:
+        """Resolve the gate/classification LLM slot, smoothly falling back to `llm_*`."""
+        base_url = self.gate_llm_base_url or self.llm_base_url
+        if "gate_llm_api_key" in self.model_fields_set and self.gate_llm_base_url:
+            api_key = self.gate_llm_api_key
+        else:
+            api_key = self.gate_llm_api_key or self.llm_api_key
+        model = self.gate_llm_model or self.llm_model
+        return LLMSlotConfig(base_url=base_url, api_key=api_key, model=model)
+
+    def resolve_summary_llm_config(self) -> LLMSlotConfig:
+        """Resolve the summary/writing LLM slot, smoothly falling back to `llm_*`."""
+        base_url = self.summary_llm_base_url or self.llm_base_url
+        if "summary_llm_api_key" in self.model_fields_set and self.summary_llm_base_url:
+            api_key = self.summary_llm_api_key
+        else:
+            api_key = self.summary_llm_api_key or self.llm_api_key
+        model = self.summary_llm_model or self.llm_model
+        return LLMSlotConfig(base_url=base_url, api_key=api_key, model=model)
+
+    def resolve_llm_slot(
+        self,
+        slot: Literal["default", "gate", "summary"] = "default",
+    ) -> LLMSlotConfig:
+        """Resolve configuration for the requested LLM slot ('default', 'gate', or 'summary')."""
+        if slot == "gate":
+            return self.resolve_gate_llm_config()
+        if slot == "summary":
+            return self.resolve_summary_llm_config()
+        return LLMSlotConfig(
+            base_url=self.llm_base_url,
+            api_key=self.llm_api_key,
+            model=self.llm_model,
+        )
+
+    def resolve_vector_similarity_floor(
+        self,
+        model_name: str | None = None,
+        *,
+        explicit_override: float | None = None,
+    ) -> VectorFloorResolution:
+        """Resolve cosine similarity floor and calibration state for `model_name`.
+
+        Precedence:
+        1. Explicit per-call override (`explicit_override`) -> calibrated=True, source='explicit'
+        2. Explicitly configured `min_vector_similarity` (via env or kwargs) -> calibrated=True, source='explicit'
+        3. Calibration table match for `model_name` (or `self.embed_model`) -> calibrated=True, source='calibrated_table'
+        4. Uncalibrated fallback -> calibrated=False, threshold=None, source='uncalibrated'
+           (signals retrieval layer to use vectors only for RRF ranking, never admitting candidates alone).
+        """
+        eff_model_raw = model_name if model_name is not None else self.embed_model
+        eff_model = eff_model_raw.strip() if isinstance(eff_model_raw, str) and eff_model_raw.strip() else None
+
+        if explicit_override is not None:
+            return VectorFloorResolution(
+                threshold=float(explicit_override),
+                calibrated=True,
+                source="explicit",
+                model_name=eff_model,
+                matched_calibration_key=None,
+            )
+
+        if self.min_vector_similarity_is_explicit:
+            return VectorFloorResolution(
+                threshold=float(self.min_vector_similarity),
+                calibrated=True,
+                source="explicit",
+                model_name=eff_model,
+                matched_calibration_key=None,
+            )
+
+        if eff_model is not None:
+            hit = lookup_calibrated_vector_floor(eff_model)
+            if hit is not None:
+                matched_key, calibrated_floor = hit
+                return VectorFloorResolution(
+                    threshold=calibrated_floor,
+                    calibrated=True,
+                    source="calibrated_table",
+                    model_name=eff_model,
+                    matched_calibration_key=matched_key,
+                )
+
+        return VectorFloorResolution(
+            threshold=None,
+            calibrated=False,
+            source="uncalibrated",
+            model_name=eff_model,
+            matched_calibration_key=None,
+        )
 
     @classmethod
     def from_env(

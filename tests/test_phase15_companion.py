@@ -1274,12 +1274,12 @@ def test_bookmark_logs_bidirectional_dark_inheritance_and_ratchet(tmp_path: Path
 
 
 def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) -> None:
-    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (2)
+    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (3)
     fresh_db = Database(tmp_path / "fresh.db")
     fresh_db.init_db()
     with fresh_db.read_conn() as conn:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == CURRENT_SCHEMA_VERSION == 2
+        assert ver == CURRENT_SCHEMA_VERSION == 3
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         assert "logs_json" not in bm_cols
         assert "idempotency_key" in bm_cols
@@ -1381,13 +1381,13 @@ def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) 
     assert raw_conn.execute("PRAGMA user_version").fetchone()[0] == 0
     raw_conn.close()
 
-    # Initialize via RosemaryService -> triggers v0 -> v1 -> v2 migration
+    # Initialize via RosemaryService -> triggers v0 -> v1 -> v2 -> v3 migration
     migrated_svc = RosemaryService(
         RosemaryConfig(db_path=legacy_path, backup_monitor_enabled=False),
         tokenizer=ChineseTokenizer(isolated=True),
     )
     with migrated_svc.db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         rem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
         pc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}

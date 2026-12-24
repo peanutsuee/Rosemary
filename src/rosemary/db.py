@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rosemary.time_utils import DEFAULT_TZ, now_iso
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. documents
@@ -51,6 +51,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         author              TEXT NOT NULL CHECK (author IN ('user_quote', 'assistant', 'human_edit', 'mixed')),
         raw_segments_json   TEXT NOT NULL,
         has_dark            INTEGER NOT NULL DEFAULT 0 CHECK (has_dark IN (0, 1)),
+        allow_resurface     INTEGER NOT NULL DEFAULT 1 CHECK (allow_resurface IN (0, 1)),
         version             INTEGER NOT NULL DEFAULT 1,
         derivation_status   TEXT NOT NULL DEFAULT 'pending' CHECK (derivation_status IN ('pending', 'running', 'ready', 'failed', 'skipped')),
         derivation_attempts INTEGER NOT NULL DEFAULT 0,
@@ -88,6 +89,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         is_verbatim           INTEGER NOT NULL DEFAULT 0 CHECK (is_verbatim IN (0, 1)),
         is_playful            INTEGER NOT NULL DEFAULT 0 CHECK (is_playful IN (0, 1)),
         keep_longer           INTEGER NOT NULL DEFAULT 0 CHECK (keep_longer IN (0, 1)),
+        allow_resurface       INTEGER NOT NULL DEFAULT 1 CHECK (allow_resurface IN (0, 1)),
+        cues_json             TEXT,
         superseded_at         TEXT,
         superseded_by_part_id TEXT,
         supersede_reason      TEXT,
@@ -111,6 +114,35 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         dim        INTEGER NOT NULL,
         vector     BLOB NOT NULL,
         PRIMARY KEY (part_id, model_name)
+    )
+    """,
+    # 5c. part_cue_embeddings (v1.1 lightweight side table for cross-topic cue vectors)
+    """
+    CREATE TABLE IF NOT EXISTS part_cue_embeddings (
+        part_id    TEXT NOT NULL REFERENCES parts(id),
+        cue_index  INTEGER NOT NULL,
+        model_name TEXT NOT NULL,
+        dim        INTEGER NOT NULL,
+        vector     BLOB NOT NULL,
+        PRIMARY KEY (part_id, cue_index, model_name)
+    )
+    """,
+    # 5d. recall_logs (v1.1 lightweight observability log; 0-recall always recorded)
+    """
+    CREATE TABLE IF NOT EXISTS recall_logs (
+        id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+        mode                   TEXT NOT NULL CHECK (mode IN ('light', 'dark')),
+        query_preview          TEXT NOT NULL,
+        effective_query        TEXT,
+        candidate_count        INTEGER NOT NULL DEFAULT 0,
+        gate_used              INTEGER NOT NULL DEFAULT 0,
+        gate_status            TEXT NOT NULL,
+        pref_hits_count        INTEGER NOT NULL DEFAULT 0,
+        selected_count         INTEGER NOT NULL DEFAULT 0,
+        selected_part_ids_json TEXT,
+        zero_reason            TEXT,
+        latency_ms             INTEGER NOT NULL DEFAULT 0,
+        created_at             TEXT NOT NULL
     )
     """,
     # 6. summaries
@@ -251,6 +283,9 @@ INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_parts_entry_id ON parts(entry_id)",
     "CREATE INDEX IF NOT EXISTS idx_parts_doc_sens_del ON parts(doc_id, sensitivity, deleted_at)",
     "CREATE INDEX IF NOT EXISTS idx_parts_keep_longer ON parts(keep_longer, deleted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_part_cue_embeddings_model ON part_cue_embeddings(model_name, part_id)",
+    "CREATE INDEX IF NOT EXISTS idx_recall_logs_created ON recall_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_recall_logs_mode_created ON recall_logs(mode, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_summaries_lookup ON summaries(granularity, track, status, period_key)",
     "CREATE INDEX IF NOT EXISTS idx_bookmarks_active ON bookmarks(closed_at, scope, sensitivity)",
     "CREATE INDEX IF NOT EXISTS idx_bookmark_logs_bm_created ON bookmark_logs(bookmark_id, created_at, id)",
@@ -509,6 +544,61 @@ class Database:
                     f"ON {table}(idempotency_key) WHERE idempotency_key IS NOT NULL"
                 )
 
+    @staticmethod
+    def _migrate_to_v3(conn: sqlite3.Connection) -> None:
+        """Smoothly migrate schema v2 -> v3 with zero data loss.
+
+        Only uses `ALTER TABLE ... ADD COLUMN ... DEFAULT ...` and `CREATE TABLE IF NOT EXISTS`.
+        Never alters `part_embeddings` primary key.
+        """
+        entry_cols = {row["name"] for row in conn.execute("PRAGMA table_info(entries)").fetchall()}
+        if "allow_resurface" not in entry_cols:
+            conn.execute(
+                "ALTER TABLE entries ADD COLUMN allow_resurface INTEGER NOT NULL DEFAULT 1 "
+                "CHECK (allow_resurface IN (0, 1))"
+            )
+
+        part_cols = {row["name"] for row in conn.execute("PRAGMA table_info(parts)").fetchall()}
+        if "allow_resurface" not in part_cols:
+            conn.execute(
+                "ALTER TABLE parts ADD COLUMN allow_resurface INTEGER NOT NULL DEFAULT 1 "
+                "CHECK (allow_resurface IN (0, 1))"
+            )
+        if "cues_json" not in part_cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN cues_json TEXT")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS part_cue_embeddings (
+                part_id    TEXT NOT NULL REFERENCES parts(id),
+                cue_index  INTEGER NOT NULL,
+                model_name TEXT NOT NULL,
+                dim        INTEGER NOT NULL,
+                vector     BLOB NOT NULL,
+                PRIMARY KEY (part_id, cue_index, model_name)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recall_logs (
+                id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode                   TEXT NOT NULL CHECK (mode IN ('light', 'dark')),
+                query_preview          TEXT NOT NULL,
+                effective_query        TEXT,
+                candidate_count        INTEGER NOT NULL DEFAULT 0,
+                gate_used              INTEGER NOT NULL DEFAULT 0,
+                gate_status            TEXT NOT NULL,
+                pref_hits_count        INTEGER NOT NULL DEFAULT 0,
+                selected_count         INTEGER NOT NULL DEFAULT 0,
+                selected_part_ids_json TEXT,
+                zero_reason            TEXT,
+                latency_ms             INTEGER NOT NULL DEFAULT 0,
+                created_at             TEXT NOT NULL
+            )
+            """
+        )
+
     def init_db(self) -> None:
         """Idempotently enable WAL once, probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
         if not self._is_memory:
@@ -541,6 +631,11 @@ class Database:
                 self._migrate_to_v2(conn, now_str=ts)
                 conn.execute("PRAGMA user_version = 2")
                 current_version = 2
+
+            if current_version < 3:
+                self._migrate_to_v3(conn)
+                conn.execute("PRAGMA user_version = 3")
+                current_version = 3
 
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)

@@ -231,6 +231,7 @@ def _build_common_filters(
     include_superseded: bool,
     include_archived: bool,
     only_key: bool,
+    only_resurfaceable: bool,
     exclude_doc_types: Sequence[str] | set[str] | None,
     exclude_entry_ids: Sequence[str] | set[str] | None,
 ) -> tuple[list[str], list[Any]]:
@@ -253,6 +254,10 @@ def _build_common_filters(
 
     if only_key:
         clauses.append("p.keep_longer = 1")
+
+    if only_resurfaceable:
+        clauses.append("p.allow_resurface = 1")
+        clauses.append("e.allow_resurface = 1")
 
     if scope is not None and scope.strip():
         cleaned_scope = scope.strip()
@@ -385,6 +390,7 @@ def _finalize_recall_hits(
         SELECT
             p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
             p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
+            p.allow_resurface, p.cues_json,
             e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
             d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
         FROM parts p
@@ -456,12 +462,14 @@ def recall_parts(
     include_superseded: bool = False,
     include_archived: bool = True,
     only_key: bool = False,
+    only_resurfaceable: bool = False,
     context_window: int = 1,
     limit: int = 8,
     exclude_doc_types: Iterable[str] | None = None,
     exclude_entry_ids: Iterable[str] | None = None,
     min_score: float | None = None,
     min_vector_similarity: float | None = None,
+    vector_calibrated: bool = True,
     embed_provider: EmbeddingProvider | None = None,
     flashback_seed: int | None = None,
     exclude_recent_days: int = 7,
@@ -518,6 +526,8 @@ def recall_parts(
             include_superseded=include_superseded,
             include_archived=include_archived,
             only_key=only_key,
+            # Flashback strictly samples allow_resurface = 1 memories.
+            only_resurfaceable=True,
             exclude_doc_types=fb_excl_types,
             exclude_entry_ids=fb_excl_eids,
         )
@@ -529,6 +539,7 @@ def recall_parts(
                 SELECT
                     p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
                     p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
+                    p.allow_resurface, p.cues_json,
                     e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
                     d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
                 FROM parts p
@@ -645,6 +656,7 @@ def recall_parts(
         include_superseded=include_superseded,
         include_archived=include_archived,
         only_key=only_key,
+        only_resurfaceable=only_resurfaceable,
         exclude_doc_types=excl_types,
         exclude_entry_ids=excl_eids,
     )
@@ -663,6 +675,7 @@ def recall_parts(
     matched_via_map: dict[str, list[str]] = {}
     like_fallback_used = False
     emb_snapshot: list[tuple[str, int, bytes]] = []
+    cue_emb_snapshot: list[tuple[str, int, bytes]] = []
     used_vector = False
     degraded_to_bm25 = False
     degraded_reason: str | None = None
@@ -678,6 +691,7 @@ def recall_parts(
                 SELECT
                     p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
                     p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
+                    p.allow_resurface, p.cues_json,
                     e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
                     d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
                 FROM parts p
@@ -798,7 +812,7 @@ def recall_parts(
                         lexical_ids.append(pid)
                         matched_via_map[pid] = ["like"]
 
-        # Snapshot candidate embeddings for the active model while in read_conn,
+        # Snapshot candidate part + cue embeddings for the active model while in read_conn,
         # but NEVER call embed_provider.embed_texts() inside a SQLite read transaction.
         if want_vector and active_embed_model is not None:
             emb_rows = conn.execute(
@@ -813,16 +827,31 @@ def recall_parts(
                 """,
                 [active_embed_model, *base_params],
             ).fetchall()
-            if not emb_rows:
+            cue_emb_rows = conn.execute(
+                f"""
+                SELECT pce.part_id, pce.dim, pce.vector
+                FROM part_cue_embeddings pce
+                JOIN parts p ON p.id = pce.part_id
+                JOIN entries e ON e.id = p.entry_id
+                JOIN documents d ON d.id = p.doc_id
+                WHERE pce.model_name = ?
+                  AND {where_common}
+                """,
+                [active_embed_model, *base_params],
+            ).fetchall()
+            if not emb_rows and not cue_emb_rows:
                 degraded_to_bm25 = True
                 degraded_reason = f"no_embeddings_for_model:{active_embed_model}"
             else:
                 emb_snapshot = [(str(r["part_id"]), int(r["dim"]), bytes(r["vector"])) for r in emb_rows]
+                cue_emb_snapshot = [(str(r["part_id"]), int(r["dim"]), bytes(r["vector"])) for r in cue_emb_rows]
 
         lexical_ranks: dict[str, int] = {pid: rank for rank, pid in enumerate(lexical_ids, start=1)}
 
-        # Fast path: when no external embedding call is needed, finalize in this single read_conn.
-        if not emb_snapshot:
+        # Fast path: when no external embedding call is needed (or uncalibrated model with 0 lexical hits),
+        # finalize in this single read_conn.
+        need_vector_call = bool(emb_snapshot or cue_emb_snapshot) and (vector_calibrated or bool(lexical_ids))
+        if not need_vector_call:
             results = _finalize_recall_hits(
                 conn,
                 all_candidate_ids=list(dict.fromkeys(lexical_ids)),
@@ -846,6 +875,8 @@ def recall_parts(
                 "embed_model": active_embed_model,
                 "degraded_to_bm25": degraded_to_bm25,
                 "like_fallback_used": like_fallback_used,
+                "vector_calibrated": vector_calibrated,
+                "vector_rerank_only": (not vector_calibrated and bool(emb_snapshot or cue_emb_snapshot)),
             }
             if degraded_reason:
                 response["degraded_reason"] = degraded_reason
@@ -865,15 +896,48 @@ def recall_parts(
         degraded_reason = f"embed_provider_error:{type(exc).__name__}"
     else:
         used_vector = True
-        scored_vecs: list[tuple[float, str]] = []
         q_dim = len(q_vec)
+        lexical_id_set = set(lexical_ids)
+
+        # Max-pool cosine similarity per part_id across content vector + all cue vectors (never duplicate a part).
+        best_sim_by_part: dict[str, float] = {}
+        best_via_cue: dict[str, bool] = {}
+
         for pid, dim, blob in emb_snapshot:
             if dim != q_dim:
                 continue
+            if not vector_calibrated and pid not in lexical_id_set:
+                continue
             p_vec = unpack_vector(blob, expected_dim=q_dim)
             sim = cosine_similarity(q_vec, p_vec)
-            if sim >= effective_min_vec_sim and (effective_min_vec_sim != 0.0 or sim > 0.0):
-                scored_vecs.append((sim, pid))
+            prev = best_sim_by_part.get(pid)
+            if prev is None or sim > prev:
+                best_sim_by_part[pid] = sim
+                best_via_cue[pid] = False
+
+        for pid, dim, blob in cue_emb_snapshot:
+            if dim != q_dim:
+                continue
+            if not vector_calibrated and pid not in lexical_id_set:
+                continue
+            c_vec = unpack_vector(blob, expected_dim=q_dim)
+            sim = cosine_similarity(q_vec, c_vec)
+            prev = best_sim_by_part.get(pid)
+            if prev is None or sim > prev:
+                best_sim_by_part[pid] = sim
+                best_via_cue[pid] = True
+
+        scored_vecs: list[tuple[float, str]] = []
+        if vector_calibrated:
+            for pid, sim in best_sim_by_part.items():
+                if sim >= effective_min_vec_sim and (effective_min_vec_sim != 0.0 or sim > 0.0):
+                    scored_vecs.append((sim, pid))
+        else:
+            # Uncalibrated safeguard: vectors ONLY rerank already-lexically-matched candidates,
+            # NEVER admitting zero-lexical candidates on their own.
+            for pid, sim in best_sim_by_part.items():
+                if pid in lexical_id_set and sim > 0.0:
+                    scored_vecs.append((sim, pid))
 
         if scored_vecs:
             scored_vecs.sort(key=lambda item: (-item[0], item[1]))
@@ -883,9 +947,15 @@ def recall_parts(
                 matched_via_map.setdefault(pid, [])
                 if "vector" not in matched_via_map[pid]:
                     matched_via_map[pid].append("vector")
+                if best_via_cue.get(pid) and "cue_vector" not in matched_via_map[pid]:
+                    matched_via_map[pid].append("cue_vector")
 
-    # 4. RRF fusion (k=60) — strictly allows 0 recall when neither lexical nor vector meets floor.
-    all_candidate_ids = list(dict.fromkeys([*lexical_ids, *vector_ranks.keys()]))
+    # 4. RRF fusion (k=60) — strictly allows 0 recall when neither lexical nor calibrated vector meets floor.
+    all_candidate_ids = (
+        list(dict.fromkeys([*lexical_ids, *vector_ranks.keys()]))
+        if vector_calibrated
+        else list(dict.fromkeys(lexical_ids))
+    )
     if not all_candidate_ids:
         response = {
             "mode": mode,
@@ -896,6 +966,8 @@ def recall_parts(
             "embed_model": active_embed_model,
             "degraded_to_bm25": degraded_to_bm25,
             "like_fallback_used": like_fallback_used,
+            "vector_calibrated": vector_calibrated,
+            "vector_rerank_only": (not vector_calibrated and used_vector),
         }
         if degraded_reason:
             response["degraded_reason"] = degraded_reason
@@ -926,6 +998,8 @@ def recall_parts(
         "embed_model": active_embed_model,
         "degraded_to_bm25": degraded_to_bm25,
         "like_fallback_used": like_fallback_used,
+        "vector_calibrated": vector_calibrated,
+        "vector_rerank_only": (not vector_calibrated and used_vector),
     }
     if degraded_reason:
         response["degraded_reason"] = degraded_reason
@@ -943,6 +1017,16 @@ def _format_hit(
     context_before: list[dict[str, Any]],
     context_after: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    row_keys = set(row.keys())
+    cues: list[str] = []
+    if "cues_json" in row_keys and row["cues_json"]:
+        try:
+            parsed = json.loads(row["cues_json"])
+            if isinstance(parsed, list):
+                cues = [str(c) for c in parsed if isinstance(c, str) and c.strip()]
+        except (TypeError, ValueError):
+            cues = []
+    allow_resurface = bool(row["allow_resurface"]) if "allow_resurface" in row_keys else True
     return {
         "part_id": row["part_id"],
         "entry_id": row["entry_id"],
@@ -960,6 +1044,8 @@ def _format_hit(
         "is_verbatim": bool(row["is_verbatim"]),
         "is_playful": bool(row["is_playful"]),
         "keep_longer": bool(row["keep_longer"]),
+        "allow_resurface": allow_resurface,
+        "cues": cues,
         # Primary timestamp display: occurred_start + recorded_tz
         "occurred_start": row["occurred_start"],
         "occurred_end": row["occurred_end"],

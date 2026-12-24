@@ -25,7 +25,8 @@ from rosemary.errors import (
     PermissionDeniedError,
     ValidationError,
 )
-from rosemary.providers import EmbeddingProvider, LLMProvider
+from rosemary.preferences import match_preference_notes as _match_preference_notes
+from rosemary.providers import EmbeddingProvider, LLMProvider, normalize_cues
 from rosemary.retrieval import load_light_boot_custom_terms, recall_parts
 from rosemary.sensitivity import SensitivityScanner
 from rosemary.summaries import compute_wake_windows, seal_overdue_summaries
@@ -52,6 +53,7 @@ _VALID_MEND_ACTIONS = frozenset(
         "edit_entry",
         "undo_entry",
         "set_sensitivity",
+        "set_resurface",
         "soft_delete",
         "restore",
         "set_doc_status",
@@ -111,6 +113,9 @@ class RosemaryService:
         tokenizer: ChineseTokenizer | None = None,
         llm_provider: LLMProvider | None = None,
         embed_provider: EmbeddingProvider | None = None,
+        *,
+        gate_llm_provider: LLMProvider | None = None,
+        summary_llm_provider: LLMProvider | None = None,
     ) -> None:
         self.config = config
         self.db = db if db is not None else Database(config.db_path, user_tz=config.user_tz)
@@ -122,8 +127,40 @@ class RosemaryService:
         )
         self.tokenizer = tokenizer if tokenizer is not None else ChineseTokenizer()
         self.llm_provider: LLMProvider | None = llm_provider
+        self._gate_llm_provider: LLMProvider | None = gate_llm_provider
+        self._summary_llm_provider: LLMProvider | None = summary_llm_provider
         self.embed_provider: EmbeddingProvider | None = embed_provider
         self.sync_light_boot_tokenizer()
+
+    @property
+    def gate_llm_provider(self) -> LLMProvider | None:
+        """Gate/classification LLM slot (falls back to `llm_provider` when not separately configured)."""
+        return self._gate_llm_provider if self._gate_llm_provider is not None else self.llm_provider
+
+    @gate_llm_provider.setter
+    def gate_llm_provider(self, provider: LLMProvider | None) -> None:
+        self._gate_llm_provider = provider
+
+    @property
+    def summary_llm_provider(self) -> LLMProvider | None:
+        """Summary/writing LLM slot (falls back to `llm_provider` when not separately configured)."""
+        return self._summary_llm_provider if self._summary_llm_provider is not None else self.llm_provider
+
+    @summary_llm_provider.setter
+    def summary_llm_provider(self, provider: LLMProvider | None) -> None:
+        self._summary_llm_provider = provider
+
+    def match_preference_notes(
+        self,
+        query: str,
+        *,
+        include_dark: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Match deterministic zero-vector preference/taboo notes against `query`.
+
+        When `include_dark=False`, dark notes (`boot:intimate` and dark bookmarks) are NEVER read.
+        """
+        return _match_preference_notes(self.db, query, include_dark=include_dark)
 
     def sync_light_boot_tokenizer(self) -> list[str]:
         """Load custom terms from light boot documents into the tokenizer (never dark boot docs)."""
@@ -306,6 +343,13 @@ class RosemaryService:
                 )
             seen_ids.add(seg_id)
 
+            raw_allow_resurface = raw.get("allow_resurface", True)
+            if not isinstance(raw_allow_resurface, bool):
+                raise ValidationError(
+                    f"segment at index {idx} allow_resurface must be a boolean",
+                    code="invalid_allow_resurface",
+                )
+
             normalized.append(
                 {
                     "seg_id": seg_id,
@@ -314,6 +358,7 @@ class RosemaryService:
                     "verbatim": bool(raw.get("verbatim", False)),
                     "playful": bool(raw.get("playful", False)),
                     "keep_longer": bool(raw.get("keep_longer", False)),
+                    "allow_resurface": raw_allow_resurface,
                 }
             )
         return normalized
@@ -326,20 +371,23 @@ class RosemaryService:
         author: str,
         segments: list[dict[str, Any]],
     ) -> str:
+        seg_payloads: list[dict[str, Any]] = []
+        for seg in segments:
+            item: dict[str, Any] = {
+                "content": seg["content"],
+                "sensitivity": seg["sensitivity"],
+                "verbatim": bool(seg.get("verbatim", False)),
+                "playful": bool(seg.get("playful", False)),
+                "keep_longer": bool(seg.get("keep_longer", False)),
+            }
+            if not bool(seg.get("allow_resurface", True)):
+                item["allow_resurface"] = False
+            seg_payloads.append(item)
         canonical = {
             "target_type": target_type,
             "slug": slug,
             "author": author,
-            "segments": [
-                {
-                    "content": seg["content"],
-                    "sensitivity": seg["sensitivity"],
-                    "verbatim": bool(seg.get("verbatim", False)),
-                    "playful": bool(seg.get("playful", False)),
-                    "keep_longer": bool(seg.get("keep_longer", False)),
-                }
-                for seg in segments
-            ],
+            "segments": seg_payloads,
         }
         encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
@@ -493,10 +541,11 @@ class RosemaryService:
                 INSERT INTO parts (
                     id, entry_id, doc_id, seg_id, part_index, source, content,
                     sensitivity, is_verbatim, is_playful, keep_longer,
+                    allow_resurface, cues_json,
                     superseded_at, superseded_by_part_id, supersede_reason,
                     deleted_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?)
                 """,
                 (
                     part_id,
@@ -510,6 +559,7 @@ class RosemaryService:
                     int(bool(seg["verbatim"])),
                     int(bool(seg["playful"])),
                     int(bool(seg["keep_longer"])),
+                    int(bool(seg.get("allow_resurface", True))),
                     sup_at,
                     sup_by,
                     sup_reason,
@@ -539,6 +589,7 @@ class RosemaryService:
         if old_part_ids:
             placeholders = ",".join("?" for _ in old_part_ids)
             conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({placeholders})", old_part_ids)
+            conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
             conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({placeholders})", old_part_ids)
             conn.execute(
                 f"DELETE FROM conflicts WHERE new_part_id IN ({placeholders}) OR existing_part_id IN ({placeholders})",
@@ -1073,6 +1124,7 @@ class RosemaryService:
             "window_id": entry["window_id"],
             "author": entry["author"],
             "segments": visible_segments,
+            "allow_resurface": bool(entry["allow_resurface"]),
             "derivation_status": entry["derivation_status"],
         }
         if include_dark:
@@ -1161,7 +1213,12 @@ class RosemaryService:
             doc_title = title.strip() if isinstance(title, str) and title.strip() else slug.removeprefix("topic:")
         else:  # boot
             slug = self._normalize_slug("boot", target_id)
-            doc_title = title.strip() if isinstance(title, str) and title.strip() else slug.removeprefix("boot:")
+            if isinstance(title, str) and title.strip():
+                doc_title = title.strip()
+            elif slug == "boot:preferences":
+                doc_title = "喜好与雷区便签"
+            else:
+                doc_title = slug.removeprefix("boot:")
 
         content_sha256 = self._compute_content_sha256(
             target_type=target_type,
@@ -1205,6 +1262,7 @@ class RosemaryService:
                         "occurred_display": f"{existing_idem['occurred_start']} ({existing_idem['recorded_tz']})",
                         "created_at": existing_idem["created_at"],
                         "has_dark": bool(existing_idem["has_dark"]),
+                        "allow_resurface": bool(existing_idem["allow_resurface"]),
                         "deduplicated": True,
                         "dedup_reason": "idempotency_key",
                         "auto_upgraded_segments": [],
@@ -1258,6 +1316,7 @@ class RosemaryService:
                                 "occurred_display": f"{recent['occurred_start']} ({recent['recorded_tz']})",
                                 "created_at": recent["created_at"],
                                 "has_dark": bool(recent["has_dark"]),
+                                "allow_resurface": bool(recent["allow_resurface"]),
                                 "deduplicated": True,
                                 "dedup_reason": "recent_window",
                                 "auto_upgraded_segments": [],
@@ -1329,28 +1388,48 @@ class RosemaryService:
                 boot_profiles_json: str | None = None
 
                 if target_type == "boot":
-                    if fixed_sensitivity is not None:
-                        doc_fixed_sens = fixed_sensitivity
-                    else:
-                        sens_set = {seg["sensitivity"] for seg in submitted_segments}
-                        if len(sens_set) != 1:
+                    if slug == "boot:preferences":
+                        if fixed_sensitivity == "dark":
                             raise ValidationError(
-                                "Custom boot document requires a single fixed_sensitivity ('light' or 'dark').",
+                                "Boot document 'boot:preferences' is strictly light-only; "
+                                "store dark preferences in 'boot:intimate' instead.",
                                 code="boot_sensitivity_mismatch",
                             )
-                        doc_fixed_sens = next(iter(sens_set))
-
-                    if boot_profiles is not None:
-                        if not isinstance(boot_profiles, list) or not all(
-                            isinstance(p, str) and p.strip() for p in boot_profiles
-                        ):
-                            raise ValidationError(
-                                "boot_profiles must be a list of non-empty strings",
-                                code="invalid_boot_profiles",
-                            )
-                        profiles_list = [p.strip() for p in boot_profiles]
+                        doc_fixed_sens = "light"
+                        if boot_profiles is not None:
+                            if not isinstance(boot_profiles, list) or not all(
+                                isinstance(p, str) and p.strip() for p in boot_profiles
+                            ):
+                                raise ValidationError(
+                                    "boot_profiles must be a list of non-empty strings",
+                                    code="invalid_boot_profiles",
+                                )
+                            profiles_list = [p.strip() for p in boot_profiles]
+                        else:
+                            profiles_list = []
                     else:
-                        profiles_list = ["night"] if doc_fixed_sens == "dark" else ["day", "night"]
+                        if fixed_sensitivity is not None:
+                            doc_fixed_sens = fixed_sensitivity
+                        else:
+                            sens_set = {seg["sensitivity"] for seg in submitted_segments}
+                            if len(sens_set) != 1:
+                                raise ValidationError(
+                                    "Custom boot document requires a single fixed_sensitivity ('light' or 'dark').",
+                                    code="boot_sensitivity_mismatch",
+                                )
+                            doc_fixed_sens = next(iter(sens_set))
+
+                        if boot_profiles is not None:
+                            if not isinstance(boot_profiles, list) or not all(
+                                isinstance(p, str) and p.strip() for p in boot_profiles
+                            ):
+                                raise ValidationError(
+                                    "boot_profiles must be a list of non-empty strings",
+                                    code="invalid_boot_profiles",
+                                )
+                            profiles_list = [p.strip() for p in boot_profiles]
+                        else:
+                            profiles_list = ["night"] if doc_fixed_sens == "dark" else ["day", "night"]
                     boot_profiles_json = json.dumps(profiles_list, ensure_ascii=False)
                 elif target_type == "topic":
                     doc_category = normalized_category or "code"
@@ -1390,6 +1469,7 @@ class RosemaryService:
 
             has_dark = 1 if any(seg["sensitivity"] == "dark" for seg in final_segments) else 0
             has_light = any(seg["sensitivity"] == "light" for seg in final_segments)
+            entry_allow_resurface = 1 if any(bool(seg.get("allow_resurface", True)) for seg in final_segments) else 0
 
             # One-way topic sensitivity ratchet: any dark/auto-upgraded segment upgrades topic to dark atomically.
             if target_type == "topic" and has_dark and doc_fixed_sens != "dark":
@@ -1411,11 +1491,11 @@ class RosemaryService:
                 INSERT INTO entries (
                     id, doc_id, seq, idempotency_key, content_sha256, window_id,
                     occurred_start, occurred_end, recorded_tz, author,
-                    raw_segments_json, has_dark, version,
+                    raw_segments_json, has_dark, allow_resurface, version,
                     derivation_status, derivation_attempts, derivation_error,
                     meta_json, deleted_at, purge_after, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', 0, NULL, ?, NULL, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending', 0, NULL, ?, NULL, NULL, ?, ?)
                 """,
                 (
                     entry_id,
@@ -1430,6 +1510,7 @@ class RosemaryService:
                     author,
                     raw_segments_json,
                     has_dark,
+                    entry_allow_resurface,
                     meta_json,
                     server_now,
                     server_now,
@@ -1504,6 +1585,7 @@ class RosemaryService:
             "occurred_display": f"{occurred_start_str} ({recorded_tz})",
             "created_at": server_now,
             "has_dark": bool(has_dark),
+            "allow_resurface": bool(entry_allow_resurface),
             "deduplicated": False,
             "dedup_reason": None,
             "auto_upgraded_segments": auto_upgraded_segments,
@@ -1538,6 +1620,7 @@ class RosemaryService:
         seg_ids: list[str] | None = None,
         confirm_remove_dark: bool = False,
         confirm_declassify: bool = False,
+        allow_resurface: bool | None = None,
         status: str | None = None,
         reason: str | None = None,
         now: str | datetime | None = None,
@@ -1594,6 +1677,14 @@ class RosemaryService:
                 confirm_declassify=confirm_declassify,
                 reason=reason,
                 now_dt=now_dt,
+                now_str=now_str,
+            )
+        if action == "set_resurface":
+            return self._mend_set_resurface(
+                entry_id=entry_id,
+                part_id=part_id,
+                allow_resurface=allow_resurface,
+                reason=reason,
                 now_str=now_str,
             )
         if action == "soft_delete":
@@ -1925,6 +2016,7 @@ class RosemaryService:
             new_version = int(entry["version"]) + 1
             new_has_dark = 1 if new_dark_segs else 0
             new_has_light = any(seg["sensitivity"] == "light" for seg in final_segments)
+            new_allow_resurface = 1 if any(bool(seg.get("allow_resurface", True)) for seg in final_segments) else 0
             new_raw_json = json.dumps(final_segments, ensure_ascii=False)
             new_sha = self._compute_content_sha256(
                 target_type=doc["doc_type"],
@@ -1939,6 +2031,7 @@ class RosemaryService:
                 SET raw_segments_json   = ?,
                     content_sha256      = ?,
                     has_dark            = ?,
+                    allow_resurface     = ?,
                     version             = ?,
                     derivation_status   = 'pending',
                     derivation_attempts = 0,
@@ -1946,7 +2039,7 @@ class RosemaryService:
                     updated_at          = ?
                 WHERE id = ?
                 """,
-                (new_raw_json, new_sha, new_has_dark, new_version, now_str, entry_id),
+                (new_raw_json, new_sha, new_has_dark, new_allow_resurface, new_version, now_str, entry_id),
             )
             self._record_and_prune_revisions(
                 conn,
@@ -2152,6 +2245,7 @@ class RosemaryService:
                 )
 
             new_version = current_version + 1
+            new_allow_resurface = 1 if any(bool(seg.get("allow_resurface", True)) for seg in restored_segments) else 0
             new_raw_json = json.dumps(restored_segments, ensure_ascii=False)
             new_sha = self._compute_content_sha256(
                 target_type=doc["doc_type"],
@@ -2166,6 +2260,7 @@ class RosemaryService:
                 SET raw_segments_json   = ?,
                     content_sha256      = ?,
                     has_dark            = ?,
+                    allow_resurface     = ?,
                     version             = ?,
                     derivation_status   = 'pending',
                     derivation_attempts = 0,
@@ -2173,7 +2268,7 @@ class RosemaryService:
                     updated_at          = ?
                 WHERE id = ?
                 """,
-                (new_raw_json, new_sha, int(restored_has_dark), new_version, now_str, entry_id),
+                (new_raw_json, new_sha, int(restored_has_dark), new_allow_resurface, new_version, now_str, entry_id),
             )
             self._record_and_prune_revisions(
                 conn,
@@ -2370,6 +2465,18 @@ class RosemaryService:
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
             if sensitivity == "dark":
+                # If external dark derivation is disabled, remove external part & cue vectors on newly darkened parts.
+                if not self.config.allow_external_dark_derivation and affected_part_ids:
+                    part_ph = ",".join("?" for _ in affected_part_ids)
+                    conn.execute(
+                        f"DELETE FROM part_cue_embeddings WHERE part_id IN ({part_ph})",
+                        affected_part_ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM part_embeddings WHERE part_id IN ({part_ph})",
+                        affected_part_ids,
+                    )
+
                 # ZERO-WINDOW ATOMIC SEAL + ONE-WAY RATCHET in ONE BEGIN IMMEDIATE transaction.
                 if doc["doc_type"] == "diary" and doc["diary_date"]:
                     self._reconcile_summary_zero_window(
@@ -2416,6 +2523,135 @@ class RosemaryService:
             "changed_to_light_seg_ids": changed_to_light_seg_ids,
             "has_dark": bool(new_has_dark),
             "ratcheted": ratcheted,
+        }
+
+    def _mend_set_resurface(
+        self,
+        *,
+        entry_id: str | None,
+        part_id: str | None,
+        allow_resurface: bool | None,
+        reason: str | None,
+        now_str: str,
+    ) -> dict[str, Any]:
+        if not isinstance(allow_resurface, bool):
+            raise ValidationError(
+                "allow_resurface (bool) is required for set_resurface",
+                code="invalid_allow_resurface",
+            )
+        cleaned_entry_id = entry_id.strip() if isinstance(entry_id, str) and entry_id.strip() else None
+        cleaned_part_id = part_id.strip() if isinstance(part_id, str) and part_id.strip() else None
+        if cleaned_entry_id is None and cleaned_part_id is None:
+            raise ValidationError(
+                "set_resurface requires entry_id or part_id",
+                code="missing_target",
+            )
+
+        flag_int = 1 if allow_resurface else 0
+
+        with self.db.write_tx() as conn:
+            if cleaned_part_id is not None:
+                part_row = conn.execute(
+                    "SELECT id, entry_id, doc_id, seg_id, deleted_at FROM parts WHERE id = ?",
+                    (cleaned_part_id,),
+                ).fetchone()
+                if part_row is None or part_row["deleted_at"] is not None:
+                    raise NotFoundError(f"Part not found: {cleaned_part_id}", code="part_not_found")
+                if cleaned_entry_id is not None and part_row["entry_id"] != cleaned_entry_id:
+                    raise ValidationError(
+                        f"Part {cleaned_part_id} does not belong to entry {cleaned_entry_id}",
+                        code="target_mismatch",
+                    )
+                target_entry_id = str(part_row["entry_id"])
+                entry, doc = self._find_entry_with_doc(conn, target_entry_id)
+                if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
+                    raise NotFoundError(f"Entry is in trash: {target_entry_id}", code="entry_deleted")
+                if doc["doc_type"] == "boot":
+                    raise PermissionDeniedError(
+                        f"Cannot change allow_resurface on boot document '{doc['slug']}'; "
+                        "boot documents never participate in automatic resurfacing.",
+                        code="boot_resurface_not_allowed",
+                    )
+
+                conn.execute(
+                    "UPDATE parts SET allow_resurface = ? WHERE id = ?",
+                    (flag_int, cleaned_part_id),
+                )
+                updated_part_ids = [cleaned_part_id]
+
+                # Recompute entry-level allow_resurface from active parts and sync segment if uniform.
+                active_parts = conn.execute(
+                    "SELECT seg_id, allow_resurface FROM parts WHERE entry_id = ? AND deleted_at IS NULL",
+                    (target_entry_id,),
+                ).fetchall()
+                new_entry_allow = 1 if any(int(r["allow_resurface"]) == 1 for r in active_parts) else 0
+
+                seg_id = str(part_row["seg_id"])
+                same_seg_flags = {int(r["allow_resurface"]) for r in active_parts if str(r["seg_id"]) == seg_id}
+                segments = json.loads(entry["raw_segments_json"])
+                if len(same_seg_flags) == 1:
+                    seg_flag_bool = next(iter(same_seg_flags)) == 1
+                    for seg in segments:
+                        if seg.get("seg_id") == seg_id:
+                            seg["allow_resurface"] = seg_flag_bool
+                new_raw_json = json.dumps(segments, ensure_ascii=False)
+                conn.execute(
+                    """
+                    UPDATE entries
+                    SET allow_resurface = ?, raw_segments_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_entry_allow, new_raw_json, now_str, target_entry_id),
+                )
+            else:
+                assert cleaned_entry_id is not None
+                target_entry_id = cleaned_entry_id
+                entry, doc = self._find_entry_with_doc(conn, target_entry_id)
+                if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
+                    raise NotFoundError(f"Entry is in trash: {target_entry_id}", code="entry_deleted")
+                if doc["doc_type"] == "boot":
+                    raise PermissionDeniedError(
+                        f"Cannot change allow_resurface on boot document '{doc['slug']}'; "
+                        "boot documents never participate in automatic resurfacing.",
+                        code="boot_resurface_not_allowed",
+                    )
+
+                segments = json.loads(entry["raw_segments_json"])
+                for seg in segments:
+                    seg["allow_resurface"] = allow_resurface
+                new_raw_json = json.dumps(segments, ensure_ascii=False)
+                new_entry_allow = flag_int
+
+                conn.execute(
+                    """
+                    UPDATE entries
+                    SET allow_resurface = ?, raw_segments_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (flag_int, new_raw_json, now_str, target_entry_id),
+                )
+                updated_part_ids = [
+                    str(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM parts WHERE entry_id = ? AND deleted_at IS NULL",
+                        (target_entry_id,),
+                    ).fetchall()
+                ]
+                conn.execute(
+                    "UPDATE parts SET allow_resurface = ? WHERE entry_id = ? AND deleted_at IS NULL",
+                    (flag_int, target_entry_id),
+                )
+
+        return {
+            "action": "set_resurface",
+            "entry_id": target_entry_id,
+            "doc_id": doc["id"],
+            "part_id": cleaned_part_id,
+            "allow_resurface": allow_resurface,
+            "entry_allow_resurface": bool(new_entry_allow),
+            "updated_part_ids": updated_part_ids,
+            "updated_part_count": len(updated_part_ids),
+            "reason": reason,
         }
 
     def _mend_soft_delete(
@@ -2589,7 +2825,7 @@ class RosemaryService:
                 )
                 restored_entry_ids = [entry_id]
                 restored_parts = conn.execute(
-                    "SELECT id, content, sensitivity FROM parts WHERE entry_id = ?",
+                    "SELECT id, content, cues_json, sensitivity FROM parts WHERE entry_id = ?",
                     (entry_id,),
                 ).fetchall()
                 conn.execute("UPDATE parts SET deleted_at = NULL WHERE entry_id = ?", (entry_id,))
@@ -2615,7 +2851,7 @@ class RosemaryService:
                     (now_str, target_doc["id"]),
                 )
                 restored_parts = conn.execute(
-                    "SELECT id, content, sensitivity FROM parts WHERE doc_id = ? AND deleted_at IS NOT NULL",
+                    "SELECT id, content, cues_json, sensitivity FROM parts WHERE doc_id = ? AND deleted_at IS NOT NULL",
                     (target_doc["id"],),
                 ).fetchall()
                 conn.execute(
@@ -2623,13 +2859,20 @@ class RosemaryService:
                     (target_doc["id"],),
                 )
 
-            # Re-insert FTS5 rows from parts.content while reusing existing part_embeddings untouched!
+            # Re-insert FTS5 rows from parts.content + cues_json while reusing existing embeddings untouched!
             has_restored_light = False
             for part in restored_parts:
                 if part["sensitivity"] == "light":
                     has_restored_light = True
                 conn.execute("DELETE FROM parts_fts WHERE part_id = ?", (part["id"],))
-                tokens = self.tokenizer.tokenize_for_fts(part["content"])
+                cues: list[str] = []
+                if part["cues_json"]:
+                    try:
+                        cues = normalize_cues(json.loads(part["cues_json"]))
+                    except (TypeError, ValueError):
+                        cues = []
+                fts_text = "\n".join([part["content"], *cues]) if cues else part["content"]
+                tokens = self.tokenizer.tokenize_for_fts(fts_text)
                 conn.execute(
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part["id"], tokens),
@@ -3365,6 +3608,7 @@ class RosemaryService:
 
         if part_ids:
             placeholders = ",".join("?" for _ in part_ids)
+            conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({placeholders})", part_ids)
             conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({placeholders})", part_ids)
             conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({placeholders})", part_ids)
             conn.execute(
@@ -3551,6 +3795,169 @@ class RosemaryService:
         }
 
     # ------------------------------------------------------------------
+    # Recall Observability Logs (v1.1 recall_logs)
+    # ------------------------------------------------------------------
+
+    def record_recall_log(
+        self,
+        *,
+        mode: str,
+        query_preview: str,
+        effective_query: str | None = None,
+        candidate_count: int = 0,
+        gate_used: bool = False,
+        gate_status: str = "skipped",
+        pref_hits_count: int = 0,
+        selected_part_ids: list[str] | None = None,
+        zero_reason: str | None = None,
+        latency_ms: int = 0,
+        now: str | datetime | None = None,
+    ) -> int:
+        """Persist a lightweight observability row in `recall_logs` (including 0-recall calls)."""
+        eff_mode = "dark" if mode == "dark" else "light"
+        _, now_str = self._resolve_now(now)
+        cleaned_preview = _compact_snippet(query_preview, 120) if query_preview else ""
+        cleaned_eff = _compact_snippet(effective_query, 200) if effective_query else None
+        selected = [str(pid) for pid in (selected_part_ids or []) if str(pid).strip()]
+        selected_json = json.dumps(selected, ensure_ascii=False)
+        with self.db.write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO recall_logs (
+                    mode, query_preview, effective_query, candidate_count,
+                    gate_used, gate_status, pref_hits_count, selected_count,
+                    selected_part_ids_json, zero_reason, latency_ms, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eff_mode,
+                    cleaned_preview,
+                    cleaned_eff,
+                    max(0, int(candidate_count)),
+                    1 if gate_used else 0,
+                    str(gate_status or "skipped"),
+                    max(0, int(pref_hits_count)),
+                    len(selected),
+                    selected_json,
+                    zero_reason,
+                    max(0, int(latency_ms)),
+                    now_str,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_recall_logs(
+        self,
+        *,
+        include_dark: bool = False,
+        mode: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List recent `/recall-hook` observability logs with strict light/dark isolation."""
+        self._validate_pagination(limit, offset)
+        if mode is not None and mode not in _VALID_SENSITIVITIES:
+            raise ValidationError(
+                f"Invalid recall_logs mode {mode!r}; expected 'light' or 'dark'",
+                code="invalid_mode",
+            )
+        if not include_dark and mode == "dark":
+            return {"logs": [], "total": 0, "limit": limit, "offset": offset}
+
+        clauses = ["1 = 1"]
+        params: list[Any] = []
+        if not include_dark:
+            clauses.append("mode = 'light'")
+        elif mode is not None:
+            clauses.append("mode = ?")
+            params.append(mode)
+
+        where_sql = " AND ".join(clauses)
+        with self.db.read_conn() as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM recall_logs WHERE {where_sql}",
+                    params,
+                ).fetchone()["cnt"]
+            )
+            rows = conn.execute(
+                f"""
+                SELECT
+                    id, mode, query_preview, effective_query, candidate_count,
+                    gate_used, gate_status, pref_hits_count, selected_count,
+                    selected_part_ids_json, zero_reason, latency_ms, created_at
+                FROM recall_logs
+                WHERE {where_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+        logs: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                part_ids = json.loads(r["selected_part_ids_json"]) if r["selected_part_ids_json"] else []
+                if not isinstance(part_ids, list):
+                    part_ids = []
+            except (TypeError, ValueError):
+                part_ids = []
+            logs.append(
+                {
+                    "id": int(r["id"]),
+                    "mode": r["mode"],
+                    "query_preview": r["query_preview"],
+                    "effective_query": r["effective_query"],
+                    "candidate_count": int(r["candidate_count"]),
+                    "gate_used": bool(r["gate_used"]),
+                    "gate_status": r["gate_status"],
+                    "pref_hits_count": int(r["pref_hits_count"]),
+                    "selected_count": int(r["selected_count"]),
+                    "selected_part_ids": part_ids,
+                    "zero_reason": r["zero_reason"],
+                    "latency_ms": int(r["latency_ms"]),
+                    "created_at": r["created_at"],
+                }
+            )
+        return {
+            "logs": logs,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def purge_old_recall_logs(
+        self,
+        *,
+        retention_days: int = 30,
+        now: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Rolling cleanup for `recall_logs` older than `retention_days` (default 30d)."""
+        if not _is_strict_int(retention_days) or retention_days < 1:
+            raise ValidationError("retention_days must be an integer >= 1", code="invalid_retention_days")
+        now_dt, _ = self._resolve_now(now)
+        cutoff_dt = now_dt - timedelta(days=retention_days)
+        to_delete: list[int] = []
+        with self.db.write_tx() as conn:
+            rows = conn.execute("SELECT id, created_at FROM recall_logs").fetchall()
+            for row in rows:
+                try:
+                    row_dt = parse_iso(row["created_at"], default_tz=self.config.user_tz)
+                except (TypeError, ValueError):
+                    continue
+                if row_dt < cutoff_dt:
+                    to_delete.append(int(row["id"]))
+            if to_delete:
+                placeholders = ",".join("?" for _ in to_delete)
+                conn.execute(f"DELETE FROM recall_logs WHERE id IN ({placeholders})", to_delete)
+        return {
+            "purged_count": len(to_delete),
+            "retention_days": retention_days,
+            "cutoff": cutoff_dt.isoformat(timespec="seconds"),
+        }
+
+    # ------------------------------------------------------------------
     # Public Tool D: recall (Chinese hybrid BM25 + LIKE + Vector RRF)
     # ------------------------------------------------------------------
 
@@ -3566,6 +3973,7 @@ class RosemaryService:
         include_superseded: bool = False,
         include_archived: bool = True,
         only_key: bool = False,
+        only_resurfaceable: bool = False,
         context_window: int = 1,
         limit: int = 8,
         exclude_doc_types: Iterable[str] | None = None,
@@ -3577,10 +3985,18 @@ class RosemaryService:
         now: str | datetime | None = None,
     ) -> dict[str, Any]:
         """Hybrid/exact/flashback retrieval over Rosemary parts with strict light/dark & model isolation."""
-        effective_min_vec_sim = (
-            min_vector_similarity
-            if min_vector_similarity is not None
-            else getattr(self.config, "min_vector_similarity", None)
+        active_embed_model = (
+            self.embed_provider.model_name.strip()
+            if (
+                self.embed_provider is not None
+                and isinstance(getattr(self.embed_provider, "model_name", None), str)
+                and self.embed_provider.model_name.strip()
+            )
+            else None
+        )
+        floor_res = self.config.resolve_vector_similarity_floor(
+            model_name=active_embed_model,
+            explicit_override=min_vector_similarity,
         )
         return recall_parts(
             self.db,
@@ -3594,12 +4010,14 @@ class RosemaryService:
             include_superseded=include_superseded,
             include_archived=include_archived,
             only_key=only_key,
+            only_resurfaceable=only_resurfaceable,
             context_window=context_window,
             limit=limit,
             exclude_doc_types=exclude_doc_types,
             exclude_entry_ids=exclude_entry_ids,
             min_score=min_score,
-            min_vector_similarity=effective_min_vec_sim,
+            min_vector_similarity=floor_res.threshold,
+            vector_calibrated=floor_res.calibrated,
             embed_provider=self.embed_provider,
             flashback_seed=flashback_seed,
             exclude_recent_days=exclude_recent_days,
@@ -3646,13 +4064,13 @@ class RosemaryService:
 
         windows = compute_wake_windows(today_date) if mode != "code" else None
 
-        # Lazy-seal overdue past days/weeks when an llm_provider is attached; fail gracefully if offline.
-        if mode != "code" and lazy_seal and self.llm_provider is not None:
+        # Lazy-seal overdue past days/weeks when a summary llm_provider is attached; fail gracefully if offline.
+        if mode != "code" and lazy_seal and self.summary_llm_provider is not None:
             try:
                 seal_overdue_summaries(
                     self.db,
                     config=self.config,
-                    llm_provider=self.llm_provider,
+                    llm_provider=self.summary_llm_provider,
                     now=now_str,
                     tracks=(track,),
                     include_dirty=True,
