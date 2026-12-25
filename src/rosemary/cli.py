@@ -85,6 +85,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     service = _build_service(config, with_providers=True)
     app = create_app(
         service,
+        mcp_stateless_http=config.mcp_stateless_http,
         enable_embedded_worker=config.embedded_worker_enabled,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)

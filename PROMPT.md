@@ -12,12 +12,12 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 |---|---|---|---|
 | **1 期** | **`wake`** | 开机只读加载视图 | `mode`: `"day"`（**默认，白昼明聊，零暗区泄露**） / `"night"`（夜色完整视图：明+暗摘要 + `boot:intimate` + 活跃暗区主题本目录） / `"code"`（清净写代码视图：`boot:profile` + `boot:rules` + `boot:code_rules` + 活跃明区 `code` 主题本 + 代码频道明信片，不塞日常流水账）；可选 `profile`、`channel`、`token_budget`。**MCP 出口严格瘦身为 `{"mode", "rendered_text", "truncated"}`**（绝不重复吐 3 份原文，且不在 `rendered_text` 前放 `current_time` 等动态字段以保住 Prompt Cache）；默认严格只读不阻塞封账（`lazy_seal=False`，过往封账由内置后台线程执行），今日未摘要兜底片段设条数上限（默认 10 条）。 |
 | **1 期** | **`ink`** | 落墨写入 / 追加原文 | `target_type`: `"diary"` / `"topic"` / `"boot"`；`topic` 支持轻分类 `category`（默认 `"code"`，可选 `"idea"` / `"personal"` 等）与 `fixed_sensitivity`（`"light"` / `"dark"`）；支持 `idempotency_key`、`allow_duplicate=False`（默认 5 分钟防重并回执 `dedup_reason`）；`segments: [{content, sensitivity, verbatim?, playful?, keep_longer?}]`；秒落盘并立即可被关键词检索。 |
-| **1 期** | **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"`；`list_docs` 支持可选 `category` 过滤；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`；固定返回 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`。 |
-| **1 期** | **`recall`** | 混合检索旧记忆（BM25 + 向量 RRF / 走神闪回） | `mode`: `"hybrid"`（默认） / `"exact"` / `"flashback"`（`scope` 为空时默认**仅抽 `diary`**，自动排除 `boot`/`topic` 与近 7 天，无更早记录时直接返回空数组不硬抽近 7 天）；默认 `include_dark=False`、`include_superseded=False`、`include_archived=True`、`context_window=1`、`limit=8`；向量通道受 `min_vector_similarity` 硬底线门控（允许 0 召回，宁缺毋滥），长口语句自动去停用词并走实词 `OR`；`date_from`/`date_to` 对日记严格按 `diary_date` 过滤。 |
-| **1 期** | **`mend`** | 修补 / 撤回 / 调密级 / 软删 / 恢复 / 结项 / 冲突治理 / 重试 | `action`: `"patch_entry"` / `"edit_entry"` / `"undo_entry"` / `"set_sensitivity"` / `"soft_delete"` / `"restore"` / `"set_doc_status"` / `"supersede_part"`（确认冲突并将旧片段过期沉底） / `"dismiss_conflict"`（忽略误报冲突） / `"retry_derivation"`。`undo_entry` 若导致暗段降密或被移除同样强制校验 `confirm_declassify + reason` / `confirm_remove_dark`、重跑露骨词表并在恢复明区 `boot` 时刷新分词词典。**绝不提供 `purge`**。 |
-| **1.5 期** | **`bookmark`** | 活状态书签与多窗接力打卡 | `action`: `"list"` / `"upsert"` / `"append_log"` / `"close"`；`kind`: `"since"`（过切天自动 `+1`，超 30 天未更新温和提醒） / `"countdown"`（截止日锚点，到期自动收起） / `"ongoing"`；`append_log` 写入独立 `bookmark_logs` 表防多窗并发覆盖；`upsert`/`append_log` 支持 `idempotency_key`（同 key 不同内容 409 拒收）；默认 `include_dark=False`。 |
-| **1.5 期** | **`remind`** | 独立待办与定时 / 周期提醒 | `action`: `"list"` / `"upsert"` / `"complete"` / `"snooze"` / `"delete"`；支持 `due_at` 与 `recurrence`（`"daily"` / `"weekly"` / `"monthly"` / `"yearly"` / `"every_n_days"`）；未到期或延后中的提醒不占 `wake` 视野；`upsert` 支持 `idempotency_key`（409 冲突保护）；默认 `include_dark=False`。 |
-| **1.5 期** | **`postcard`** | 分频道留历史跨窗交接明信片 | `action`: `"write"` / `"list"` / `"archive"`；按 `channel`（如 `"talk"` / `"code"` / 自定义频道，不区分大小写）隔离；`write` 永远新增不互顶并支持 `idempotency_key`；`list`/`wake` 严格只读（绝不阅后即焚）；`archive` 归档但保留历史；默认 `include_dark=False`。 |
+| **1 期** | **`leaf`** | 翻页精确读原文 / 目录 / 派生状态 / 冲突清单 | `action`: `"get_doc"` / `"list_docs"` / `"get_entry"` / `"derivation_status"` / `"list_conflicts"`（支持可选 `status`: `"pending"` 默认 / `"superseded"` / `"dismissed"` / `"all"`）；`list_docs` 支持可选 `category` 过滤；默认 `include_dark=False`、`include_archived=False`、`include_deleted=False`；固定返回 `occurred_start`、`recorded_tz`、`diary_date` 与 `created_at`；各 `action` 严格校验参数白名单（混传非当前 action 参数报 `400 unsupported_parameters`）。 |
+| **1 期** | **`recall`** | 混合检索旧记忆（BM25 + 向量 RRF / 走神闪回） | `mode`: `"hybrid"`（默认） / `"exact"` / `"flashback"`（`scope` 为空时默认**仅抽 `diary`**，自动排除 `boot`/`topic` 与近 7 天，无更早记录时直接返回空数组不硬抽近 7 天）；默认 `include_dark=False`、`include_superseded=False`、`include_archived=True`、`context_window=1`、`limit=8`；返回 `total`（本页条数）、`total_matched`（真实命中总数）与 `has_more`，每条命中含 `author` 来源标注；向量通道受 `min_vector_similarity` 硬底线门控（允许 0 召回，宁缺毋滥），长口语句自动去停用词并走实词 `OR`；`date_from`/`date_to` 对日记严格按 `diary_date` 过滤。 |
+| **1 期** | **`mend`** | 修补 / 撤回 / 调密级 / 软删 / 恢复 / 结项 / 冲突治理 / 重试 | `action`: `"patch_entry"` / `"edit_entry"` / `"undo_entry"` / `"set_sensitivity"` / `"set_resurface"` / `"soft_delete"` / `"restore"` / `"set_doc_status"` / `"supersede_part"` / `"dismiss_conflict"` / `"retry_derivation"`。**写路径默认 `include_dark=False`**（暗区对象隐藏为 404，修改混合条目中的暗段需显式 `include_dark=True`）；4 类高危操作（暗→明降密、`edit_entry` 移除/降密暗段、`undo_entry` 降密/移除暗段、`soft_delete(doc_id=...)` 整本软删）实行**两阶段预览 + 300 秒一次性 `confirm_token`**（旧布尔参数 `confirm_declassify` / `confirm_remove_dark` 不可绕过 `confirm_token`）；`soft_delete`/`restore` 禁止同时传 `entry_id` 与 `doc_id`；**禁止软删任何 `boot:*` 文档**；**绝不提供 `purge`**。 |
+| **1.5 期** | **`bookmark`** | 活状态书签与多窗接力打卡 | `action`: `"list"` / `"upsert"` / `"append_log"` / `"close"`；`list` 支持可选 `bookmark_id` 读取单条书签的**全部可见打卡日志 `logs`**；`kind`: `"since"`（过切天自动 `+1`，超 30 天未更新温和提醒） / `"countdown"`（截止日锚点，到期自动收起） / `"ongoing"`；`append_log` 写入独立 `bookmark_logs` 表并支持 600 秒短窗防重与 `idempotency_key`；读写暗区书签均需 `include_dark=True`（默认 `False` 隐藏为 404）。 |
+| **1.5 期** | **`remind`** | 独立待办与定时 / 周期提醒 | `action`: `"list"` / `"upsert"` / `"complete"` / `"snooze"` / `"delete"`；支持 `due_at`（周期提醒保留 `anchor_due_at` 防止月末/闰日漂移）与 `recurrence`（`"daily"` / `"weekly"` / `"monthly"` / `"yearly"` / `"every_n_days"`）；`complete` 支持可选 `idempotency_key`（重试绝不二次推进周期），一次性提醒重复 `complete` 幂等返回 `already_completed=True`；未到期或延后中的提醒不占 `wake` 视野；读写暗区提醒均需 `include_dark=True`（默认 `False` 隐藏为 404）。 |
+| **1.5 期** | **`postcard`** | 分频道留历史跨窗交接明信片 | `action`: `"write"` / `"list"` / `"archive"`；按 `channel`（如 `"talk"` / `"code"` / 自定义频道，不区分大小写）隔离；`write` 永远新增不互顶，支持 `idempotency_key` 与 600 秒短窗防重；`list`/`wake` 严格只读（绝不阅后即焚）；`archive` 归档暗区明信片需 `include_dark=True`（默认 `False` 隐藏为 404）。 |
 
 ---
 
@@ -38,9 +38,9 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 
 ## 三、明暗隔离、单向棘轮与外发隐私边界
 
-1. **默认明区，暗区必须显式开启**：
+1. **默认明区，暗区必须显式开启（读写双向存在性隔离）**：
    - 日常对话默认调用 `wake(mode="day")`（白昼明聊）；只有在明确进入私密/亲密语境且模型支持时，才调用 `wake(mode="night")`（夜色完整聊）。
-   - `leaf`、`recall`、`bookmark(list)`、`remind(list)`、`postcard(list)` 均默认 `include_dark=False`；**严禁在明聊窗口无故开启 `include_dark=True`**。
+   - 不仅是读路径，`mend`、`bookmark`、`remind`、`postcard` 的**全部写路径均默认 `include_dark=False`**；在 `include_dark=False` 下操作纯暗区文档/条目/片段/冲突/书签/提醒/明信片会直接返回与不存在 ID 完全一致的 `404`（零存在性泄露）；修改含暗段的混合条目（除仅匹配明段的 `patch_entry` 和明段升暗 `set_sensitivity(dark)` 外）必须显式传 `include_dark=True`（否则报 `403 dark_access_required`）。
    - 明区视图（`day` / `code` / `include_dark=False`）下零存在性泄露：连暗区日期戳、暗区主题本名字、暗区条数（含列表 `total`）、回收站暗区条数、暗区派生报错数与暗区裁剪 ID 都不会透出一个字。
 2. **明暗分段提交，不要混写**：
    - 一个对话窗口里若同时包含日常明区内容和私密暗区内容，调用 `ink` 时务必将明/暗拆成不同的 `segments`（分别标 `sensitivity: "light"` 和 `sensitivity: "dark"`），或分两次提交；不要把明暗混在同一段文字里让程序猜测。
@@ -66,8 +66,9 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
   - 先用 `leaf(action="get_doc", doc_id="boot:rules")` 确认当前 `entry_id` 与 `version`。
   - 传入 `expected_version`（乐观锁）与 `patches: [{"old_text": "...", "new_text": "..."}]` 做局部精准替换。
   - `patch_entry` 严格要求每个 `old_text` **精确命中 1 次**，未命中或命中多处都会整次报错回滚，绝不破坏其他小节或丢失细节。
-- 仅在确实需要大面积重组整条内容时才使用 `mend(action="edit_entry")`；若修改涉及移除已有暗段，必须显式传 `confirm_remove_dark=True`。
-- 改错了随时用 `mend(action="undo_entry", entry_id=..., expected_version=...)` 撤回（开机本至少保留最近 30 版且 90 天内不删；普通日记/主题本保留最近 5 版）。注意：若撤回目标版本会导致已有暗段降密或被移除，同样必须显式传 `confirm_declassify=True + reason` / `confirm_remove_dark=True`。
+- 仅在确实需要大面积重组整条内容时才使用 `mend(action="edit_entry")`；若修改涉及移除或降密已有暗段，服务端会先返回两阶段预览与 300 秒一次性 `confirm_token`（`requires_confirmation=True`），核对 `preview` 后携带相同参数与 `confirm_token` 再次调用方可落盘（旧参数 `confirm_remove_dark=True` 不会绕过二次确认）。
+- 改错了随时用 `mend(action="undo_entry", entry_id=..., expected_version=...)` 撤回（开机本至少保留最近 30 版且 90 天内不删；普通日记/主题本保留最近 5 版）。若撤回目标版本会导致已有暗段降密或被移除，同样走两阶段 `confirm_token` 预览确认（涉及降密仍须先提供非空 `reason`）。
+- **开机底色本禁止软删**：对任何 `boot:*` 文档或条目调用 `mend(action="soft_delete")` 会被直接拒绝（`403 boot_delete_not_allowed`），更新请使用 `patch_entry` 或 `edit_entry`。
 
 ---
 
@@ -79,6 +80,7 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 - **`verbatim: true`（关键原话）**：
   - 适用于值得原字原句保留的金句、承诺、精确配置或用户原话。
   - 标为 `verbatim: true` 的 segment **绕过低成本派生模型，代码直通原样落盘为检索 `part`**，绝不被便宜模型改写失真。
+  - **引号与原话边界提醒**：在 `ink`、`mend(patch_entry/edit_entry)` 的非 `verbatim` 正文或 `postcard(write)` 正文中若出现成对中文引号（`「…」` / `“…”`），回执会附带 `quote_reminder` 提醒确认是否为逐字原话；若通过 `patch_entry` / `edit_entry` 修改了 `author="user_quote"` 条目的正文，服务端会自动将 `author` 降级为 `"mixed"` 并回执 `author_downgraded=True`；`wake` 静态区在渲染任何日/周摘要前会附带「仅为压缩概览，不是逐字原话；核对请调 `leaf`」声明。
 - **`playful: true`（玩笑 / play）**：
   - 适用于调侃、反话、角色扮演、夸张玩笑等非字面事实内容，帮助摘要与后续检索将其与客观事实区分，避免误判为现实冲突。
 
@@ -105,9 +107,9 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
   - **`since`（自动 `+1` 近况）**：如感冒恢复第几天、出差第几天、几天没亲密。未传 `anchor_date` 时默认取当前业务日；每次越过 `DAY_CUTOFF` 自动 `+1`；若持续超过 **30 天** 未更新，系统会在 `bookmark(list)` 和 `wake` 中附一句温和提醒，确认仍在持续或可以关闭（调用一次 `append_log` 即刷新计时并消除陈旧提醒）。
   - **`countdown`（截止日倒计时锚点）**：如筹备生日、发版上线，**必填 `anchor_date`（严格 `YYYY-MM-DD`）**。到期当天仍可见，过期后自动从 `wake` 与默认列表收起（`include_closed=True` 仍可回看）。
   - **`ongoing`（长期进行态）**：无强制日期锚点，可选配 `expires_at` 自动到期收起。
-- **独立纯追加打卡 (`action="append_log"`)**：
+- **独立纯追加打卡 (`action="append_log"`) 与全量回看**：
   - 多窗口并行筹备同一件事时，**切勿反复 `upsert` 覆盖正文**；请调用 `bookmark(action="append_log", bookmark_id=..., content=..., window_id=..., idempotency_key=...)`。
-  - 每次追加写入独立 **`bookmark_logs`** 表，天然并发安全零覆盖；`wake` 自动展示最近 **5 条**打卡记录。
+  - 每次追加写入独立 **`bookmark_logs`** 表，天然并发安全零覆盖（未传 `idempotency_key` 时自带 600 秒同内容防重）；`wake` 自动展示最近 **5 条**打卡记录，若还有更早记录会明确提示调用 `bookmark(action="list", bookmark_id="...")` 查看全部未截断 `logs`。
 - **作用域 (`scope`: `"global"` | `"talk"` | `"code"`)**：
   - `wake(day)` 加载明区 `global` + `talk`；`wake(night)` 加载明+暗 `global` + `talk`；`wake(code)` 仅加载明区 `global`（极简一行不刷屏）+ 明区 `code`（附带最近打卡记录）。
 - **收尾与防重**：结束近况调用 `bookmark(action="close", bookmark_id=...)`（幂等；关闭后拒绝继续 `append_log`）；`upsert` 与 `append_log` 均支持可选 `idempotency_key`（同 key 不同内容报 409）。
@@ -119,7 +121,7 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
   - 填了未来 `due_at`（支持纯日期 `YYYY-MM-DD`，按 `DAY_CUTOFF` 对齐，或完整带时区 ISO8601）的提醒在到期前**绝不占开机视野**，到期才自动浮现。
 - **周期重复 (`recurrence`)**：
   - 支持 `"daily"` / `"weekly"` / `"monthly"` / `"yearly"` / `"every_n_days"`（`every_n_days` 必填正整数 `recurrence_interval`）。
-  - 对周期提醒调用 `complete` 不会终结它，而是按日历规则（如 1 月 31 日 → 2 月 28 日 / 闰年 2 月 29 日妥善截断，逾期直接推进到严格大于当前时间的下一次触发点）自动滚动到下一期；对一次性提醒调用 `complete` 则标记完成并从活跃视图隐藏。
+  - 对周期提醒调用 `complete` 不会终结它，而是基于原始锚点 `anchor_due_at` 按日历规则（如 1 月 31 日 → 2 月 28 日 → 3 月 31 日；2024-02-29 → 2025-02-28 → … → 2028-02-29，不漂移且严格大于 `max(now, due_at)`）滚动到下一期；支持传可选 `idempotency_key` 防止重试二次推进。对一次性提醒重复调用 `complete` 幂等返回 `already_completed=True`（不再报 409）。
 - **延后与软删**：
   - 暂时不想处理时调用 `snooze`（传绝对时间 `snoozed_until` 或相对 `snooze_minutes` / `snooze_hours` / `snooze_days` 之一），延后期内从 `wake` 隐身，到点自动重新出现；
   - 不再需要时调用 `delete` 软删除（`include_deleted=True` 可查）；`upsert` 支持可选 `idempotency_key`（409 冲突保护）。
@@ -138,10 +140,11 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 1. **双保险防重与透明回执（绝不静默吞数据）**：
    - **`idempotency_key`**（适用于 `ink`、`bookmark(upsert/append_log)`、`remind(upsert)`、`postcard(write)`）：网络抖动重试时传稳定 key；同 key 同内容幂等返回原对象并标 `deduplicated=True, dedup_reason="idempotency_key"`；**同 key 不同内容直接报 409 (`idempotency_conflict`) 拒绝**；**1.5 期对象若原记录为 `dark` 而重放请求传 `light`，一律报 409 拒绝，绝不泄露暗区对象**。
    - **`ink` 5 分钟窗口防重与 `allow_duplicate`**：未传 `idempotency_key` 时，5 分钟内向同一文档重复写入完全相同的内容会命中窗口防重并返回 `deduplicated=True, dedup_reason="recent_window"`；若确实需要短时间内重复落盘，可显式传 **`allow_duplicate=True`** 跳过时间窗口（注意：`idempotency_key` 仍始终生效）。
-2. **30 天回收站**：
-   - 模型删除记忆只能调用 `mend(action="soft_delete", entry_id=..., reason="...")`（**必填 `reason`**），进入 30 天回收站（满 30 天由后台定时任务自动到期清理）。
-   - 删错随时用 `mend(action="restore", entry_id=...)` 瞬间还原（零向量重算费用）。
-   - 若回收站非空，`wake` 动态区会提醒剩余条数与最早清理天数（明聊仅统计明区）。
+2. **30 天回收站与整本删除二次确认**：
+   - 模型删除单条记忆调用 `mend(action="soft_delete", entry_id=..., reason="...")`（**必填 `reason`**，禁止同时传 `entry_id` 和 `doc_id`，禁止软删 `boot:*`），直接进入 30 天回收站（满 30 天由后台定时任务自动到期清理）。
+   - 删除整本非 boot 文档（`mend(action="soft_delete", doc_id=..., reason="...")`）强制走两阶段预览 + 300 秒一次性 `confirm_token` 确认。
+   - 删错随时用 `mend(action="restore", entry_id=...)` 或 `mend(action="restore", doc_id=...)` 瞬间还原（零向量重算费用）。
+   - 若回收站非空，`wake` 动态区会提醒剩余条数与最早清理天数（明聊仅统计明区）；`wake` 亦在每条兜底片段、书签、提醒、明信片上直接附带可操作 ID，并在触发条数/字数截断或超出 `token_budget` 裁剪极限时给出明确提示。
 3. **立即彻底删除 (`purge`) 仅限人类**：
    - 立即不可逆清空原文、修订历史、切片、FTS 与向量的 `purge` **绝不向 MCP 暴露**。
    - 如有立即物理删除需求，请告知用户由人类在命令行执行 `rosemary purge --entry-id <id> --yes`。

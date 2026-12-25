@@ -132,11 +132,12 @@ class InkRequest(BaseModel):
 
 
 class LeafRequest(BaseModel):
-    action: Literal["get_doc", "list_docs", "get_entry", "derivation_status"]
+    action: Literal["get_doc", "list_docs", "get_entry", "derivation_status", "list_conflicts"]
     doc_id: str | None = None
     entry_id: str | None = None
     doc_type: Literal["diary", "topic", "boot"] | None = None
     category: str | None = None
+    status: Literal["pending", "superseded", "dismissed", "all"] | None = None
     include_dark: bool = False
     include_archived: bool = False
     include_deleted: bool = False
@@ -180,6 +181,8 @@ class MendRequest(BaseModel):
     seg_ids: list[str] | None = None
     confirm_remove_dark: bool = False
     confirm_declassify: bool = False
+    confirm_token: str | None = None
+    include_dark: bool = False
     allow_resurface: bool | None = None
     status: Literal["active", "archived"] | None = None
     reason: str | None = None
@@ -294,8 +297,21 @@ def _format_recall_hook_context(
             entry_id = hit.get("entry_id") or ""
             content = " ".join(str(hit.get("content", "")).split()).strip()
             created_at = hit.get("created_at") or ""
+            is_verbatim = bool(hit.get("is_verbatim", False))
+            author = hit.get("author") or "mixed"
+            source = hit.get("source") or "raw_fallback"
+            if is_verbatim or (author == "user_quote" and source != "llm_split"):
+                provenance_tag = f"[原话/{author}]"
+            else:
+                provenance_tag = f"[{source}/{author}]"
+            trunc_suffix = (
+                f" [节选 {hit['shown_chars']}/{hit['original_chars']}字]"
+                if hit.get("truncated")
+                else ""
+            )
             lines.append(
-                f"{idx}. [{occurred_display}] ({doc_slug} / {entry_id}) {content} [archived: {created_at}]"
+                f"{idx}. [{occurred_display}] ({doc_slug} / {entry_id}) {provenance_tag} "
+                f"{content}{trunc_suffix} [archived: {created_at}]"
             )
         sections.append("\n".join(lines))
 
@@ -338,7 +354,8 @@ def _fetch_date_hint_supplement(
             f"""
             SELECT
                 p.id AS part_id, p.entry_id, p.doc_id, p.content, p.sensitivity,
-                e.occurred_start, e.recorded_tz, e.created_at,
+                p.source, p.is_verbatim,
+                e.author, e.occurred_start, e.recorded_tz, e.created_at,
                 d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
@@ -365,6 +382,9 @@ def _fetch_date_hint_supplement(
         "doc_type": row["doc_type"],
         "doc_title": row["doc_title"],
         "diary_date": row["diary_date"],
+        "source": row["source"],
+        "is_verbatim": bool(row["is_verbatim"]),
+        "author": row["author"],
         "content": row["content"],
         "sensitivity": row["sensitivity"],
         "occurred_start": row["occurred_start"],
@@ -486,7 +506,7 @@ def create_app(
     backup_rate_limit_max_failures: int = 5,
     backup_rate_limit_window_seconds: float = 60.0,
     backup_temp_dir: str | Path | None = None,
-    mcp_stateless_http: bool = False,
+    mcp_stateless_http: bool | None = None,
     mcp_json_response: bool = True,
     enable_embedded_worker: bool = False,
     embedded_worker_poll_interval: float | None = None,
@@ -509,12 +529,15 @@ def create_app(
         window_seconds=backup_rate_limit_window_seconds,
     )
 
+    effective_mcp_stateless = (
+        bool(config.mcp_stateless_http) if mcp_stateless_http is None else bool(mcp_stateless_http)
+    )
     mcp_server = create_mcp_server(service)
     mcp_starlette = create_mcp_streamable_http_app(
         mcp_server,
         streamable_http_path="/mcp",
         json_response=mcp_json_response,
-        stateless_http=mcp_stateless_http,
+        stateless_http=effective_mcp_stateless,
     )
     mcp_asgi_endpoint = mcp_starlette.routes[0].endpoint  # StreamableHTTPASGIApp
     protected_mcp_asgi = _MainAuthASGIWrapper(mcp_asgi_endpoint, config)
@@ -765,6 +788,9 @@ def create_app(
                     "doc_type": item["doc_type"],
                     "doc_title": item["doc_title"],
                     "diary_date": item["diary_date"],
+                    "source": item.get("source"),
+                    "is_verbatim": bool(item.get("is_verbatim", False)),
+                    "author": item.get("author"),
                     "content": item["content"],
                     "sensitivity": item["sensitivity"],
                     "occurred_start": item["occurred_start"],
@@ -898,10 +924,13 @@ def create_app(
         final_hits: list[dict[str, Any]] = []
         for hit in selected_hits:
             item_copy = dict(hit)
-            item_copy["content"] = _truncate_hook_content(
-                str(item_copy.get("content") or ""),
-                payload.max_chars_per_item,
-            )
+            raw_content = str(item_copy.get("content") or "")
+            orig_len = len(" ".join(raw_content.split()).strip())
+            shown_text = _truncate_hook_content(raw_content, payload.max_chars_per_item)
+            item_copy["content"] = shown_text
+            item_copy["truncated"] = orig_len > payload.max_chars_per_item
+            item_copy["original_chars"] = orig_len
+            item_copy["shown_chars"] = len(shown_text)
             final_hits.append(item_copy)
 
         context_text = _format_recall_hook_context(
@@ -990,6 +1019,7 @@ def create_app(
             entry_id=payload.entry_id,
             doc_type=payload.doc_type,
             category=payload.category,
+            status=payload.status,
             include_dark=payload.include_dark,
             include_archived=payload.include_archived,
             include_deleted=payload.include_deleted,
@@ -1037,6 +1067,8 @@ def create_app(
             seg_ids=payload.seg_ids,
             confirm_remove_dark=payload.confirm_remove_dark,
             confirm_declassify=payload.confirm_declassify,
+            confirm_token=payload.confirm_token,
+            include_dark=payload.include_dark,
             allow_resurface=payload.allow_resurface,
             status=payload.status,
             reason=payload.reason,

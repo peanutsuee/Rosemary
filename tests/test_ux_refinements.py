@@ -284,12 +284,22 @@ def test_dark_topic_ratchet_zero_leakage_and_night_listing(tmp_path: Path) -> No
     assert doc_d["fixed_sensitivity"] == "dark"
 
     # Attempt declassifying the entry dark->light: entry segment declassifies, but topic stays fixed_sensitivity='dark'!
-    svc.mend(
+    d_s1 = svc.mend(
         "set_sensitivity",
         entry_id=dt_mend["entry_id"],
         sensitivity="light",
         confirm_declassify=True,
         reason="false positive check",
+        include_dark=True,
+    )
+    assert d_s1["requires_confirmation"] is True
+    svc.mend(
+        "set_sensitivity",
+        entry_id=dt_mend["entry_id"],
+        sensitivity="light",
+        reason="false positive check",
+        confirm_token=d_s1["confirm_token"],
+        include_dark=True,
     )
     doc_d_after = svc.leaf("get_doc", doc_id="topic:mend-secret", include_dark=True)["document"]
     assert doc_d_after["fixed_sensitivity"] == "dark"
@@ -324,7 +334,7 @@ def test_dark_topic_ratchet_zero_leakage_and_night_listing(tmp_path: Path) -> No
         summary_hint="已结项不占夜色目录",
         occurred_start="2026-12-05T23:30:00+08:00",
     )
-    svc.mend("set_doc_status", doc_id="topic:archived-secret", status="archived")
+    svc.mend("set_doc_status", doc_id="topic:archived-secret", status="archived", include_dark=True)
 
     # Mark light-only entry inside dark topic A as derivation_status='failed', and add another soft-deleted light entry
     dt_trash_in_dark = svc.ink(
@@ -333,7 +343,13 @@ def test_dark_topic_ratchet_zero_leakage_and_night_listing(tmp_path: Path) -> No
         target_id="nsfw-draft",
         occurred_start="2026-12-06T09:00:00+08:00",
     )
-    svc.mend("soft_delete", entry_id=dt_trash_in_dark["entry_id"], reason="cleanup", now="2026-12-16T09:00:00+08:00")
+    svc.mend(
+        "soft_delete",
+        entry_id=dt_trash_in_dark["entry_id"],
+        reason="cleanup",
+        include_dark=True,
+        now="2026-12-16T09:00:00+08:00",
+    )
     with svc.db.write_tx() as conn:
         conn.execute(
             "UPDATE entries SET derivation_status = 'failed', derivation_error = 'secret fail' WHERE id = ?",

@@ -9,10 +9,12 @@ import json
 import math
 import random
 import re
+import secrets
 import sqlite3
+import threading
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -46,7 +48,9 @@ _VALID_AUTHORS = frozenset({"user_quote", "assistant", "human_edit", "mixed"})
 _VALID_SENSITIVITIES = frozenset({"light", "dark"})
 _VALID_DOC_STATUSES = frozenset({"active", "archived"})
 _VALID_WAKE_MODES = frozenset({"day", "night", "code"})
-_VALID_LEAF_ACTIONS = frozenset({"get_doc", "list_docs", "get_entry", "derivation_status"})
+_VALID_LEAF_ACTIONS = frozenset(
+    {"get_doc", "list_docs", "get_entry", "derivation_status", "list_conflicts"}
+)
 _VALID_MEND_ACTIONS = frozenset(
     {
         "patch_entry",
@@ -70,12 +74,233 @@ _VALID_REMIND_ACTIONS = frozenset({"list", "upsert", "complete", "snooze", "dele
 _VALID_RECURRENCES = frozenset({"daily", "weekly", "monthly", "yearly", "every_n_days"})
 _VALID_POSTCARD_ACTIONS = frozenset({"write", "list", "archive"})
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PAIRED_QUOTES_RE = re.compile(r"「[^「」]+」|“[^“”]+”")
 
 _NORMAL_REVISION_LIMIT = 5
 _BOOT_MIN_REVISIONS = 30
 _BOOT_MIN_RETENTION_DAYS = 90
 _DEDUP_WINDOW_SECONDS = 300
+_AUX_DEDUP_WINDOW_SECONDS = 600
+_CONFIRM_TOKEN_TTL_SECONDS = 300
 _WAKE_TODAY_FALLBACK_LIMIT = 10
+
+_LEAF_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "get_doc": frozenset({"doc_id", "include_dark", "include_deleted", "limit", "offset"}),
+    "list_docs": frozenset(
+        {"doc_type", "category", "include_dark", "include_archived", "include_deleted", "limit", "offset"}
+    ),
+    "get_entry": frozenset({"entry_id", "include_dark", "include_deleted"}),
+    "derivation_status": frozenset({"entry_id", "doc_id", "include_dark", "include_deleted", "limit", "offset"}),
+    "list_conflicts": frozenset({"status", "include_dark", "limit", "offset"}),
+}
+_LEAF_PARAM_DEFAULTS: dict[str, Any] = {
+    "doc_id": None,
+    "entry_id": None,
+    "doc_type": None,
+    "category": None,
+    "status": None,
+    "include_dark": False,
+    "include_archived": False,
+    "include_deleted": False,
+    "limit": 50,
+    "offset": 0,
+}
+
+_MEND_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "patch_entry": frozenset({"entry_id", "expected_version", "patches", "include_dark", "reason", "now"}),
+    "edit_entry": frozenset(
+        {
+            "entry_id",
+            "expected_version",
+            "segments",
+            "confirm_remove_dark",
+            "confirm_token",
+            "include_dark",
+            "reason",
+            "now",
+        }
+    ),
+    "undo_entry": frozenset(
+        {
+            "entry_id",
+            "expected_version",
+            "target_version",
+            "confirm_remove_dark",
+            "confirm_declassify",
+            "confirm_token",
+            "include_dark",
+            "reason",
+            "now",
+        }
+    ),
+    "set_sensitivity": frozenset(
+        {
+            "entry_id",
+            "sensitivity",
+            "seg_ids",
+            "confirm_declassify",
+            "confirm_token",
+            "include_dark",
+            "reason",
+            "now",
+        }
+    ),
+    "set_resurface": frozenset({"entry_id", "part_id", "allow_resurface", "include_dark", "reason", "now"}),
+    "soft_delete": frozenset({"entry_id", "doc_id", "confirm_token", "include_dark", "reason", "now"}),
+    "restore": frozenset({"entry_id", "doc_id", "include_dark", "now"}),
+    "set_doc_status": frozenset({"doc_id", "status", "include_dark", "now"}),
+    "retry_derivation": frozenset({"entry_id", "include_dark", "now"}),
+    "supersede_part": frozenset(
+        {"part_id", "conflict_id", "superseded_by_part_id", "include_dark", "reason", "now"}
+    ),
+    "dismiss_conflict": frozenset({"conflict_id", "include_dark", "reason", "now"}),
+}
+_MEND_PARAM_DEFAULTS: dict[str, Any] = {
+    "entry_id": None,
+    "doc_id": None,
+    "part_id": None,
+    "conflict_id": None,
+    "superseded_by_part_id": None,
+    "expected_version": None,
+    "patches": None,
+    "segments": None,
+    "target_version": None,
+    "sensitivity": None,
+    "seg_ids": None,
+    "confirm_remove_dark": False,
+    "confirm_declassify": False,
+    "confirm_token": None,
+    "include_dark": False,
+    "allow_resurface": None,
+    "status": None,
+    "reason": None,
+    "now": None,
+}
+
+_BOOKMARK_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"bookmark_id", "kind", "scope", "include_dark", "include_closed", "now", "limit", "offset"}),
+    "upsert": frozenset(
+        {
+            "bookmark_id",
+            "idempotency_key",
+            "title",
+            "kind",
+            "scope",
+            "anchor_date",
+            "expires_at",
+            "sensitivity",
+            "source_entry_id",
+            "include_dark",
+            "now",
+        }
+    ),
+    "append_log": frozenset(
+        {
+            "bookmark_id",
+            "idempotency_key",
+            "content",
+            "log_text",
+            "window_id",
+            "sensitivity",
+            "source_entry_id",
+            "include_dark",
+            "now",
+        }
+    ),
+    "close": frozenset({"bookmark_id", "include_dark", "now"}),
+}
+_BOOKMARK_PARAM_DEFAULTS: dict[str, Any] = {
+    "bookmark_id": None,
+    "idempotency_key": None,
+    "title": None,
+    "kind": None,
+    "scope": None,
+    "anchor_date": None,
+    "expires_at": None,
+    "sensitivity": None,
+    "source_entry_id": None,
+    "content": None,
+    "log_text": None,
+    "window_id": None,
+    "include_dark": False,
+    "include_closed": False,
+    "now": None,
+    "limit": 50,
+    "offset": 0,
+}
+
+_REMIND_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"include_dark", "include_completed", "include_deleted", "only_due", "now", "limit", "offset"}),
+    "upsert": frozenset(
+        {
+            "reminder_id",
+            "idempotency_key",
+            "title",
+            "notes",
+            "due_at",
+            "recurrence",
+            "recurrence_interval",
+            "sensitivity",
+            "source_entry_id",
+            "include_dark",
+            "now",
+        }
+    ),
+    "complete": frozenset({"reminder_id", "idempotency_key", "include_dark", "now"}),
+    "snooze": frozenset(
+        {
+            "reminder_id",
+            "snoozed_until",
+            "snooze_minutes",
+            "snooze_hours",
+            "snooze_days",
+            "include_dark",
+            "now",
+        }
+    ),
+    "delete": frozenset({"reminder_id", "include_dark", "now"}),
+}
+_REMIND_PARAM_DEFAULTS: dict[str, Any] = {
+    "reminder_id": None,
+    "idempotency_key": None,
+    "title": None,
+    "notes": None,
+    "due_at": None,
+    "recurrence": None,
+    "recurrence_interval": None,
+    "sensitivity": None,
+    "source_entry_id": None,
+    "snoozed_until": None,
+    "snooze_minutes": None,
+    "snooze_hours": None,
+    "snooze_days": None,
+    "include_dark": False,
+    "include_completed": False,
+    "include_deleted": False,
+    "only_due": False,
+    "now": None,
+    "limit": 50,
+    "offset": 0,
+}
+
+_POSTCARD_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
+    "list": frozenset({"channel", "include_dark", "include_archived", "now", "limit", "offset"}),
+    "write": frozenset({"idempotency_key", "channel", "content", "sensitivity", "source_entry_id", "now"}),
+    "archive": frozenset({"postcard_id", "include_dark", "now"}),
+}
+_POSTCARD_PARAM_DEFAULTS: dict[str, Any] = {
+    "postcard_id": None,
+    "idempotency_key": None,
+    "channel": None,
+    "content": None,
+    "sensitivity": None,
+    "source_entry_id": None,
+    "include_dark": False,
+    "include_archived": False,
+    "now": None,
+    "limit": 50,
+    "offset": 0,
+}
 
 
 def _new_id(prefix: str) -> str:
@@ -100,6 +325,79 @@ def _compact_snippet(text: str, max_chars: int = 160) -> str:
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def _compact_snippet_marked(text: str, max_chars: int = 160) -> str:
+    cleaned = " ".join(text.split()).strip()
+    orig_len = len(cleaned)
+    if orig_len <= max_chars:
+        return cleaned
+    return f"{cleaned[:max_chars].rstrip()}…[已截 {max_chars}/{orig_len}字]"
+
+
+def _is_default_param_value(value: Any, default_val: Any) -> bool:
+    if default_val is None:
+        return value is None
+    if isinstance(default_val, bool):
+        return isinstance(value, bool) and value is default_val
+    if isinstance(default_val, int):
+        return _is_strict_int(value) and value == default_val
+    return value == default_val
+
+
+def _validate_action_parameters(
+    *,
+    action: str,
+    allowlist_map: Mapping[str, frozenset[str]],
+    params: Mapping[str, Any],
+    defaults: Mapping[str, Any],
+) -> None:
+    allowed = allowlist_map[action]
+    unsupported: list[str] = []
+    for name, value in params.items():
+        if name in allowed:
+            continue
+        default_val = defaults.get(name, None)
+        if not _is_default_param_value(value, default_val):
+            unsupported.append(name)
+    if unsupported:
+        unsupported.sort()
+        raise ValidationError(
+            f"Unsupported parameters for action {action!r}: {', '.join(unsupported)}",
+            code="unsupported_parameters",
+            details={
+                "action": action,
+                "unsupported_parameters": unsupported,
+            },
+        )
+
+
+def _count_paired_quotes(text: str) -> int:
+    if not isinstance(text, str) or not text:
+        return 0
+    return len(_PAIRED_QUOTES_RE.findall(text))
+
+
+def _build_segments_quote_reminder(segments: Iterable[Mapping[str, Any]]) -> str | None:
+    count = 0
+    for seg in segments:
+        if not seg.get("verbatim"):
+            count += _count_paired_quotes(str(seg.get("content") or ""))
+    if count <= 0:
+        return None
+    return f"正文有 {count} 处引号（「」或 “”）。请确认是不是逐字原话；若确为原话请标 verbatim=True，不是请去掉引号。"
+
+
+def _build_postcard_quote_reminder(content: str) -> str | None:
+    count = _count_paired_quotes(content)
+    if count <= 0:
+        return None
+    return f"正文有 {count} 处引号（「」或 “”）。请确认是不是逐字原话；不是请去掉引号。"
+
+
+def _hash_canonical(obj: Any) -> str:
+    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class RosemaryService:
@@ -130,6 +428,8 @@ class RosemaryService:
         self._gate_llm_provider: LLMProvider | None = gate_llm_provider
         self._summary_llm_provider: LLMProvider | None = summary_llm_provider
         self.embed_provider: EmbeddingProvider | None = embed_provider
+        self._confirm_tokens_lock = threading.Lock()
+        self._confirm_tokens: dict[str, dict[str, Any]] = {}
         self.sync_light_boot_tokenizer()
 
     @property
@@ -166,6 +466,177 @@ class RosemaryService:
         """Load custom terms from light boot documents into the tokenizer (never dark boot docs)."""
         with self.db.read_conn() as conn:
             return load_light_boot_custom_terms(conn, self.tokenizer)
+
+    # ------------------------------------------------------------------
+    # Two-stage high-risk confirmation token store (300s TTL, one-shot)
+    # ------------------------------------------------------------------
+
+    def _prune_confirm_tokens_locked(
+        self,
+        now_dt: datetime,
+        *,
+        exclude_token: str | None = None,
+    ) -> None:
+        expired_keys = [
+            tok
+            for tok, rec in self._confirm_tokens.items()
+            if tok != exclude_token and now_dt > rec["expires_at"]
+        ]
+        for tok in expired_keys:
+            self._confirm_tokens.pop(tok, None)
+
+    def _issue_confirm_token(
+        self,
+        *,
+        action: str,
+        target_key: str,
+        state_fingerprint: str,
+        payload_digest: str,
+        include_dark: bool,
+        now_dt: datetime,
+    ) -> str:
+        token = f"cfm_{secrets.token_hex(16)}"
+        with self._confirm_tokens_lock:
+            self._prune_confirm_tokens_locked(now_dt)
+            self._confirm_tokens[token] = {
+                "action": action,
+                "target_key": target_key,
+                "state_fingerprint": state_fingerprint,
+                "payload_digest": payload_digest,
+                "include_dark": bool(include_dark),
+                "issued_at": now_dt,
+                "expires_at": now_dt + timedelta(seconds=_CONFIRM_TOKEN_TTL_SECONDS),
+                "used": False,
+            }
+        return token
+
+    def _check_confirm_token_locked(
+        self,
+        token: str,
+        *,
+        action: str,
+        target_key: str,
+        state_fingerprint: str,
+        payload_digest: str,
+        include_dark: bool,
+        now_dt: datetime,
+    ) -> dict[str, Any]:
+        record = self._confirm_tokens.get(token)
+        self._prune_confirm_tokens_locked(now_dt, exclude_token=token)
+        if record is None:
+            raise PermissionDeniedError(
+                "Invalid confirmation token.",
+                code="confirm_token_invalid",
+            )
+        if record["used"]:
+            raise PermissionDeniedError(
+                "Confirmation token has already been used.",
+                code="confirm_token_used",
+            )
+        if now_dt > record["expires_at"]:
+            self._confirm_tokens.pop(token, None)
+            raise PermissionDeniedError(
+                "Confirmation token has expired; request a new preview.",
+                code="confirm_token_expired",
+            )
+        if (
+            record["action"] != action
+            or record["target_key"] != target_key
+            or record["state_fingerprint"] != state_fingerprint
+            or record["payload_digest"] != payload_digest
+            or record["include_dark"] != bool(include_dark)
+        ):
+            raise PermissionDeniedError(
+                "Confirmation token does not match the current action, target state, or payload.",
+                code="confirm_token_mismatch",
+            )
+        return record
+
+    def _verify_confirm_token(
+        self,
+        token: str,
+        *,
+        action: str,
+        target_key: str,
+        state_fingerprint: str,
+        payload_digest: str,
+        include_dark: bool,
+        now_dt: datetime,
+    ) -> None:
+        with self._confirm_tokens_lock:
+            self._check_confirm_token_locked(
+                token,
+                action=action,
+                target_key=target_key,
+                state_fingerprint=state_fingerprint,
+                payload_digest=payload_digest,
+                include_dark=include_dark,
+                now_dt=now_dt,
+            )
+
+    def _consume_confirm_token(
+        self,
+        token: str,
+        *,
+        action: str,
+        target_key: str,
+        state_fingerprint: str,
+        payload_digest: str,
+        include_dark: bool,
+        now_dt: datetime,
+    ) -> None:
+        with self._confirm_tokens_lock:
+            record = self._check_confirm_token_locked(
+                token,
+                action=action,
+                target_key=target_key,
+                state_fingerprint=state_fingerprint,
+                payload_digest=payload_digest,
+                include_dark=include_dark,
+                now_dt=now_dt,
+            )
+            record["used"] = True
+
+    @staticmethod
+    def _build_confirmation_response(
+        *,
+        action: str,
+        token: str,
+        preview: dict[str, Any],
+        message: str,
+    ) -> dict[str, Any]:
+        return {
+            "requires_confirmation": True,
+            "action": action,
+            "confirm_token": token,
+            "expires_in_seconds": _CONFIRM_TOKEN_TTL_SECONDS,
+            "preview": preview,
+            "message": message,
+        }
+
+    @staticmethod
+    def _check_entry_dark_visibility(
+        entry: sqlite3.Row,
+        doc: sqlite3.Row,
+        *,
+        include_dark: bool,
+        entry_id: str,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Enforce dark-existence isolation on entry write paths.
+
+        Returns `(raw_segments, is_mixed_dark)` where `is_mixed_dark` is True iff
+        the entry contains dark segments (`has_dark == 1`). Pure-dark entries or
+        entries in dark-fixed documents raise `NotFoundError(entry_not_found)`
+        when `include_dark=False`.
+        """
+        raw_segments: list[dict[str, Any]] = json.loads(entry["raw_segments_json"])
+        if not include_dark:
+            if doc["fixed_sensitivity"] == "dark":
+                raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
+            if not any(seg.get("sensitivity") == "light" for seg in raw_segments):
+                raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
+        is_mixed_dark = int(entry["has_dark"]) == 1
+        return raw_segments, is_mixed_dark
 
     # ------------------------------------------------------------------
     # Time, normalization, and hashing helpers
@@ -1235,20 +1706,27 @@ class RosemaryService:
                     (idem_key,),
                 ).fetchone()
                 if existing_idem is not None:
-                    if existing_idem["content_sha256"] != content_sha256:
-                        raise ConflictError(
-                            f"idempotency_key {idem_key!r} already exists with different content.",
-                            code="idempotency_conflict",
-                            details={
-                                "idempotency_key": idem_key,
-                                "existing_entry_id": existing_idem["id"],
-                            },
-                        )
                     existing_doc = conn.execute(
                         "SELECT * FROM documents WHERE id = ?",
                         (existing_idem["doc_id"],),
                     ).fetchone()
-                    return {
+                    if existing_idem["content_sha256"] != content_sha256:
+                        existing_is_dark = int(existing_idem["has_dark"]) == 1 or (
+                            existing_doc is not None and existing_doc["fixed_sensitivity"] == "dark"
+                        )
+                        incoming_is_light_only = (
+                            not any(s["sensitivity"] == "dark" for s in submitted_segments)
+                            and fixed_sensitivity != "dark"
+                        )
+                        err_details: dict[str, Any] = {"idempotency_key": idem_key}
+                        if not (existing_is_dark and incoming_is_light_only):
+                            err_details["existing_entry_id"] = existing_idem["id"]
+                        raise ConflictError(
+                            f"idempotency_key {idem_key!r} already exists with different content.",
+                            code="idempotency_conflict",
+                            details=err_details,
+                        )
+                    idem_result: dict[str, Any] = {
                         "entry_id": existing_idem["id"],
                         "doc_id": existing_idem["doc_id"],
                         "doc_slug": existing_doc["slug"] if existing_doc else slug,
@@ -1268,6 +1746,14 @@ class RosemaryService:
                         "auto_upgraded_segments": [],
                         "reactivated": False,
                     }
+                    try:
+                        existing_segs = json.loads(existing_idem["raw_segments_json"])
+                    except (TypeError, ValueError):
+                        existing_segs = submitted_segments
+                    idem_quote_rem = _build_segments_quote_reminder(existing_segs)
+                    if idem_quote_rem is not None:
+                        idem_result["quote_reminder"] = idem_quote_rem
+                    return idem_result
 
             # 2. Look up or create target document
             doc = self._find_doc(conn, slug)
@@ -1302,7 +1788,7 @@ class RosemaryService:
                         recent_dt = parse_iso(recent["created_at"], default_tz=self.config.user_tz)
                         delta_sec = (server_now_dt - recent_dt).total_seconds()
                         if 0 <= delta_sec <= _DEDUP_WINDOW_SECONDS:
-                            return {
+                            win_result: dict[str, Any] = {
                                 "entry_id": recent["id"],
                                 "doc_id": recent["doc_id"],
                                 "doc_slug": doc["slug"],
@@ -1322,6 +1808,14 @@ class RosemaryService:
                                 "auto_upgraded_segments": [],
                                 "reactivated": False,
                             }
+                            try:
+                                recent_segs = json.loads(recent["raw_segments_json"])
+                            except (TypeError, ValueError):
+                                recent_segs = submitted_segments
+                            win_quote_rem = _build_segments_quote_reminder(recent_segs)
+                            if win_quote_rem is not None:
+                                win_result["quote_reminder"] = win_quote_rem
+                            return win_result
 
                 # Topic auto-reactivation
                 if target_type == "topic" and doc["status"] == "archived":
@@ -1597,6 +2091,9 @@ class RosemaryService:
             result["fixed_sensitivity"] = doc_fixed_sens or "light"
         if notice:
             result["notice"] = notice
+        quote_reminder = _build_segments_quote_reminder(final_segments)
+        if quote_reminder is not None:
+            result["quote_reminder"] = quote_reminder
         return result
 
     # ------------------------------------------------------------------
@@ -1620,6 +2117,8 @@ class RosemaryService:
         seg_ids: list[str] | None = None,
         confirm_remove_dark: bool = False,
         confirm_declassify: bool = False,
+        confirm_token: str | None = None,
+        include_dark: bool = False,
         allow_resurface: bool | None = None,
         status: str | None = None,
         reason: str | None = None,
@@ -1636,6 +2135,38 @@ class RosemaryService:
                 f"Unsupported mend action {action!r}; expected one of {sorted(_VALID_MEND_ACTIONS)}",
                 code="invalid_action",
             )
+        _validate_action_parameters(
+            action=action,
+            allowlist_map=_MEND_ALLOWED_PARAMS,
+            params={
+                "entry_id": entry_id,
+                "doc_id": doc_id,
+                "part_id": part_id,
+                "conflict_id": conflict_id,
+                "superseded_by_part_id": superseded_by_part_id,
+                "expected_version": expected_version,
+                "patches": patches,
+                "segments": segments,
+                "target_version": target_version,
+                "sensitivity": sensitivity,
+                "seg_ids": seg_ids,
+                "confirm_remove_dark": confirm_remove_dark,
+                "confirm_declassify": confirm_declassify,
+                "confirm_token": confirm_token,
+                "include_dark": include_dark,
+                "allow_resurface": allow_resurface,
+                "status": status,
+                "reason": reason,
+                "now": now,
+            },
+            defaults=_MEND_PARAM_DEFAULTS,
+        )
+
+        cleaned_confirm_token: str | None = None
+        if confirm_token is not None:
+            if not isinstance(confirm_token, str):
+                raise ValidationError("confirm_token must be a string", code="invalid_confirm_token")
+            cleaned_confirm_token = confirm_token.strip() or None
 
         now_dt, now_str = self._resolve_now(now)
 
@@ -1644,6 +2175,7 @@ class RosemaryService:
                 entry_id=entry_id,
                 expected_version=expected_version,
                 patches=patches,
+                include_dark=include_dark,
                 reason=reason,
                 now_dt=now_dt,
                 now_str=now_str,
@@ -1655,6 +2187,8 @@ class RosemaryService:
                 segments=segments,
                 reason=reason,
                 confirm_remove_dark=confirm_remove_dark,
+                confirm_token=cleaned_confirm_token,
+                include_dark=include_dark,
                 now_dt=now_dt,
                 now_str=now_str,
             )
@@ -1665,6 +2199,8 @@ class RosemaryService:
                 target_version=target_version,
                 confirm_remove_dark=confirm_remove_dark,
                 confirm_declassify=confirm_declassify,
+                confirm_token=cleaned_confirm_token,
+                include_dark=include_dark,
                 reason=reason,
                 now_dt=now_dt,
                 now_str=now_str,
@@ -1675,6 +2211,8 @@ class RosemaryService:
                 sensitivity=sensitivity,
                 seg_ids=seg_ids,
                 confirm_declassify=confirm_declassify,
+                confirm_token=cleaned_confirm_token,
+                include_dark=include_dark,
                 reason=reason,
                 now_dt=now_dt,
                 now_str=now_str,
@@ -1684,6 +2222,7 @@ class RosemaryService:
                 entry_id=entry_id,
                 part_id=part_id,
                 allow_resurface=allow_resurface,
+                include_dark=include_dark,
                 reason=reason,
                 now_str=now_str,
             )
@@ -1691,6 +2230,8 @@ class RosemaryService:
             return self._mend_soft_delete(
                 entry_id=entry_id,
                 doc_id=doc_id,
+                confirm_token=cleaned_confirm_token,
+                include_dark=include_dark,
                 reason=reason,
                 now_dt=now_dt,
                 now_str=now_str,
@@ -1699,12 +2240,14 @@ class RosemaryService:
             return self._mend_restore(
                 entry_id=entry_id,
                 doc_id=doc_id,
+                include_dark=include_dark,
                 now_str=now_str,
             )
         if action == "set_doc_status":
             return self._mend_set_doc_status(
                 doc_id=doc_id,
                 status=status,
+                include_dark=include_dark,
                 now_str=now_str,
             )
         if action == "supersede_part":
@@ -1712,17 +2255,20 @@ class RosemaryService:
                 part_id=part_id,
                 conflict_id=conflict_id,
                 superseded_by_part_id=superseded_by_part_id,
+                include_dark=include_dark,
                 reason=reason,
                 now_str=now_str,
             )
         if action == "dismiss_conflict":
             return self._mend_dismiss_conflict(
                 conflict_id=conflict_id,
+                include_dark=include_dark,
                 reason=reason,
             )
         # retry_derivation
         return self._mend_retry_derivation(
             entry_id=entry_id,
+            include_dark=include_dark,
             now_str=now_str,
         )
 
@@ -1732,6 +2278,7 @@ class RosemaryService:
         entry_id: str | None,
         expected_version: int | None,
         patches: list[dict[str, str]] | None,
+        include_dark: bool,
         reason: str | None,
         now_dt: datetime,
         now_str: str,
@@ -1745,6 +2292,9 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
+            old_segments, _ = self._check_entry_dark_visibility(
+                entry, doc, include_dark=include_dark, entry_id=entry_id
+            )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             if int(entry["version"]) != expected_version:
@@ -1754,10 +2304,9 @@ class RosemaryService:
                     details={"expected_version": expected_version, "actual_version": int(entry["version"])},
                 )
 
-            old_segments = json.loads(entry["raw_segments_json"])
             working_segments = copy.deepcopy(old_segments)
 
-            # Strict sequential matching: every old_text must match EXACTLY ONCE across all segments.
+            # Strict sequential matching: every old_text must match EXACTLY ONCE across visible segments.
             for patch_idx, patch in enumerate(patches):
                 if not isinstance(patch, dict):
                     raise ValidationError(f"Patch #{patch_idx} must be a dict", code="invalid_patches")
@@ -1777,6 +2326,8 @@ class RosemaryService:
                 match_seg_index: int | None = None
                 total_matches = 0
                 for seg_idx, seg in enumerate(working_segments):
+                    if not include_dark and seg.get("sensitivity") != "light":
+                        continue
                     cnt = seg["content"].count(old_text)
                     if cnt > 0:
                         total_matches += cnt
@@ -1836,6 +2387,10 @@ class RosemaryService:
                     now_str=now_str,
                 )
 
+            body_changed = [seg["content"] for seg in old_segments] != [seg["content"] for seg in final_segments]
+            author_downgraded = entry["author"] == "user_quote" and body_changed
+            new_author = "mixed" if author_downgraded else entry["author"]
+
             new_version = int(entry["version"]) + 1
             new_has_dark = 1 if any(seg["sensitivity"] == "dark" for seg in final_segments) else 0
             new_has_light = any(seg["sensitivity"] == "light" for seg in final_segments)
@@ -1843,7 +2398,7 @@ class RosemaryService:
             new_sha = self._compute_content_sha256(
                 target_type=doc["doc_type"],
                 slug=doc["slug"],
-                author=entry["author"],
+                author=new_author,
                 segments=final_segments,
             )
 
@@ -1852,6 +2407,7 @@ class RosemaryService:
                 UPDATE entries
                 SET raw_segments_json   = ?,
                     content_sha256      = ?,
+                    author              = ?,
                     has_dark            = ?,
                     version             = ?,
                     derivation_status   = 'pending',
@@ -1860,7 +2416,7 @@ class RosemaryService:
                     updated_at          = ?
                 WHERE id = ?
                 """,
-                (new_raw_json, new_sha, new_has_dark, new_version, now_str, entry_id),
+                (new_raw_json, new_sha, new_author, new_has_dark, new_version, now_str, entry_id),
             )
             self._record_and_prune_revisions(
                 conn,
@@ -1924,15 +2480,28 @@ class RosemaryService:
         if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
             self.sync_light_boot_tokenizer()
 
-        return {
+        reported_has_dark = bool(new_has_dark) if include_dark else bool(auto_upgraded_segments)
+        result: dict[str, Any] = {
             "entry_id": entry_id,
             "doc_id": doc["id"],
             "version": new_version,
-            "has_dark": bool(new_has_dark),
+            "has_dark": reported_has_dark,
             "auto_upgraded_segments": auto_upgraded_segments,
             "ratcheted": ratcheted,
             "part_ids": part_ids,
         }
+        if author_downgraded:
+            result["author"] = "mixed"
+            result["author_downgraded"] = True
+        segs_for_quote = (
+            final_segments
+            if include_dark
+            else [seg for seg in final_segments if seg.get("sensitivity") == "light"]
+        )
+        quote_reminder = _build_segments_quote_reminder(segs_for_quote)
+        if quote_reminder is not None:
+            result["quote_reminder"] = quote_reminder
+        return result
 
     def _mend_edit_entry(
         self,
@@ -1942,9 +2511,12 @@ class RosemaryService:
         segments: list[dict[str, Any]] | None,
         reason: str | None,
         confirm_remove_dark: bool,
+        confirm_token: str | None,
+        include_dark: bool,
         now_dt: datetime,
         now_str: str,
     ) -> dict[str, Any]:
+        _ = confirm_remove_dark  # Preserved for schema compatibility; never bypasses confirm_token.
         if not entry_id:
             raise ValidationError("entry_id is required for edit_entry", code="missing_entry_id")
         if expected_version is None or not _is_strict_int(expected_version):
@@ -1953,6 +2525,14 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
+            old_segments, is_mixed_dark = self._check_entry_dark_visibility(
+                entry, doc, include_dark=include_dark, entry_id=entry_id
+            )
+            if not include_dark and is_mixed_dark:
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             if int(entry["version"]) != expected_version:
@@ -1962,11 +2542,20 @@ class RosemaryService:
                     details={"expected_version": expected_version, "actual_version": int(entry["version"])},
                 )
 
-            old_segments = json.loads(entry["raw_segments_json"])
             old_dark = [seg for seg in old_segments if seg["sensitivity"] == "dark"]
             old_had_light = any(seg["sensitivity"] == "light" for seg in old_segments)
 
-            # Dark removal guard
+            # Validate sensitivity guard before confirmation preview so boot/input errors fail early.
+            final_segments, auto_upgraded_segments = self._apply_sensitivity_guard(
+                doc_type=doc["doc_type"],
+                doc_slug=doc["slug"],
+                fixed_sensitivity=doc["fixed_sensitivity"],
+                segments=submitted_segments,
+            )
+
+            # Two-stage confirmation guard when removing or downgrading any existing dark segment.
+            needs_confirm = False
+            confirm_binding: tuple[str, str, str] | None = None
             if old_dark:
                 new_dark = [seg for seg in submitted_segments if seg["sensitivity"] == "dark"]
                 old_dark_ids = {seg["seg_id"] for seg in old_dark}
@@ -1974,19 +2563,68 @@ class RosemaryService:
                 downgraded_or_removed = len(new_dark) < len(old_dark) or any(
                     sid not in new_by_id or new_by_id[sid]["sensitivity"] != "dark" for sid in old_dark_ids
                 )
-                if downgraded_or_removed and not confirm_remove_dark:
-                    raise PermissionDeniedError(
-                        "Editing an entry to remove or downgrade existing dark segments requires "
-                        "confirm_remove_dark=True.",
-                        code="confirm_remove_dark_required",
+                if downgraded_or_removed:
+                    needs_confirm = True
+                    target_key = f"entry:{entry_id}"
+                    state_fingerprint = _hash_canonical(
+                        {
+                            "version": int(entry["version"]),
+                            "content_sha256": entry["content_sha256"],
+                            "updated_at": entry["updated_at"],
+                        }
                     )
-
-            final_segments, auto_upgraded_segments = self._apply_sensitivity_guard(
-                doc_type=doc["doc_type"],
-                doc_slug=doc["slug"],
-                fixed_sensitivity=doc["fixed_sensitivity"],
-                segments=submitted_segments,
-            )
+                    payload_digest = _hash_canonical(
+                        {
+                            "expected_version": expected_version,
+                            "segments": submitted_segments,
+                            "reason": (reason or "").strip(),
+                        }
+                    )
+                    confirm_binding = (target_key, state_fingerprint, payload_digest)
+                    if confirm_token is None:
+                        affected_segs = [
+                            seg
+                            for seg in old_dark
+                            if seg["seg_id"] not in new_by_id or new_by_id[seg["seg_id"]]["sensitivity"] != "dark"
+                        ]
+                        if not affected_segs:
+                            affected_segs = list(old_dark)
+                        token = self._issue_confirm_token(
+                            action="edit_entry",
+                            target_key=target_key,
+                            state_fingerprint=state_fingerprint,
+                            payload_digest=payload_digest,
+                            include_dark=include_dark,
+                            now_dt=now_dt,
+                        )
+                        return self._build_confirmation_response(
+                            action="edit_entry",
+                            token=token,
+                            preview={
+                                "entry_id": entry_id,
+                                "doc_id": doc["id"],
+                                "doc_slug": doc["slug"],
+                                "version": int(entry["version"]),
+                                "affected_seg_ids": [s["seg_id"] for s in affected_segs],
+                                "affected_segments": [
+                                    {"seg_id": s["seg_id"], "snippet": _compact_snippet(s["content"], 100)}
+                                    for s in affected_segs
+                                ],
+                            },
+                            message=(
+                                "此编辑将移除或降密已有暗区片段。请核对 preview 后在 300 秒内携带相同参数与 "
+                                "confirm_token 再次调用 mend(action='edit_entry') 确认执行。"
+                            ),
+                        )
+                    self._verify_confirm_token(
+                        confirm_token,
+                        action="edit_entry",
+                        target_key=target_key,
+                        state_fingerprint=state_fingerprint,
+                        payload_digest=payload_digest,
+                        include_dark=include_dark,
+                        now_dt=now_dt,
+                    )
 
             old_light_ids = {seg["seg_id"] for seg in old_segments if seg["sensitivity"] == "light"}
             new_dark_segs = [seg for seg in final_segments if seg["sensitivity"] == "dark"]
@@ -2013,6 +2651,10 @@ class RosemaryService:
                     now_str=now_str,
                 )
 
+            body_changed = [seg["content"] for seg in old_segments] != [seg["content"] for seg in final_segments]
+            author_downgraded = entry["author"] == "user_quote" and body_changed
+            new_author = "mixed" if author_downgraded else entry["author"]
+
             new_version = int(entry["version"]) + 1
             new_has_dark = 1 if new_dark_segs else 0
             new_has_light = any(seg["sensitivity"] == "light" for seg in final_segments)
@@ -2021,7 +2663,7 @@ class RosemaryService:
             new_sha = self._compute_content_sha256(
                 target_type=doc["doc_type"],
                 slug=doc["slug"],
-                author=entry["author"],
+                author=new_author,
                 segments=final_segments,
             )
 
@@ -2030,6 +2672,7 @@ class RosemaryService:
                 UPDATE entries
                 SET raw_segments_json   = ?,
                     content_sha256      = ?,
+                    author              = ?,
                     has_dark            = ?,
                     allow_resurface     = ?,
                     version             = ?,
@@ -2039,7 +2682,7 @@ class RosemaryService:
                     updated_at          = ?
                 WHERE id = ?
                 """,
-                (new_raw_json, new_sha, new_has_dark, new_allow_resurface, new_version, now_str, entry_id),
+                (new_raw_json, new_sha, new_author, new_has_dark, new_allow_resurface, new_version, now_str, entry_id),
             )
             self._record_and_prune_revisions(
                 conn,
@@ -2100,10 +2743,21 @@ class RosemaryService:
                 now_str=now_str,
             )
 
+            if needs_confirm and confirm_token is not None and confirm_binding is not None:
+                self._consume_confirm_token(
+                    confirm_token,
+                    action="edit_entry",
+                    target_key=confirm_binding[0],
+                    state_fingerprint=confirm_binding[1],
+                    payload_digest=confirm_binding[2],
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+
         if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
             self.sync_light_boot_tokenizer()
 
-        return {
+        result: dict[str, Any] = {
             "entry_id": entry_id,
             "doc_id": doc["id"],
             "version": new_version,
@@ -2112,6 +2766,13 @@ class RosemaryService:
             "ratcheted": ratcheted,
             "part_ids": part_ids,
         }
+        if author_downgraded:
+            result["author"] = "mixed"
+            result["author_downgraded"] = True
+        quote_reminder = _build_segments_quote_reminder(final_segments)
+        if quote_reminder is not None:
+            result["quote_reminder"] = quote_reminder
+        return result
 
     def _mend_undo_entry(
         self,
@@ -2121,10 +2782,13 @@ class RosemaryService:
         target_version: int | None,
         confirm_remove_dark: bool,
         confirm_declassify: bool,
+        confirm_token: str | None,
+        include_dark: bool,
         reason: str | None,
         now_dt: datetime,
         now_str: str,
     ) -> dict[str, Any]:
+        _ = (confirm_remove_dark, confirm_declassify)  # Schema compatibility only; never bypasses confirm_token.
         if not entry_id:
             raise ValidationError("entry_id is required for undo_entry", code="missing_entry_id")
         if expected_version is None or not _is_strict_int(expected_version):
@@ -2132,6 +2796,14 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
+            old_segments, is_mixed_dark = self._check_entry_dark_visibility(
+                entry, doc, include_dark=include_dark, entry_id=entry_id
+            )
+            if not include_dark and is_mixed_dark:
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             current_version = int(entry["version"])
@@ -2172,15 +2844,29 @@ class RosemaryService:
                     code="revision_not_found",
                 )
 
-            old_segments = json.loads(entry["raw_segments_json"])
             old_had_light = any(seg["sensitivity"] == "light" for seg in old_segments)
             old_dark = [seg for seg in old_segments if seg["sensitivity"] == "dark"]
             old_dark_count = len(old_dark)
             old_light_ids = {seg["seg_id"] for seg in old_segments if seg["sensitivity"] == "light"}
 
             raw_restored_segments = json.loads(rev["raw_segments_json"])
+            if not include_dark and any(seg.get("sensitivity") == "dark" for seg in raw_restored_segments):
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
 
-            # Guard against unconfirmed declassification or removal of existing dark segments via undo.
+            # Re-run explicit-wordlist hard floor & boot single-sensitivity enforcement on restored revision.
+            restored_segments, auto_upgraded_segments = self._apply_sensitivity_guard(
+                doc_type=doc["doc_type"],
+                doc_slug=doc["slug"],
+                fixed_sensitivity=doc["fixed_sensitivity"],
+                segments=raw_restored_segments,
+            )
+
+            # Two-stage confirmation guard when target revision declassifies or removes existing dark segments.
+            needs_confirm = False
+            confirm_binding: tuple[str, str, str] | None = None
             if old_dark:
                 restored_by_id = {seg["seg_id"]: seg for seg in raw_restored_segments}
                 would_declassify_dark = any(
@@ -2190,31 +2876,78 @@ class RosemaryService:
                 would_remove_dark = any(seg["seg_id"] not in restored_by_id for seg in old_dark)
 
                 if would_declassify_dark:
-                    if not confirm_declassify:
-                        raise PermissionDeniedError(
-                            "Undoing an entry that declassifies existing dark segments requires "
-                            "confirm_declassify=True.",
-                            code="confirm_declassify_required",
-                        )
                     if not isinstance(reason, str) or not reason.strip():
                         raise ValidationError(
                             "Undoing an entry that declassifies existing dark segments requires a non-empty reason.",
                             code="reason_required",
                         )
-                if would_remove_dark and not confirm_remove_dark:
-                    raise PermissionDeniedError(
-                        "Undoing an entry that removes existing dark segments requires "
-                        "confirm_remove_dark=True.",
-                        code="confirm_remove_dark_required",
-                    )
 
-            # Re-run explicit-wordlist hard floor & boot single-sensitivity enforcement on restored revision.
-            restored_segments, auto_upgraded_segments = self._apply_sensitivity_guard(
-                doc_type=doc["doc_type"],
-                doc_slug=doc["slug"],
-                fixed_sensitivity=doc["fixed_sensitivity"],
-                segments=raw_restored_segments,
-            )
+                if would_declassify_dark or would_remove_dark:
+                    needs_confirm = True
+                    target_key = f"entry:{entry_id}"
+                    state_fingerprint = _hash_canonical(
+                        {
+                            "version": current_version,
+                            "content_sha256": entry["content_sha256"],
+                            "updated_at": entry["updated_at"],
+                        }
+                    )
+                    payload_digest = _hash_canonical(
+                        {
+                            "expected_version": expected_version,
+                            "target_version": int(rev["version"]),
+                            "reason": (reason or "").strip(),
+                        }
+                    )
+                    confirm_binding = (target_key, state_fingerprint, payload_digest)
+                    if confirm_token is None:
+                        affected_segs = [
+                            seg
+                            for seg in old_dark
+                            if (
+                                seg["seg_id"] not in restored_by_id
+                                or restored_by_id[seg["seg_id"]]["sensitivity"] != "dark"
+                            )
+                        ]
+                        token = self._issue_confirm_token(
+                            action="undo_entry",
+                            target_key=target_key,
+                            state_fingerprint=state_fingerprint,
+                            payload_digest=payload_digest,
+                            include_dark=include_dark,
+                            now_dt=now_dt,
+                        )
+                        return self._build_confirmation_response(
+                            action="undo_entry",
+                            token=token,
+                            preview={
+                                "entry_id": entry_id,
+                                "doc_id": doc["id"],
+                                "doc_slug": doc["slug"],
+                                "version": current_version,
+                                "target_version": int(rev["version"]),
+                                "would_declassify_dark": would_declassify_dark,
+                                "would_remove_dark": would_remove_dark,
+                                "affected_seg_ids": [s["seg_id"] for s in affected_segs],
+                                "affected_segments": [
+                                    {"seg_id": s["seg_id"], "snippet": _compact_snippet(s["content"], 100)}
+                                    for s in affected_segs
+                                ],
+                            },
+                            message=(
+                                "此撤回操作将降密或移除已有暗区片段。请核对 preview 后在 300 秒内携带相同参数与 "
+                                "confirm_token 再次调用 mend(action='undo_entry') 确认执行。"
+                            ),
+                        )
+                    self._verify_confirm_token(
+                        confirm_token,
+                        action="undo_entry",
+                        target_key=target_key,
+                        state_fingerprint=state_fingerprint,
+                        payload_digest=payload_digest,
+                        include_dark=include_dark,
+                        now_dt=now_dt,
+                    )
 
             restored_dark_segs = [seg for seg in restored_segments if seg["sensitivity"] == "dark"]
             restored_has_dark = bool(restored_dark_segs)
@@ -2329,6 +3062,17 @@ class RosemaryService:
                 now_str=now_str,
             )
 
+            if needs_confirm and confirm_token is not None and confirm_binding is not None:
+                self._consume_confirm_token(
+                    confirm_token,
+                    action="undo_entry",
+                    target_key=confirm_binding[0],
+                    state_fingerprint=confirm_binding[1],
+                    payload_digest=confirm_binding[2],
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+
         if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
             self.sync_light_boot_tokenizer()
 
@@ -2350,10 +3094,13 @@ class RosemaryService:
         sensitivity: str | None,
         seg_ids: list[str] | None,
         confirm_declassify: bool,
+        confirm_token: str | None,
+        include_dark: bool,
         reason: str | None,
         now_dt: datetime,
         now_str: str,
     ) -> dict[str, Any]:
+        _ = confirm_declassify  # Schema compatibility only; never bypasses confirm_token.
         if not entry_id:
             raise ValidationError("entry_id is required for set_sensitivity", code="missing_entry_id")
         if sensitivity not in _VALID_SENSITIVITIES:
@@ -2364,6 +3111,14 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
+            segments, is_mixed_dark = self._check_entry_dark_visibility(
+                entry, doc, include_dark=include_dark, entry_id=entry_id
+            )
+            if not include_dark and sensitivity == "light" and is_mixed_dark:
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             if doc["doc_type"] == "boot":
@@ -2373,14 +3128,20 @@ class RosemaryService:
                     code="boot_fixed_sensitivity",
                 )
 
-            segments = json.loads(entry["raw_segments_json"])
             by_id = {seg["seg_id"]: seg for seg in segments}
             if seg_ids is None:
-                target_seg_ids = [seg["seg_id"] for seg in segments]
+                if include_dark:
+                    target_seg_ids = [seg["seg_id"] for seg in segments]
+                else:
+                    target_seg_ids = [seg["seg_id"] for seg in segments if seg["sensitivity"] == "light"]
             else:
                 if not isinstance(seg_ids, list) or len(seg_ids) == 0:
                     raise ValidationError("seg_ids must be a non-empty list when provided", code="invalid_seg_ids")
-                missing = [sid for sid in seg_ids if sid not in by_id]
+                missing = [
+                    sid
+                    for sid in seg_ids
+                    if sid not in by_id or (not include_dark and by_id[sid]["sensitivity"] == "dark")
+                ]
                 if missing:
                     raise NotFoundError(
                         f"Segments not found in entry {entry_id}: {missing}",
@@ -2388,17 +3149,75 @@ class RosemaryService:
                     )
                 target_seg_ids = list(dict.fromkeys(seg_ids))
 
-            if sensitivity == "light":
-                if not confirm_declassify:
-                    raise PermissionDeniedError(
-                        "Declassifying dark -> light requires confirm_declassify=True.",
-                        code="confirm_declassify_required",
-                    )
+            declassifying_seg_ids = (
+                [sid for sid in target_seg_ids if by_id[sid]["sensitivity"] == "dark"]
+                if sensitivity == "light"
+                else []
+            )
+            needs_confirm = False
+            confirm_binding: tuple[str, str, str] | None = None
+            if declassifying_seg_ids:
                 if not isinstance(reason, str) or not reason.strip():
                     raise ValidationError(
                         "Declassifying dark -> light requires a non-empty reason.",
                         code="reason_required",
                     )
+                needs_confirm = True
+                target_key = f"entry:{entry_id}"
+                state_fingerprint = _hash_canonical(
+                    {
+                        "version": int(entry["version"]),
+                        "content_sha256": entry["content_sha256"],
+                        "updated_at": entry["updated_at"],
+                    }
+                )
+                payload_digest = _hash_canonical(
+                    {
+                        "sensitivity": sensitivity,
+                        "target_seg_ids": target_seg_ids,
+                        "reason": reason.strip(),
+                    }
+                )
+                confirm_binding = (target_key, state_fingerprint, payload_digest)
+                if confirm_token is None:
+                    token = self._issue_confirm_token(
+                        action="set_sensitivity",
+                        target_key=target_key,
+                        state_fingerprint=state_fingerprint,
+                        payload_digest=payload_digest,
+                        include_dark=include_dark,
+                        now_dt=now_dt,
+                    )
+                    return self._build_confirmation_response(
+                        action="set_sensitivity",
+                        token=token,
+                        preview={
+                            "entry_id": entry_id,
+                            "doc_id": doc["id"],
+                            "doc_slug": doc["slug"],
+                            "version": int(entry["version"]),
+                            "target_sensitivity": sensitivity,
+                            "affected_seg_ids": declassifying_seg_ids,
+                            "affected_segments": [
+                                {"seg_id": sid, "snippet": _compact_snippet(by_id[sid]["content"], 100)}
+                                for sid in declassifying_seg_ids
+                            ],
+                            "reason": reason.strip(),
+                        },
+                        message=(
+                            "此操作将把暗区片段降密为明区。请核对 preview 后在 300 秒内携带相同参数与 "
+                            "confirm_token 再次调用 mend(action='set_sensitivity') 确认执行。"
+                        ),
+                    )
+                self._verify_confirm_token(
+                    confirm_token,
+                    action="set_sensitivity",
+                    target_key=target_key,
+                    state_fingerprint=state_fingerprint,
+                    payload_digest=payload_digest,
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
 
             changed_to_dark_seg_ids: list[str] = []
             changed_to_light_seg_ids: list[str] = []
@@ -2513,6 +3332,17 @@ class RosemaryService:
                         now_str=now_str,
                     )
 
+            if needs_confirm and confirm_token is not None and confirm_binding is not None:
+                self._consume_confirm_token(
+                    confirm_token,
+                    action="set_sensitivity",
+                    target_key=confirm_binding[0],
+                    state_fingerprint=confirm_binding[1],
+                    payload_digest=confirm_binding[2],
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+
         return {
             "entry_id": entry_id,
             "doc_id": doc["id"],
@@ -2531,6 +3361,7 @@ class RosemaryService:
         entry_id: str | None,
         part_id: str | None,
         allow_resurface: bool | None,
+        include_dark: bool,
         reason: str | None,
         now_str: str,
     ) -> dict[str, Any]:
@@ -2552,10 +3383,20 @@ class RosemaryService:
         with self.db.write_tx() as conn:
             if cleaned_part_id is not None:
                 part_row = conn.execute(
-                    "SELECT id, entry_id, doc_id, seg_id, deleted_at FROM parts WHERE id = ?",
+                    """
+                    SELECT p.id, p.entry_id, p.doc_id, p.seg_id, p.sensitivity, p.deleted_at,
+                           d.fixed_sensitivity AS doc_fixed_sensitivity
+                    FROM parts p
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.id = ?
+                    """,
                     (cleaned_part_id,),
                 ).fetchone()
                 if part_row is None or part_row["deleted_at"] is not None:
+                    raise NotFoundError(f"Part not found: {cleaned_part_id}", code="part_not_found")
+                if not include_dark and (
+                    part_row["sensitivity"] == "dark" or part_row["doc_fixed_sensitivity"] == "dark"
+                ):
                     raise NotFoundError(f"Part not found: {cleaned_part_id}", code="part_not_found")
                 if cleaned_entry_id is not None and part_row["entry_id"] != cleaned_entry_id:
                     raise ValidationError(
@@ -2607,6 +3448,14 @@ class RosemaryService:
                 assert cleaned_entry_id is not None
                 target_entry_id = cleaned_entry_id
                 entry, doc = self._find_entry_with_doc(conn, target_entry_id)
+                segments, is_mixed_dark = self._check_entry_dark_visibility(
+                    entry, doc, include_dark=include_dark, entry_id=target_entry_id
+                )
+                if not include_dark and is_mixed_dark:
+                    raise PermissionDeniedError(
+                        "include_dark=True is required to modify an entry containing dark segments.",
+                        code="dark_access_required",
+                    )
                 if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                     raise NotFoundError(f"Entry is in trash: {target_entry_id}", code="entry_deleted")
                 if doc["doc_type"] == "boot":
@@ -2616,7 +3465,6 @@ class RosemaryService:
                         code="boot_resurface_not_allowed",
                     )
 
-                segments = json.loads(entry["raw_segments_json"])
                 for seg in segments:
                     seg["allow_resurface"] = allow_resurface
                 new_raw_json = json.dumps(segments, ensure_ascii=False)
@@ -2659,34 +3507,58 @@ class RosemaryService:
         *,
         entry_id: str | None,
         doc_id: str | None,
+        confirm_token: str | None,
+        include_dark: bool,
         reason: str | None,
         now_dt: datetime,
         now_str: str,
     ) -> dict[str, Any]:
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValidationError("soft_delete requires a non-empty reason.", code="reason_required")
-        if not entry_id and not doc_id:
+        cleaned_entry_id = entry_id.strip() if isinstance(entry_id, str) and entry_id.strip() else None
+        cleaned_doc_id = doc_id.strip() if isinstance(doc_id, str) and doc_id.strip() else None
+        if cleaned_entry_id is not None and cleaned_doc_id is not None:
+            raise ValidationError(
+                "Provide either entry_id or doc_id, not both.",
+                code="ambiguous_target",
+            )
+        if cleaned_entry_id is None and cleaned_doc_id is None:
             raise ValidationError(
                 "soft_delete requires at least one of entry_id or doc_id.",
                 code="missing_target",
             )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("soft_delete requires a non-empty reason.", code="reason_required")
 
         purge_after_str = (now_dt + timedelta(days=self.config.trash_retention_days)).isoformat(timespec="seconds")
 
         with self.db.write_tx() as conn:
             affected_entry_ids: list[str] = []
             had_light_parts = False
+            needs_confirm = False
+            confirm_binding: tuple[str, str, str] | None = None
 
-            if entry_id and not doc_id:
-                entry, doc = self._find_entry_with_doc(conn, entry_id)
+            if cleaned_entry_id is not None:
+                entry, doc = self._find_entry_with_doc(conn, cleaned_entry_id)
+                _, is_mixed_dark = self._check_entry_dark_visibility(
+                    entry, doc, include_dark=include_dark, entry_id=cleaned_entry_id
+                )
+                if doc["doc_type"] == "boot":
+                    raise PermissionDeniedError(
+                        "Boot documents cannot be soft-deleted; use patch_entry or edit_entry instead.",
+                        code="boot_delete_not_allowed",
+                    )
+                if not include_dark and is_mixed_dark:
+                    raise PermissionDeniedError(
+                        "include_dark=True is required to modify an entry containing dark segments.",
+                        code="dark_access_required",
+                    )
                 if entry["deleted_at"] is not None:
-                    raise ConflictError(f"Entry {entry_id} is already in trash.", code="already_deleted")
+                    raise ConflictError(f"Entry {cleaned_entry_id} is already in trash.", code="already_deleted")
                 target_doc = doc
-                affected_entry_ids = [entry_id]
+                affected_entry_ids = [cleaned_entry_id]
 
                 light_cnt = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM parts WHERE entry_id = ? AND sensitivity = 'light' AND deleted_at IS NULL",
-                    (entry_id,),
+                    (cleaned_entry_id,),
                 ).fetchone()["cnt"]
                 had_light_parts = int(light_cnt) > 0
 
@@ -2696,31 +3568,124 @@ class RosemaryService:
                     SET deleted_at = ?, purge_after = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (now_str, purge_after_str, now_str, entry_id),
+                    (now_str, purge_after_str, now_str, cleaned_entry_id),
                 )
                 conn.execute(
                     "UPDATE parts SET deleted_at = ? WHERE entry_id = ? AND deleted_at IS NULL",
-                    (now_str, entry_id),
+                    (now_str, cleaned_entry_id),
                 )
                 # Physically remove from FTS5 while keeping part_embeddings intact for zero-cost restore.
                 conn.execute(
                     "DELETE FROM parts_fts WHERE part_id IN (SELECT id FROM parts WHERE entry_id = ?)",
-                    (entry_id,),
+                    (cleaned_entry_id,),
                 )
-                self._delete_pending_job(conn, f"derive_entry:{entry_id}")
+                self._delete_pending_job(conn, f"derive_entry:{cleaned_entry_id}")
             else:
-                assert doc_id is not None
-                target_doc = self._find_doc(conn, doc_id)
+                assert cleaned_doc_id is not None
+                target_doc = self._find_doc(conn, cleaned_doc_id)
                 if target_doc is None:
-                    raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
+                    raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+                if not include_dark and target_doc["fixed_sensitivity"] == "dark":
+                    raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+
+                active_entries = conn.execute(
+                    """
+                    SELECT id, version, updated_at, raw_segments_json, has_dark
+                    FROM entries
+                    WHERE doc_id = ? AND deleted_at IS NULL
+                    ORDER BY seq ASC, id ASC
+                    """,
+                    (target_doc["id"],),
+                ).fetchall()
+                light_entry_cnt = 0
+                dark_entry_cnt = 0
+                for erow in active_entries:
+                    segs = json.loads(erow["raw_segments_json"])
+                    if any(s.get("sensitivity") == "light" for s in segs):
+                        light_entry_cnt += 1
+                    if int(erow["has_dark"]) == 1:
+                        dark_entry_cnt += 1
+
+                if (
+                    not include_dark
+                    and target_doc["doc_type"] in ("diary", "topic")
+                    and light_entry_cnt == 0
+                    and dark_entry_cnt > 0
+                ):
+                    raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+
+                if target_doc["doc_type"] == "boot":
+                    raise PermissionDeniedError(
+                        "Boot documents cannot be soft-deleted; use patch_entry or edit_entry instead.",
+                        code="boot_delete_not_allowed",
+                    )
+
+                if not include_dark and dark_entry_cnt > 0:
+                    raise PermissionDeniedError(
+                        "include_dark=True is required to modify an entry containing dark segments.",
+                        code="dark_access_required",
+                    )
+
                 if target_doc["deleted_at"] is not None:
                     raise ConflictError(f"Document {target_doc['slug']} is already in trash.", code="already_deleted")
 
-                entry_rows = conn.execute(
-                    "SELECT id FROM entries WHERE doc_id = ? AND deleted_at IS NULL",
-                    (target_doc["id"],),
-                ).fetchall()
-                affected_entry_ids = [row["id"] for row in entry_rows]
+                # Two-stage confirmation guard for whole-document soft_delete.
+                needs_confirm = True
+                target_key = f"doc:{target_doc['id']}"
+                state_fingerprint = _hash_canonical(
+                    {
+                        "doc_updated_at": target_doc["updated_at"],
+                        "entries": [
+                            (r["id"], int(r["version"]), r["updated_at"])
+                            for r in active_entries
+                        ],
+                    }
+                )
+                payload_digest = _hash_canonical(
+                    {
+                        "doc_id": target_doc["id"],
+                        "reason": reason.strip(),
+                    }
+                )
+                confirm_binding = (target_key, state_fingerprint, payload_digest)
+                if confirm_token is None:
+                    token = self._issue_confirm_token(
+                        action="soft_delete",
+                        target_key=target_key,
+                        state_fingerprint=state_fingerprint,
+                        payload_digest=payload_digest,
+                        include_dark=include_dark,
+                        now_dt=now_dt,
+                    )
+                    return self._build_confirmation_response(
+                        action="soft_delete",
+                        token=token,
+                        preview={
+                            "doc_id": target_doc["id"],
+                            "doc_slug": target_doc["slug"],
+                            "doc_type": target_doc["doc_type"],
+                            "title": target_doc["title"],
+                            "active_entry_count": len(active_entries),
+                            "entry_ids": [r["id"] for r in active_entries[:10]],
+                            "reason": reason.strip(),
+                        },
+                        message=(
+                            f"此操作将整本软删除 {target_doc['slug']}（含 {len(active_entries)} 条活跃条目）。"
+                            "请核对 preview 后在 300 秒内携带相同参数与 confirm_token 再次调用 "
+                            "mend(action='soft_delete') 确认执行。"
+                        ),
+                    )
+                self._verify_confirm_token(
+                    confirm_token,
+                    action="soft_delete",
+                    target_key=target_key,
+                    state_fingerprint=state_fingerprint,
+                    payload_digest=payload_digest,
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+
+                affected_entry_ids = [row["id"] for row in active_entries]
 
                 light_cnt = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM parts WHERE doc_id = ? AND sensitivity = 'light' AND deleted_at IS NULL",
@@ -2770,6 +3735,17 @@ class RosemaryService:
                     now_str=now_str,
                 )
 
+            if needs_confirm and confirm_token is not None and confirm_binding is not None:
+                self._consume_confirm_token(
+                    confirm_token,
+                    action="soft_delete",
+                    target_key=confirm_binding[0],
+                    state_fingerprint=confirm_binding[1],
+                    payload_digest=confirm_binding[2],
+                    include_dark=include_dark,
+                    now_dt=now_dt,
+                )
+
         return {
             "soft_deleted": True,
             "doc_id": target_doc["id"],
@@ -2785,9 +3761,17 @@ class RosemaryService:
         *,
         entry_id: str | None,
         doc_id: str | None,
+        include_dark: bool,
         now_str: str,
     ) -> dict[str, Any]:
-        if not entry_id and not doc_id:
+        cleaned_entry_id = entry_id.strip() if isinstance(entry_id, str) and entry_id.strip() else None
+        cleaned_doc_id = doc_id.strip() if isinstance(doc_id, str) and doc_id.strip() else None
+        if cleaned_entry_id is not None and cleaned_doc_id is not None:
+            raise ValidationError(
+                "Provide either entry_id or doc_id, not both.",
+                code="ambiguous_target",
+            )
+        if cleaned_entry_id is None and cleaned_doc_id is None:
             raise ValidationError(
                 "restore requires at least one of entry_id or doc_id.",
                 code="missing_target",
@@ -2797,15 +3781,23 @@ class RosemaryService:
             restored_entry_ids: list[str] = []
             restored_parts: list[sqlite3.Row] = []
 
-            if entry_id and not doc_id:
-                entry, target_doc = self._find_entry_with_doc(conn, entry_id)
+            if cleaned_entry_id is not None:
+                entry, target_doc = self._find_entry_with_doc(conn, cleaned_entry_id)
+                _, is_mixed_dark = self._check_entry_dark_visibility(
+                    entry, target_doc, include_dark=include_dark, entry_id=cleaned_entry_id
+                )
+                if not include_dark and is_mixed_dark:
+                    raise PermissionDeniedError(
+                        "include_dark=True is required to modify an entry containing dark segments.",
+                        code="dark_access_required",
+                    )
                 if entry["deleted_at"] is None:
-                    raise ConflictError(f"Entry {entry_id} is not in trash.", code="not_deleted")
+                    raise ConflictError(f"Entry {cleaned_entry_id} is not in trash.", code="not_deleted")
 
                 if target_doc["doc_type"] == "boot":
                     other_active = conn.execute(
                         "SELECT id FROM entries WHERE doc_id = ? AND deleted_at IS NULL AND id != ? LIMIT 1",
-                        (target_doc["id"], entry_id),
+                        (target_doc["id"], cleaned_entry_id),
                     ).fetchone()
                     if other_active is not None:
                         raise ConflictError(
@@ -2821,19 +3813,41 @@ class RosemaryService:
 
                 conn.execute(
                     "UPDATE entries SET deleted_at = NULL, purge_after = NULL, updated_at = ? WHERE id = ?",
-                    (now_str, entry_id),
+                    (now_str, cleaned_entry_id),
                 )
-                restored_entry_ids = [entry_id]
+                restored_entry_ids = [cleaned_entry_id]
                 restored_parts = conn.execute(
                     "SELECT id, content, cues_json, sensitivity FROM parts WHERE entry_id = ?",
-                    (entry_id,),
+                    (cleaned_entry_id,),
                 ).fetchall()
-                conn.execute("UPDATE parts SET deleted_at = NULL WHERE entry_id = ?", (entry_id,))
+                conn.execute("UPDATE parts SET deleted_at = NULL WHERE entry_id = ?", (cleaned_entry_id,))
             else:
-                assert doc_id is not None
-                target_doc = self._find_doc(conn, doc_id)
+                assert cleaned_doc_id is not None
+                target_doc = self._find_doc(conn, cleaned_doc_id)
                 if target_doc is None:
-                    raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
+                    raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+                if not include_dark and target_doc["fixed_sensitivity"] == "dark":
+                    raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+
+                deleted_entries = conn.execute(
+                    "SELECT id, raw_segments_json, has_dark FROM entries WHERE doc_id = ? AND deleted_at IS NOT NULL",
+                    (target_doc["id"],),
+                ).fetchall()
+                if not include_dark:
+                    light_cnt = sum(
+                        1
+                        for erow in deleted_entries
+                        if any(s.get("sensitivity") == "light" for s in json.loads(erow["raw_segments_json"]))
+                    )
+                    dark_cnt = sum(1 for erow in deleted_entries if int(erow["has_dark"]) == 1)
+                    if light_cnt == 0 and dark_cnt > 0:
+                        raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
+                    if dark_cnt > 0:
+                        raise PermissionDeniedError(
+                            "include_dark=True is required to modify an entry containing dark segments.",
+                            code="dark_access_required",
+                        )
+
                 if target_doc["deleted_at"] is None:
                     raise ConflictError(f"Document {target_doc['slug']} is not in trash.", code="not_deleted")
 
@@ -2841,11 +3855,7 @@ class RosemaryService:
                     "UPDATE documents SET deleted_at = NULL, purge_after = NULL, updated_at = ? WHERE id = ?",
                     (now_str, target_doc["id"]),
                 )
-                entry_rows = conn.execute(
-                    "SELECT id FROM entries WHERE doc_id = ? AND deleted_at IS NOT NULL",
-                    (target_doc["id"],),
-                ).fetchall()
-                restored_entry_ids = [row["id"] for row in entry_rows]
+                restored_entry_ids = [row["id"] for row in deleted_entries]
                 conn.execute(
                     "UPDATE entries SET deleted_at = NULL, purge_after = NULL, updated_at = ? WHERE doc_id = ? AND deleted_at IS NOT NULL",
                     (now_str, target_doc["id"]),
@@ -2903,6 +3913,7 @@ class RosemaryService:
         *,
         doc_id: str | None,
         status: str | None,
+        include_dark: bool,
         now_str: str,
     ) -> dict[str, Any]:
         if not doc_id:
@@ -2916,6 +3927,8 @@ class RosemaryService:
         with self.db.write_tx() as conn:
             doc = self._find_doc(conn, doc_id)
             if doc is None or doc["deleted_at"] is not None:
+                raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
+            if not include_dark and doc["fixed_sensitivity"] == "dark":
                 raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
             if doc["doc_type"] != "topic":
                 raise ValidationError(
@@ -2938,6 +3951,7 @@ class RosemaryService:
         self,
         *,
         entry_id: str | None,
+        include_dark: bool,
         now_str: str,
     ) -> dict[str, Any]:
         if not entry_id:
@@ -2945,6 +3959,14 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
+            _, is_mixed_dark = self._check_entry_dark_visibility(
+                entry, doc, include_dark=include_dark, entry_id=entry_id
+            )
+            if not include_dark and is_mixed_dark:
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             conn.execute(
@@ -2983,6 +4005,7 @@ class RosemaryService:
         part_id: str | None,
         conflict_id: str | None,
         superseded_by_part_id: str | None,
+        include_dark: bool,
         reason: str | None,
         now_str: str,
     ) -> dict[str, Any]:
@@ -3005,10 +4028,33 @@ class RosemaryService:
             conflict_row: sqlite3.Row | None = None
             if cleaned_conflict_id is not None:
                 conflict_row = conn.execute(
-                    "SELECT * FROM conflicts WHERE id = ?",
+                    """
+                    SELECT c.*,
+                           p1.sensitivity AS new_part_sens,
+                           p2.sensitivity AS existing_part_sens,
+                           d1.fixed_sensitivity AS new_doc_fixed_sens,
+                           d2.fixed_sensitivity AS existing_doc_fixed_sens
+                    FROM conflicts c
+                    JOIN parts p1 ON p1.id = c.new_part_id
+                    JOIN documents d1 ON d1.id = p1.doc_id
+                    JOIN parts p2 ON p2.id = c.existing_part_id
+                    JOIN documents d2 ON d2.id = p2.doc_id
+                    WHERE c.id = ?
+                    """,
                     (cleaned_conflict_id,),
                 ).fetchone()
                 if conflict_row is None:
+                    raise NotFoundError(
+                        f"Conflict not found: {cleaned_conflict_id}",
+                        code="conflict_not_found",
+                    )
+                if not include_dark and (
+                    conflict_row["sensitivity"] == "dark"
+                    or conflict_row["new_part_sens"] == "dark"
+                    or conflict_row["existing_part_sens"] == "dark"
+                    or conflict_row["new_doc_fixed_sens"] == "dark"
+                    or conflict_row["existing_doc_fixed_sens"] == "dark"
+                ):
                     raise NotFoundError(
                         f"Conflict not found: {cleaned_conflict_id}",
                         code="conflict_not_found",
@@ -3021,10 +4067,19 @@ class RosemaryService:
                 eff_superseded_by = cleaned_by_id
 
             part_row = conn.execute(
-                "SELECT id, deleted_at FROM parts WHERE id = ?",
+                """
+                SELECT p.id, p.sensitivity, p.deleted_at, d.fixed_sensitivity AS doc_fixed_sensitivity
+                FROM parts p
+                JOIN documents d ON d.id = p.doc_id
+                WHERE p.id = ?
+                """,
                 (target_part_id,),
             ).fetchone()
             if part_row is None or part_row["deleted_at"] is not None:
+                raise NotFoundError(f"Part not found: {target_part_id}", code="part_not_found")
+            if not include_dark and (
+                part_row["sensitivity"] == "dark" or part_row["doc_fixed_sensitivity"] == "dark"
+            ):
                 raise NotFoundError(f"Part not found: {target_part_id}", code="part_not_found")
 
             if eff_superseded_by is not None:
@@ -3034,10 +4089,22 @@ class RosemaryService:
                         code="invalid_superseded_by_part_id",
                     )
                 by_row = conn.execute(
-                    "SELECT id, deleted_at FROM parts WHERE id = ?",
+                    """
+                    SELECT p.id, p.sensitivity, p.deleted_at, d.fixed_sensitivity AS doc_fixed_sensitivity
+                    FROM parts p
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.id = ?
+                    """,
                     (eff_superseded_by,),
                 ).fetchone()
                 if by_row is None or by_row["deleted_at"] is not None:
+                    raise NotFoundError(
+                        f"Superseding part not found: {eff_superseded_by}",
+                        code="part_not_found",
+                    )
+                if not include_dark and (
+                    by_row["sensitivity"] == "dark" or by_row["doc_fixed_sensitivity"] == "dark"
+                ):
                     raise NotFoundError(
                         f"Superseding part not found: {eff_superseded_by}",
                         code="part_not_found",
@@ -3065,7 +4132,7 @@ class RosemaryService:
             if eff_superseded_by is not None:
                 matching = conn.execute(
                     """
-                    SELECT id FROM conflicts
+                    SELECT id, sensitivity FROM conflicts
                     WHERE status = 'pending'
                       AND existing_part_id = ?
                       AND new_part_id = ?
@@ -3075,7 +4142,7 @@ class RosemaryService:
             else:
                 matching = conn.execute(
                     """
-                    SELECT id FROM conflicts
+                    SELECT id, sensitivity FROM conflicts
                     WHERE status = 'pending'
                       AND existing_part_id = ?
                     """,
@@ -3085,7 +4152,7 @@ class RosemaryService:
             for crow in matching:
                 cid = str(crow["id"])
                 conn.execute("UPDATE conflicts SET status = 'superseded' WHERE id = ?", (cid,))
-                if cid not in resolved_conflict_ids:
+                if (include_dark or crow["sensitivity"] == "light") and cid not in resolved_conflict_ids:
                     resolved_conflict_ids.append(cid)
 
         return {
@@ -3101,6 +4168,7 @@ class RosemaryService:
         self,
         *,
         conflict_id: str | None,
+        include_dark: bool,
         reason: str | None,
     ) -> dict[str, Any]:
         if not isinstance(conflict_id, str) or not conflict_id.strip():
@@ -3111,8 +4179,31 @@ class RosemaryService:
         cleaned_id = conflict_id.strip()
 
         with self.db.write_tx() as conn:
-            row = conn.execute("SELECT * FROM conflicts WHERE id = ?", (cleaned_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT c.*,
+                       p1.sensitivity AS new_part_sens,
+                       p2.sensitivity AS existing_part_sens,
+                       d1.fixed_sensitivity AS new_doc_fixed_sens,
+                       d2.fixed_sensitivity AS existing_doc_fixed_sens
+                FROM conflicts c
+                JOIN parts p1 ON p1.id = c.new_part_id
+                JOIN documents d1 ON d1.id = p1.doc_id
+                JOIN parts p2 ON p2.id = c.existing_part_id
+                JOIN documents d2 ON d2.id = p2.doc_id
+                WHERE c.id = ?
+                """,
+                (cleaned_id,),
+            ).fetchone()
             if row is None:
+                raise NotFoundError(f"Conflict not found: {cleaned_id}", code="conflict_not_found")
+            if not include_dark and (
+                row["sensitivity"] == "dark"
+                or row["new_part_sens"] == "dark"
+                or row["existing_part_sens"] == "dark"
+                or row["new_doc_fixed_sens"] == "dark"
+                or row["existing_doc_fixed_sens"] == "dark"
+            ):
                 raise NotFoundError(f"Conflict not found: {cleaned_id}", code="conflict_not_found")
             if row["status"] != "pending":
                 raise ConflictError(
@@ -3242,18 +4333,36 @@ class RosemaryService:
         entry_id: str | None = None,
         doc_type: str | None = None,
         category: str | None = None,
+        status: str | None = None,
         include_dark: bool = False,
         include_archived: bool = False,
         include_deleted: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Inspect documents, entries, and derivation status with strict light/dark isolation."""
+        """Inspect documents, entries, derivation status, and conflicts with strict light/dark isolation."""
         if action not in _VALID_LEAF_ACTIONS:
             raise ValidationError(
                 f"Unsupported leaf action {action!r}; expected one of {sorted(_VALID_LEAF_ACTIONS)}",
                 code="invalid_action",
             )
+        _validate_action_parameters(
+            action=action,
+            allowlist_map=_LEAF_ALLOWED_PARAMS,
+            params={
+                "doc_id": doc_id,
+                "entry_id": entry_id,
+                "doc_type": doc_type,
+                "category": category,
+                "status": status,
+                "include_dark": include_dark,
+                "include_archived": include_archived,
+                "include_deleted": include_deleted,
+                "limit": limit,
+                "offset": offset,
+            },
+            defaults=_LEAF_PARAM_DEFAULTS,
+        )
         if not _is_strict_int(limit) or limit < 1:
             raise ValidationError("limit must be an integer >= 1", code="invalid_pagination")
         if not _is_strict_int(offset) or offset < 0:
@@ -3261,6 +4370,20 @@ class RosemaryService:
         if doc_type is not None and doc_type not in _VALID_DOC_TYPES:
             raise ValidationError(f"Invalid doc_type filter: {doc_type!r}", code="invalid_doc_type")
         normalized_category = self._normalize_category(category)
+
+        if action == "list_conflicts":
+            if status is None:
+                eff_status: str | None = "pending"
+            elif status == "all":
+                eff_status = None
+            else:
+                eff_status = status
+            return self.list_conflicts(
+                include_dark=include_dark,
+                status=eff_status,
+                limit=limit,
+                offset=offset,
+            )
 
         with self.db.read_conn() as conn:
             if action == "get_doc":
@@ -3998,7 +5121,7 @@ class RosemaryService:
             model_name=active_embed_model,
             explicit_override=min_vector_similarity,
         )
-        return recall_parts(
+        result = recall_parts(
             self.db,
             self.tokenizer,
             query=query,
@@ -4025,6 +5148,9 @@ class RosemaryService:
             user_tz=self.config.user_tz,
             day_cutoff=self.config.day_cutoff,
         )
+        if self.config.response_seal:
+            result["response_seal"] = self.config.response_seal
+        return result
 
     # ------------------------------------------------------------------
     # Public Tool E: wake (Prompt-Cache static-to-dynamic view)
@@ -4093,6 +5219,7 @@ class RosemaryService:
             fine_day_summaries: list[dict[str, Any]] = []
             today_draft: dict[str, Any] | None = None
             fallback_snippets: list[dict[str, Any]] = []
+            fallback_omissions: list[dict[str, Any]] = []
 
             if mode == "code":
                 topics = self._wake_load_active_light_code_topics(conn)
@@ -4114,20 +5241,22 @@ class RosemaryService:
                     track=track,
                     granularity_kind="fine",
                 )
-                today_draft, today_fallbacks = self._wake_load_today_state(
+                today_draft, today_fallbacks, today_omission = self._wake_load_today_state(
                     conn,
                     today_str=today_str,
                     track=track,
                     include_dark=include_dark,
                 )
-                fallback_snippets.extend(
-                    self._wake_load_dirty_day_fallbacks(
-                        conn,
-                        days=[*coarse_dirty_days, *fine_dirty_days],
-                        include_dark=include_dark,
-                    )
+                dirty_fallbacks, dirty_omissions = self._wake_load_dirty_day_fallbacks(
+                    conn,
+                    days=[*coarse_dirty_days, *fine_dirty_days],
+                    include_dark=include_dark,
                 )
+                fallback_snippets.extend(dirty_fallbacks)
                 fallback_snippets.extend(today_fallbacks)
+                fallback_omissions.extend(dirty_omissions)
+                if today_omission is not None:
+                    fallback_omissions.append(today_omission)
 
             bookmarks = self._wake_load_bookmarks(
                 conn,
@@ -4200,6 +5329,9 @@ class RosemaryService:
         active_coarse = list(coarse_day_summaries)
         active_postcards = list(postcards)
         truncated: list[str] = []
+        over_budget = False
+        over_budget_notice: str | None = None
+        response_seal = self.config.response_seal or None
 
         def _render() -> tuple[str, str, str]:
             static_text = self._render_wake_static(
@@ -4215,14 +5347,18 @@ class RosemaryService:
                 mode=mode,
                 today_draft=today_draft,
                 fallback_snippets=fallback_snippets,
+                fallback_omissions=fallback_omissions,
                 bookmarks=bookmarks,
                 reminders=reminders,
                 postcards=active_postcards,
                 pending_conflicts=pending_conflicts,
+                conflict_count=conflict_count,
                 flashback=flashback,
                 alert_messages=alert_messages,
                 current_time=now_str,
                 truncated=truncated,
+                over_budget_notice=over_budget_notice,
+                response_seal=response_seal,
             )
             return static_text, dynamic_text, f"{static_text}\n---动态区---\n{dynamic_text}"
 
@@ -4250,6 +5386,14 @@ class RosemaryService:
                 truncated.append(prune_id)
                 static_text, dynamic_text, rendered_text = _render()
 
+            if _estimate_tokens(rendered_text) > token_budget:
+                over_budget = True
+                est = _estimate_tokens(rendered_text)
+                over_budget_notice = (
+                    f"⚠ 已达裁剪极限：目标预算 {token_budget} tokens，当前约 {est} tokens，剩余核心区块无法继续裁剪"
+                )
+                static_text, dynamic_text, rendered_text = _render()
+
         # Prompt-Cache-friendly key ordering: static/rendered text MUST precede dynamic timestamps.
         return {
             "mode": mode,
@@ -4259,6 +5403,7 @@ class RosemaryService:
             "rendered_text": rendered_text,
             "dynamic_text": dynamic_text,
             "truncated": truncated,
+            "over_budget": over_budget,
             "estimated_tokens": _estimate_tokens(rendered_text),
             "token_budget": token_budget,
             "current_business_date": today_str,
@@ -4289,6 +5434,7 @@ class RosemaryService:
             "fine_day_summaries": fine_day_summaries,
             "today_draft": today_draft,
             "fallback_snippets": fallback_snippets,
+            "fallback_omissions": fallback_omissions,
             "bookmarks": bookmarks,
             "reminders": reminders,
             "postcards": active_postcards,
@@ -4541,7 +5687,7 @@ class RosemaryService:
         track: str,
         include_dark: bool,
         max_fallbacks: int = _WAKE_TODAY_FALLBACK_LIMIT,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any] | None]:
         sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
         visible_parts = conn.execute(
             f"""
@@ -4562,7 +5708,7 @@ class RosemaryService:
         ).fetchall()
 
         if not visible_parts:
-            return None, []
+            return None, [], None
 
         draft_row = conn.execute(
             """
@@ -4599,13 +5745,28 @@ class RosemaryService:
                         "part_id": p["part_id"],
                         "entry_id": p["entry_id"],
                         "occurred_display": f"{p['occurred_start']} ({p['recorded_tz']})",
-                        "snippet": _compact_snippet(p["content"]),
+                        "snippet": _compact_snippet_marked(p["content"]),
                         "reason": "today_fallback" if today_draft is None else "underived_today",
                     }
                 )
-        if max_fallbacks > 0 and len(fallbacks) > max_fallbacks:
+        total_fallbacks = len(fallbacks)
+        omission: dict[str, Any] | None = None
+        if max_fallbacks > 0 and total_fallbacks > max_fallbacks:
             fallbacks = fallbacks[-max_fallbacks:]
-        return today_draft, fallbacks
+            shown = len(fallbacks)
+            omitted = total_fallbacks - shown
+            omission = {
+                "kind": "today_fallback",
+                "date": today_str,
+                "total": total_fallbacks,
+                "shown": shown,
+                "omitted": omitted,
+                "notice": (
+                    f"今日兜底共 {total_fallbacks} 条，仅显示最近 {shown} 条，"
+                    f'完整原文请用 leaf(action="get_doc", doc_id="diary:{today_str}") 读取'
+                ),
+            }
+        return today_draft, fallbacks, omission
 
     @staticmethod
     def _wake_load_dirty_day_fallbacks(
@@ -4613,13 +5774,34 @@ class RosemaryService:
         *,
         days: list[date],
         include_dark: bool,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not days:
-            return []
+            return [], []
         sens_clause = "" if include_dark else "AND p.sensitivity = 'light'"
         snippets: list[dict[str, Any]] = []
+        omissions: list[dict[str, Any]] = []
         for d in sorted(set(days)):
             d_str = d.isoformat()
+            date_display = format_absolute_date(d)
+            total_parts = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    JOIN documents d ON d.id = e.doc_id
+                    WHERE d.doc_type = 'diary'
+                      AND d.diary_date = ?
+                      AND d.deleted_at IS NULL
+                      AND e.deleted_at IS NULL
+                      AND p.deleted_at IS NULL
+                      {sens_clause}
+                    """,
+                    (d_str,),
+                ).fetchone()["cnt"]
+            )
+            if total_parts == 0:
+                continue
             rows = conn.execute(
                 f"""
                 SELECT p.id AS part_id, p.entry_id, p.content, e.occurred_start, e.recorded_tz
@@ -4641,15 +5823,30 @@ class RosemaryService:
                 snippets.append(
                     {
                         "date": d_str,
-                        "date_display": format_absolute_date(d),
+                        "date_display": date_display,
                         "part_id": r["part_id"],
                         "entry_id": r["entry_id"],
                         "occurred_display": f"{r['occurred_start']} ({r['recorded_tz']})",
-                        "snippet": _compact_snippet(r["content"]),
+                        "snippet": _compact_snippet_marked(r["content"]),
                         "reason": "summary_pending_fallback",
                     }
                 )
-        return snippets
+            if total_parts > 5:
+                omissions.append(
+                    {
+                        "kind": "dirty_day_fallback",
+                        "date": d_str,
+                        "date_display": date_display,
+                        "total": total_parts,
+                        "shown": len(rows),
+                        "omitted": total_parts - len(rows),
+                        "notice": (
+                            f"{date_display} 兜底共 {total_parts} 条，仅显示前 5 条，"
+                            f'完整内容请用 leaf(action="get_doc", doc_id="diary:{d_str}") 读取'
+                        ),
+                    }
+                )
+        return snippets, omissions
 
     def _wake_load_bookmarks(
         self,
@@ -4904,6 +6101,11 @@ class RosemaryService:
             ]
             blocks.append("## 活跃暗区主题本\n" + "\n".join(dt_lines))
 
+        if week_summaries or coarse_day_summaries or fine_day_summaries:
+            blocks.append(
+                "> 以下日/周摘要仅为压缩概览，不是逐字原话；核对原话或细节请调 leaf 读取原文。"
+            )
+
         # 2. Sealed week summaries (ascending)
         if week_summaries:
             w_lines: list[str] = []
@@ -4936,14 +6138,18 @@ class RosemaryService:
         mode: str,
         today_draft: dict[str, Any] | None,
         fallback_snippets: list[dict[str, Any]],
+        fallback_omissions: list[dict[str, Any]] | None = None,
         bookmarks: list[dict[str, Any]],
         reminders: list[dict[str, Any]],
         postcards: list[dict[str, Any]],
         pending_conflicts: list[dict[str, Any]] | None = None,
+        conflict_count: int = 0,
         flashback: dict[str, Any] | None = None,
         alert_messages: list[str],
         current_time: str,
         truncated: list[str],
+        over_budget_notice: str | None = None,
+        response_seal: str | None = None,
     ) -> str:
         """Render the dynamic suffix placed strictly after ---动态区---."""
         blocks: list[str] = []
@@ -4955,7 +6161,12 @@ class RosemaryService:
                 draft_text = today_draft["fine_text"] or today_draft["coarse_text"]
                 live_lines.append(f"- {today_draft['date_display']} [草稿]: {draft_text}")
             for fb in fallback_snippets:
-                live_lines.append(f"- {fb['date_display']} ({fb['occurred_display']}): {fb['snippet']}")
+                live_lines.append(
+                    f"- {fb['date_display']} ({fb['occurred_display']}) [{fb['entry_id']}]: {fb['snippet']}"
+                )
+            for om in fallback_omissions or ():
+                if om.get("notice"):
+                    live_lines.append(f"- {om['notice']}")
             if live_lines:
                 blocks.append("## 实时进展与兜底片段\n" + "\n".join(live_lines))
 
@@ -4968,34 +6179,50 @@ class RosemaryService:
                     RosemaryService._format_bookmark_log_item(x) for x in bm["recent_logs"]
                 )
                 logs_tail = f" | 近期记录: {formatted_logs}"
+            older_cnt = int(bm["log_count"]) - len(bm["recent_logs"])
+            older_tail = (
+                f'（更早 {older_cnt} 条，用 bookmark(action="list", bookmark_id="{bm["id"]}") 查看全部）'
+                if older_cnt > 0
+                else ""
+            )
             if mode == "code":
                 if bm["scope"] == "global":
-                    br_lines.append(f"- [global] {bm['display']}")
+                    br_lines.append(f"- [global] {bm['display']} (id: {bm['id']})")
                 else:
-                    br_lines.append(f"- [{bm['scope']}] {bm['display']}{logs_tail}")
+                    br_lines.append(f"- [{bm['scope']}] {bm['display']} (id: {bm['id']}){logs_tail}{older_tail}")
             else:
-                br_lines.append(f"- [{bm['kind']}/{bm['scope']}] {bm['display']}{logs_tail}")
+                br_lines.append(
+                    f"- [{bm['kind']}/{bm['scope']}] {bm['display']} (id: {bm['id']}){logs_tail}{older_tail}"
+                )
         for rem in reminders:
             due_hint = f" (截止: {rem['due_at']})" if rem["due_at"] else ""
             notes_hint = f" - {rem['notes']}" if rem["notes"] else ""
-            br_lines.append(f"- [提醒] {rem['title']}{due_hint}{notes_hint}")
+            br_lines.append(f"- [提醒] {rem['title']}{due_hint}{notes_hint} (id: {rem['id']})")
         if br_lines:
             blocks.append("## 书签与提醒\n" + "\n".join(br_lines))
 
         # 7. Channel postcards
         if postcards:
-            pc_lines = [f"- [{pc['channel']} {pc['created_at']}] {pc['content']}" for pc in postcards]
+            pc_lines = [
+                f"- [{pc['channel']} {pc['created_at']}] {pc['content']} (id: {pc['id']})"
+                for pc in postcards
+            ]
             blocks.append("## 频道明信片\n" + "\n".join(pc_lines))
 
         # 8. Alerts, pending conflicts, optional flashback, metadata, current time, and truncated IDs
         meta_lines: list[str] = [f"- 当前时间: {current_time}"]
         for msg in alert_messages:
             meta_lines.append(f"- {msg}")
-        for cf in pending_conflicts or ():
+        listed_conflicts = list(pending_conflicts or ())
+        for cf in listed_conflicts:
             ev = f" | 依据: {cf['evidence']}" if cf.get("evidence") else ""
             meta_lines.append(
                 f"- [冲突 {cf['id']}] 旧({cf['existing_part_id']}): {cf['existing_snippet']} "
                 f"↔ 新({cf['new_part_id']}): {cf['new_snippet']}{ev}"
+            )
+        if conflict_count > len(listed_conflicts):
+            meta_lines.append(
+                f'- （另有 {conflict_count - len(listed_conflicts)} 条待处理冲突未展开，用 leaf(action="list_conflicts") 查看全部）'
             )
         if flashback is not None:
             meta_lines.append(
@@ -5004,9 +6231,14 @@ class RosemaryService:
             )
         if truncated:
             meta_lines.append(f"- 已裁剪 (truncated): {json.dumps(truncated, ensure_ascii=False)}")
+        if over_budget_notice:
+            meta_lines.append(f"- {over_budget_notice}")
         blocks.append("## 状态与提示\n" + "\n".join(meta_lines))
 
-        return "\n\n".join(blocks)
+        dynamic_body = "\n\n".join(blocks)
+        if response_seal:
+            dynamic_body = f"{dynamic_body}\nseal: {response_seal}"
+        return dynamic_body
 
     # ------------------------------------------------------------------
     # Phase 1.5 Helpers: Auxiliary Sensitivity, Dates, Recurrence & Serialization
@@ -5184,10 +6416,49 @@ class RosemaryService:
             raise ValidationError(f"Unsupported recurrence: {recurrence!r}", code="invalid_recurrence")
 
         candidate = cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step)
+        while step > 1 and cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step - 1) > now_dt:
+            step -= 1
+            candidate = cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step)
         while candidate <= now_dt:
             step += 1
             candidate = cls._add_recurrence_steps(base_dt, recurrence, eff_interval, step)
         return candidate
+
+    def _project_aux_sensitivity(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        requested_sensitivity: str | None,
+        parent_sensitivity: str | None,
+        texts_to_scan: Iterable[str],
+        source_entry_id: str | None,
+    ) -> str:
+        """Read-only deterministic projection of resulting Phase-1.5 sensitivity (zero DB mutations)."""
+        if requested_sensitivity is not None and requested_sensitivity not in _VALID_SENSITIVITIES:
+            raise ValidationError(
+                f"Invalid sensitivity {requested_sensitivity!r}; expected 'light' or 'dark'",
+                code="invalid_sensitivity",
+            )
+        if parent_sensitivity == "dark" or requested_sensitivity == "dark":
+            return "dark"
+        if source_entry_id is not None:
+            entry = conn.execute(
+                "SELECT doc_id, has_dark FROM entries WHERE id = ?",
+                (source_entry_id,),
+            ).fetchone()
+            if entry is not None:
+                if int(entry["has_dark"]) == 1:
+                    return "dark"
+                doc = conn.execute(
+                    "SELECT fixed_sensitivity FROM documents WHERE id = ?",
+                    (entry["doc_id"],),
+                ).fetchone()
+                if doc is not None and doc["fixed_sensitivity"] == "dark":
+                    return "dark"
+        for text in texts_to_scan:
+            if isinstance(text, str) and text.strip() and self.scanner.scan(text):
+                return "dark"
+        return "light"
 
     def _resolve_aux_sensitivity(
         self,
@@ -5392,12 +6663,14 @@ class RosemaryService:
         else:
             is_due = True
 
+        row_keys = set(row.keys())
         return {
             "id": row["id"],
             "idempotency_key": row["idempotency_key"],
             "title": row["title"],
             "notes": row["notes"],
             "due_at": row["due_at"],
+            "anchor_due_at": row["anchor_due_at"] if "anchor_due_at" in row_keys else None,
             "recurrence": row["recurrence"],
             "recurrence_interval": row["recurrence_interval"],
             "sensitivity": row["sensitivity"],
@@ -5466,6 +6739,30 @@ class RosemaryService:
                 f"Invalid bookmark action {action!r}; expected one of {sorted(_VALID_BOOKMARK_ACTIONS)}",
                 code="invalid_bookmark_action",
             )
+        _validate_action_parameters(
+            action=action,
+            allowlist_map=_BOOKMARK_ALLOWED_PARAMS,
+            params={
+                "bookmark_id": bookmark_id,
+                "idempotency_key": idempotency_key,
+                "title": title,
+                "kind": kind,
+                "scope": scope,
+                "anchor_date": anchor_date,
+                "expires_at": expires_at,
+                "sensitivity": sensitivity,
+                "source_entry_id": source_entry_id,
+                "content": content,
+                "log_text": log_text,
+                "window_id": window_id,
+                "include_dark": include_dark,
+                "include_closed": include_closed,
+                "now": now,
+                "limit": limit,
+                "offset": offset,
+            },
+            defaults=_BOOKMARK_PARAM_DEFAULTS,
+        )
         if kind is not None and kind not in _VALID_BOOKMARK_KINDS:
             raise ValidationError(
                 f"Invalid bookmark kind {kind!r}; expected one of {sorted(_VALID_BOOKMARK_KINDS)}",
@@ -5509,6 +6806,49 @@ class RosemaryService:
         today_date = date.fromisoformat(today_str)
 
         if action == "list":
+            if cleaned_bookmark_id is not None:
+                with self.db.read_conn() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM bookmarks WHERE id = ?",
+                        (cleaned_bookmark_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise NotFoundError(
+                            f"Bookmark not found: {cleaned_bookmark_id}",
+                            code="bookmark_not_found",
+                        )
+                    if not include_dark and row["sensitivity"] == "dark":
+                        raise NotFoundError(
+                            f"Bookmark not found: {cleaned_bookmark_id}",
+                            code="bookmark_not_found",
+                        )
+                    if not include_closed and row["closed_at"] is not None:
+                        raise NotFoundError(
+                            f"Bookmark not found: {cleaned_bookmark_id}",
+                            code="bookmark_not_found",
+                        )
+                    logs = self._load_bookmark_logs(
+                        conn, bookmark_id=row["id"], include_dark=include_dark
+                    )
+                    item = self._serialize_bookmark(
+                        row, logs=logs, today_date=today_date, now_dt=now_dt
+                    )
+                    if not include_closed and item["is_expired"]:
+                        raise NotFoundError(
+                            f"Bookmark not found: {cleaned_bookmark_id}",
+                            code="bookmark_not_found",
+                        )
+                    item["logs"] = logs
+                return {
+                    "action": "list",
+                    "bookmark": item,
+                    "bookmarks": [item],
+                    "logs": logs,
+                    "total": 1,
+                    "limit": limit,
+                    "offset": offset,
+                }
+
             clauses = ["1 = 1"]
             params: list[Any] = []
             if not include_dark:
@@ -5566,8 +6906,12 @@ class RosemaryService:
                     ).fetchone()
                     if existing_idem is not None:
                         effective_req_sens = sensitivity if sensitivity is not None else "light"
-                        dark_replay_mismatch = (
-                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        projected_sens = self._project_aux_sensitivity(
+                            conn,
+                            requested_sensitivity=sensitivity,
+                            parent_sensitivity=None,
+                            texts_to_scan=[cleaned_title or ""],
+                            source_entry_id=cleaned_source_entry_id,
                         )
                         exp_scope = scope if scope is not None else "global"
                         anchor_matches = (
@@ -5576,8 +6920,7 @@ class RosemaryService:
                             else (existing_idem["kind"] == "since" or existing_idem["anchor_date"] is None)
                         )
                         same_payload = (
-                            not dark_replay_mismatch
-                            and (cleaned_bookmark_id is None or cleaned_bookmark_id == existing_idem["id"])
+                            (cleaned_bookmark_id is None or cleaned_bookmark_id == existing_idem["id"])
                             and cleaned_title == existing_idem["title"]
                             and (kind is None or kind == existing_idem["kind"])
                             and (
@@ -5587,11 +6930,14 @@ class RosemaryService:
                             and anchor_matches
                             and normalized_expires_at == existing_idem["expires_at"]
                             and cleaned_source_entry_id == existing_idem["source_entry_id"]
-                            and existing_idem["sensitivity"] == effective_req_sens
+                            and existing_idem["sensitivity"] == projected_sens
                         )
                         if not same_payload:
+                            hide_existing_id = (
+                                existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                            )
                             err_details: dict[str, Any] = {"idempotency_key": cleaned_idempotency_key}
-                            if not dark_replay_mismatch:
+                            if not hide_existing_id:
                                 err_details["existing_bookmark_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark payload.",
@@ -5622,6 +6968,12 @@ class RosemaryService:
                     "SELECT * FROM bookmarks WHERE id = ?",
                     (effective_id,),
                 ).fetchone()
+
+                if existing is not None and not include_dark and existing["sensitivity"] == "dark":
+                    raise NotFoundError(
+                        f"Bookmark not found: {effective_id}",
+                        code="bookmark_not_found",
+                    )
 
                 if existing is None:
                     if cleaned_title is None:
@@ -5793,30 +7145,45 @@ class RosemaryService:
                     ).fetchone()
                     if existing_log is not None:
                         effective_req_sens = sensitivity if sensitivity is not None else "light"
-                        dark_replay_mismatch = (
-                            existing_log["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        parent_row = conn.execute(
+                            "SELECT * FROM bookmarks WHERE id = ?",
+                            (existing_log["bookmark_id"],),
+                        ).fetchone()
+                        parent_sens_for_proj = (
+                            parent_row["sensitivity"]
+                            if (
+                                parent_row is not None
+                                and cleaned_bookmark_id == existing_log["bookmark_id"]
+                                and (include_dark or effective_req_sens == "dark")
+                            )
+                            else None
+                        )
+                        projected_sens = self._project_aux_sensitivity(
+                            conn,
+                            requested_sensitivity=sensitivity,
+                            parent_sensitivity=parent_sens_for_proj,
+                            texts_to_scan=[cleaned_log_content],
+                            source_entry_id=cleaned_source_entry_id,
                         )
                         same_payload = (
-                            not dark_replay_mismatch
-                            and existing_log["bookmark_id"] == cleaned_bookmark_id
+                            existing_log["bookmark_id"] == cleaned_bookmark_id
                             and existing_log["content"] == cleaned_log_content
                             and existing_log["window_id"] == cleaned_window_id
                             and existing_log["source_entry_id"] == cleaned_source_entry_id
-                            and existing_log["sensitivity"] == effective_req_sens
+                            and existing_log["sensitivity"] == projected_sens
                         )
                         if not same_payload:
+                            hide_existing_id = (
+                                existing_log["sensitivity"] == "dark" and effective_req_sens != "dark"
+                            )
                             err_details = {"idempotency_key": cleaned_idempotency_key}
-                            if not dark_replay_mismatch:
+                            if not hide_existing_id:
                                 err_details["existing_log_id"] = existing_log["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different bookmark log.",
                                 code="idempotency_conflict",
                                 details=err_details,
                             )
-                        parent_row = conn.execute(
-                            "SELECT * FROM bookmarks WHERE id = ?",
-                            (existing_log["bookmark_id"],),
-                        ).fetchone()
                         assert parent_row is not None
                         logs = self._load_bookmark_logs(
                             conn,
@@ -5842,7 +7209,7 @@ class RosemaryService:
                     "SELECT * FROM bookmarks WHERE id = ?",
                     (cleaned_bookmark_id,),
                 ).fetchone()
-                if row is None:
+                if row is None or (not include_dark and row["sensitivity"] == "dark"):
                     raise NotFoundError(
                         f"Bookmark not found: {cleaned_bookmark_id}",
                         code="bookmark_not_found",
@@ -5852,6 +7219,49 @@ class RosemaryService:
                         f"Bookmark is already closed: {cleaned_bookmark_id}",
                         code="bookmark_closed",
                     )
+
+                if cleaned_idempotency_key is None:
+                    projected_sens = self._project_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        parent_sensitivity=row["sensitivity"],
+                        texts_to_scan=[cleaned_log_content],
+                        source_entry_id=cleaned_source_entry_id,
+                    )
+                    latest_log = conn.execute(
+                        """
+                        SELECT * FROM bookmark_logs
+                        WHERE bookmark_id = ?
+                          AND content = ?
+                          AND sensitivity = ?
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (cleaned_bookmark_id, cleaned_log_content, projected_sens),
+                    ).fetchone()
+                    if latest_log is not None:
+                        latest_dt = parse_iso(latest_log["created_at"], default_tz=self.config.user_tz)
+                        delta_sec = (now_dt - latest_dt).total_seconds()
+                        if 0 <= delta_sec <= _AUX_DEDUP_WINDOW_SECONDS:
+                            logs = self._load_bookmark_logs(
+                                conn,
+                                bookmark_id=cleaned_bookmark_id,
+                                include_dark=(row["sensitivity"] == "dark"),
+                            )
+                            serialized = self._serialize_bookmark(
+                                row, logs=logs, today_date=today_date, now_dt=now_dt
+                            )
+                            return {
+                                "action": "append_log",
+                                "deduplicated": True,
+                                "dedup_reason": "recent_window",
+                                "bookmark": serialized,
+                                "appended_log": self._serialize_bookmark_log(latest_log),
+                                "log_count": len(logs),
+                                "inherited_dark": False,
+                                "auto_upgraded": False,
+                                "matched_terms": [],
+                            }
 
                 log_id = _new_id("bml")
                 final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
@@ -5968,7 +7378,7 @@ class RosemaryService:
                 "SELECT * FROM bookmarks WHERE id = ?",
                 (cleaned_bookmark_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not include_dark and row["sensitivity"] == "dark"):
                 raise NotFoundError(
                     f"Bookmark not found: {cleaned_bookmark_id}",
                     code="bookmark_not_found",
@@ -6041,6 +7451,33 @@ class RosemaryService:
                 f"Invalid remind action {action!r}; expected one of {sorted(_VALID_REMIND_ACTIONS)}",
                 code="invalid_remind_action",
             )
+        _validate_action_parameters(
+            action=action,
+            allowlist_map=_REMIND_ALLOWED_PARAMS,
+            params={
+                "reminder_id": reminder_id,
+                "idempotency_key": idempotency_key,
+                "title": title,
+                "notes": notes,
+                "due_at": due_at,
+                "recurrence": recurrence,
+                "recurrence_interval": recurrence_interval,
+                "sensitivity": sensitivity,
+                "source_entry_id": source_entry_id,
+                "snoozed_until": snoozed_until,
+                "snooze_minutes": snooze_minutes,
+                "snooze_hours": snooze_hours,
+                "snooze_days": snooze_days,
+                "include_dark": include_dark,
+                "include_completed": include_completed,
+                "include_deleted": include_deleted,
+                "only_due": only_due,
+                "now": now,
+                "limit": limit,
+                "offset": offset,
+            },
+            defaults=_REMIND_PARAM_DEFAULTS,
+        )
         self._validate_pagination(limit, offset)
         cleaned_idempotency_key = self._clean_optional_idempotency_key(idempotency_key)
 
@@ -6120,8 +7557,12 @@ class RosemaryService:
                     ).fetchone()
                     if existing_idem is not None:
                         effective_req_sens = sensitivity if sensitivity is not None else "light"
-                        dark_replay_mismatch = (
-                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        projected_sens = self._project_aux_sensitivity(
+                            conn,
+                            requested_sensitivity=sensitivity,
+                            parent_sensitivity=None,
+                            texts_to_scan=[cleaned_title or "", notes or ""],
+                            source_entry_id=cleaned_source_entry_id,
                         )
                         exp_rec, exp_int = self._validate_recurrence(recurrence, recurrence_interval)
                         due_matches = (
@@ -6130,19 +7571,21 @@ class RosemaryService:
                             else (existing_idem["recurrence"] is not None or existing_idem["due_at"] is None)
                         )
                         same_payload = (
-                            not dark_replay_mismatch
-                            and (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
+                            (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
                             and cleaned_title == existing_idem["title"]
                             and notes == existing_idem["notes"]
                             and due_matches
                             and exp_rec == existing_idem["recurrence"]
                             and exp_int == existing_idem["recurrence_interval"]
                             and cleaned_source_entry_id == existing_idem["source_entry_id"]
-                            and existing_idem["sensitivity"] == effective_req_sens
+                            and existing_idem["sensitivity"] == projected_sens
                         )
                         if not same_payload:
+                            hide_existing_id = (
+                                existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                            )
                             err_details = {"idempotency_key": cleaned_idempotency_key}
-                            if not dark_replay_mismatch:
+                            if not hide_existing_id:
                                 err_details["existing_reminder_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different reminder payload.",
@@ -6166,6 +7609,12 @@ class RosemaryService:
                     (effective_id,),
                 ).fetchone()
 
+                if existing is not None and not include_dark and existing["sensitivity"] == "dark":
+                    raise NotFoundError(
+                        f"Reminder not found: {effective_id}",
+                        code="reminder_not_found",
+                    )
+
                 if existing is None:
                     if cleaned_title is None:
                         raise ValidationError(
@@ -6178,6 +7627,7 @@ class RosemaryService:
                     effective_due_at = normalized_due_at
                     if eff_recurrence is not None and effective_due_at is None:
                         effective_due_at = now_str
+                    effective_anchor_due_at = effective_due_at if eff_recurrence is not None else None
 
                     final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                         conn,
@@ -6192,11 +7642,13 @@ class RosemaryService:
                     conn.execute(
                         """
                         INSERT INTO reminders (
-                            id, idempotency_key, title, notes, due_at, recurrence, recurrence_interval,
+                            id, idempotency_key, title, notes, due_at, anchor_due_at,
+                            recurrence, recurrence_interval,
                             sensitivity, source_entry_id, completed_at, snoozed_until,
+                            last_complete_key, last_complete_result_json,
                             deleted_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)
                         """,
                         (
                             effective_id,
@@ -6204,6 +7656,7 @@ class RosemaryService:
                             effective_title,
                             effective_notes,
                             effective_due_at,
+                            effective_anchor_due_at,
                             eff_recurrence,
                             eff_interval,
                             final_sens,
@@ -6238,6 +7691,13 @@ class RosemaryService:
                     if eff_recurrence is not None and effective_due_at is None:
                         effective_due_at = now_str
 
+                    if eff_recurrence is None:
+                        effective_anchor_due_at = None
+                    elif due_at is not None or existing["recurrence"] is None:
+                        effective_anchor_due_at = effective_due_at
+                    else:
+                        effective_anchor_due_at = existing["anchor_due_at"]
+
                     effective_source_entry_id = (
                         existing["source_entry_id"]
                         if existing["source_entry_id"] is not None
@@ -6265,6 +7725,7 @@ class RosemaryService:
                             title = ?,
                             notes = ?,
                             due_at = ?,
+                            anchor_due_at = ?,
                             recurrence = ?,
                             recurrence_interval = ?,
                             sensitivity = ?,
@@ -6277,6 +7738,7 @@ class RosemaryService:
                             effective_title,
                             effective_notes,
                             effective_due_at,
+                            effective_anchor_due_at,
                             eff_recurrence,
                             eff_interval,
                             final_sens,
@@ -6307,11 +7769,41 @@ class RosemaryService:
                 raise ValidationError("reminder_id is required for complete", code="missing_reminder_id")
 
             with self.db.write_tx() as conn:
+                if cleaned_idempotency_key is not None:
+                    existing_comp = conn.execute(
+                        "SELECT * FROM reminders WHERE last_complete_key = ?",
+                        (cleaned_idempotency_key,),
+                    ).fetchone()
+                    if existing_comp is not None:
+                        existing_is_dark = existing_comp["sensitivity"] == "dark"
+                        if existing_comp["id"] != cleaned_reminder_id or (existing_is_dark and not include_dark):
+                            err_details = {"idempotency_key": cleaned_idempotency_key}
+                            if not (existing_is_dark and not include_dark):
+                                err_details["existing_reminder_id"] = existing_comp["id"]
+                            raise ConflictError(
+                                f"Idempotency key {cleaned_idempotency_key!r} was already used for another reminder completion.",
+                                code="idempotency_conflict",
+                                details=err_details,
+                            )
+                        saved_receipt: dict[str, Any] = {}
+                        if existing_comp["last_complete_result_json"]:
+                            try:
+                                parsed_receipt = json.loads(existing_comp["last_complete_result_json"])
+                                if isinstance(parsed_receipt, dict):
+                                    saved_receipt = parsed_receipt
+                            except (TypeError, ValueError):
+                                saved_receipt = {}
+                        saved_receipt["action"] = "complete"
+                        saved_receipt["deduplicated"] = True
+                        saved_receipt["dedup_reason"] = "idempotency_key"
+                        saved_receipt["reminder"] = self._serialize_reminder(existing_comp, now_dt=now_dt)
+                        return saved_receipt
+
                 row = conn.execute(
                     "SELECT * FROM reminders WHERE id = ?",
                     (cleaned_reminder_id,),
                 ).fetchone()
-                if row is None:
+                if row is None or (not include_dark and row["sensitivity"] == "dark"):
                     raise NotFoundError(
                         f"Reminder not found: {cleaned_reminder_id}",
                         code="reminder_not_found",
@@ -6324,17 +7816,45 @@ class RosemaryService:
 
                 if row["recurrence"] is None:
                     if row["completed_at"] is not None:
-                        raise ConflictError(
-                            f"Reminder is already completed: {cleaned_reminder_id}",
-                            code="reminder_already_completed",
-                        )
+                        return {
+                            "action": "complete",
+                            "recurred": False,
+                            "already_completed": True,
+                            "deduplicated": True,
+                            "dedup_reason": "already_completed",
+                            "completed_at": row["completed_at"],
+                            "reminder": self._serialize_reminder(row, now_dt=now_dt),
+                        }
+                    receipt_meta = {
+                        "action": "complete",
+                        "recurred": False,
+                        "already_completed": False,
+                        "completed_at": now_str,
+                    }
+                    receipt_json = (
+                        json.dumps(receipt_meta, ensure_ascii=False)
+                        if cleaned_idempotency_key is not None
+                        else None
+                    )
                     conn.execute(
                         """
                         UPDATE reminders
-                        SET completed_at = ?, snoozed_until = NULL, updated_at = ?
+                        SET completed_at = ?,
+                            snoozed_until = NULL,
+                            last_complete_key = CASE WHEN ? IS NOT NULL THEN ? ELSE last_complete_key END,
+                            last_complete_result_json = CASE WHEN ? IS NOT NULL THEN ? ELSE last_complete_result_json END,
+                            updated_at = ?
                         WHERE id = ?
                         """,
-                        (now_str, now_str, cleaned_reminder_id),
+                        (
+                            now_str,
+                            cleaned_idempotency_key,
+                            cleaned_idempotency_key,
+                            cleaned_idempotency_key,
+                            receipt_json,
+                            now_str,
+                            cleaned_reminder_id,
+                        ),
                     )
                     updated_row = conn.execute(
                         "SELECT * FROM reminders WHERE id = ?",
@@ -6345,28 +7865,61 @@ class RosemaryService:
                     return {
                         "action": "complete",
                         "recurred": False,
+                        "already_completed": False,
+                        "deduplicated": False,
+                        "dedup_reason": None,
                         "completed_at": now_str,
                         "reminder": serialized,
                     }
 
                 prev_due = row["due_at"]
-                base_dt = self._parse_reminder_ts(prev_due) if prev_due else now_dt
+                anchor_source = row["anchor_due_at"] or prev_due or now_str
+                anchor_dt = self._parse_reminder_ts(anchor_source)
+                current_due_dt = self._parse_reminder_ts(prev_due) if prev_due else now_dt
+                threshold_dt = max(now_dt, current_due_dt)
                 interval = int(row["recurrence_interval"]) if row["recurrence_interval"] else 1
                 next_due_dt = self._compute_next_recurrence(
-                    base_dt=base_dt,
-                    now_dt=now_dt,
+                    base_dt=anchor_dt,
+                    now_dt=threshold_dt,
                     recurrence=row["recurrence"],
                     interval=interval,
                 )
                 next_due_str = next_due_dt.isoformat(timespec="seconds")
 
+                receipt_meta = {
+                    "action": "complete",
+                    "recurred": True,
+                    "previous_due_at": prev_due,
+                    "next_due_at": next_due_str,
+                }
+                receipt_json = (
+                    json.dumps(receipt_meta, ensure_ascii=False)
+                    if cleaned_idempotency_key is not None
+                    else None
+                )
+
                 conn.execute(
                     """
                     UPDATE reminders
-                    SET due_at = ?, completed_at = NULL, snoozed_until = NULL, updated_at = ?
+                    SET anchor_due_at = COALESCE(anchor_due_at, ?),
+                        due_at = ?,
+                        completed_at = NULL,
+                        snoozed_until = NULL,
+                        last_complete_key = CASE WHEN ? IS NOT NULL THEN ? ELSE last_complete_key END,
+                        last_complete_result_json = CASE WHEN ? IS NOT NULL THEN ? ELSE last_complete_result_json END,
+                        updated_at = ?
                     WHERE id = ?
                     """,
-                    (next_due_str, now_str, cleaned_reminder_id),
+                    (
+                        anchor_source,
+                        next_due_str,
+                        cleaned_idempotency_key,
+                        cleaned_idempotency_key,
+                        cleaned_idempotency_key,
+                        receipt_json,
+                        now_str,
+                        cleaned_reminder_id,
+                    ),
                 )
                 updated_row = conn.execute(
                     "SELECT * FROM reminders WHERE id = ?",
@@ -6380,6 +7933,8 @@ class RosemaryService:
                 "recurred": True,
                 "previous_due_at": prev_due,
                 "next_due_at": next_due_str,
+                "deduplicated": False,
+                "dedup_reason": None,
                 "reminder": serialized,
             }
 
@@ -6429,7 +7984,7 @@ class RosemaryService:
                     "SELECT * FROM reminders WHERE id = ?",
                     (cleaned_reminder_id,),
                 ).fetchone()
-                if row is None:
+                if row is None or (not include_dark and row["sensitivity"] == "dark"):
                     raise NotFoundError(
                         f"Reminder not found: {cleaned_reminder_id}",
                         code="reminder_not_found",
@@ -6470,7 +8025,7 @@ class RosemaryService:
                 "SELECT * FROM reminders WHERE id = ?",
                 (cleaned_reminder_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not include_dark and row["sensitivity"] == "dark"):
                 raise NotFoundError(
                     f"Reminder not found: {cleaned_reminder_id}",
                     code="reminder_not_found",
@@ -6519,6 +8074,24 @@ class RosemaryService:
                 f"Invalid postcard action {action!r}; expected one of {sorted(_VALID_POSTCARD_ACTIONS)}",
                 code="invalid_postcard_action",
             )
+        _validate_action_parameters(
+            action=action,
+            allowlist_map=_POSTCARD_ALLOWED_PARAMS,
+            params={
+                "postcard_id": postcard_id,
+                "idempotency_key": idempotency_key,
+                "channel": channel,
+                "content": content,
+                "sensitivity": sensitivity,
+                "source_entry_id": source_entry_id,
+                "include_dark": include_dark,
+                "include_archived": include_archived,
+                "now": now,
+                "limit": limit,
+                "offset": offset,
+            },
+            defaults=_POSTCARD_PARAM_DEFAULTS,
+        )
         self._validate_pagination(limit, offset)
         cleaned_idempotency_key = self._clean_optional_idempotency_key(idempotency_key)
 
@@ -6537,7 +8110,7 @@ class RosemaryService:
                 )
             cleaned_source_entry_id = source_entry_id.strip()
 
-        _, now_str = self._resolve_now(now)
+        now_dt, now_str = self._resolve_now(now)
 
         if action == "list":
             effective_channel = self._normalize_channel(channel, default=None)
@@ -6588,26 +8161,32 @@ class RosemaryService:
                     ).fetchone()
                     if existing_idem is not None:
                         effective_req_sens = sensitivity if sensitivity is not None else "light"
-                        dark_replay_mismatch = (
-                            existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                        projected_sens = self._project_aux_sensitivity(
+                            conn,
+                            requested_sensitivity=sensitivity,
+                            parent_sensitivity=None,
+                            texts_to_scan=[content],
+                            source_entry_id=cleaned_source_entry_id,
                         )
                         same_payload = (
-                            not dark_replay_mismatch
-                            and existing_idem["channel"] == effective_channel
+                            existing_idem["channel"] == effective_channel
                             and existing_idem["content"] == content
                             and existing_idem["source_entry_id"] == cleaned_source_entry_id
-                            and existing_idem["sensitivity"] == effective_req_sens
+                            and existing_idem["sensitivity"] == projected_sens
                         )
                         if not same_payload:
+                            hide_existing_id = (
+                                existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                            )
                             err_details = {"idempotency_key": cleaned_idempotency_key}
-                            if not dark_replay_mismatch:
+                            if not hide_existing_id:
                                 err_details["existing_postcard_id"] = existing_idem["id"]
                             raise ConflictError(
                                 f"Idempotency key {cleaned_idempotency_key!r} was already used for a different postcard payload.",
                                 code="idempotency_conflict",
                                 details=err_details,
                             )
-                        return {
+                        idem_pc_res: dict[str, Any] = {
                             "action": "write",
                             "deduplicated": True,
                             "dedup_reason": "idempotency_key",
@@ -6616,6 +8195,47 @@ class RosemaryService:
                             "auto_upgraded": False,
                             "matched_terms": [],
                         }
+                        idem_q_rem = _build_postcard_quote_reminder(existing_idem["content"])
+                        if idem_q_rem is not None:
+                            idem_pc_res["quote_reminder"] = idem_q_rem
+                        return idem_pc_res
+                else:
+                    projected_sens = self._project_aux_sensitivity(
+                        conn,
+                        requested_sensitivity=sensitivity,
+                        parent_sensitivity=None,
+                        texts_to_scan=[content],
+                        source_entry_id=cleaned_source_entry_id,
+                    )
+                    latest_pc = conn.execute(
+                        """
+                        SELECT * FROM postcards
+                        WHERE channel = ?
+                          AND archived_at IS NULL
+                          AND content = ?
+                          AND sensitivity = ?
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (effective_channel, content, projected_sens),
+                    ).fetchone()
+                    if latest_pc is not None:
+                        latest_dt = parse_iso(latest_pc["created_at"], default_tz=self.config.user_tz)
+                        delta_sec = (now_dt - latest_dt).total_seconds()
+                        if 0 <= delta_sec <= _AUX_DEDUP_WINDOW_SECONDS:
+                            win_pc_res: dict[str, Any] = {
+                                "action": "write",
+                                "deduplicated": True,
+                                "dedup_reason": "recent_window",
+                                "postcard": self._serialize_postcard(latest_pc),
+                                "inherited_dark": False,
+                                "auto_upgraded": False,
+                                "matched_terms": [],
+                            }
+                            win_q_rem = _build_postcard_quote_reminder(latest_pc["content"])
+                            if win_q_rem is not None:
+                                win_pc_res["quote_reminder"] = win_q_rem
+                            return win_pc_res
 
                 final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                     conn,
@@ -6648,7 +8268,7 @@ class RosemaryService:
                 assert row is not None
                 serialized = self._serialize_postcard(row)
 
-            return {
+            pc_result: dict[str, Any] = {
                 "action": "write",
                 "deduplicated": False,
                 "dedup_reason": None,
@@ -6657,6 +8277,10 @@ class RosemaryService:
                 "auto_upgraded": auto_upgraded,
                 "matched_terms": matched_terms,
             }
+            quote_reminder = _build_postcard_quote_reminder(content)
+            if quote_reminder is not None:
+                pc_result["quote_reminder"] = quote_reminder
+            return pc_result
 
         # action == "archive"
         if cleaned_postcard_id is None:
@@ -6667,7 +8291,7 @@ class RosemaryService:
                 "SELECT * FROM postcards WHERE id = ?",
                 (cleaned_postcard_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (not include_dark and row["sensitivity"] == "dark"):
                 raise NotFoundError(
                     f"Postcard not found: {cleaned_postcard_id}",
                     code="postcard_not_found",

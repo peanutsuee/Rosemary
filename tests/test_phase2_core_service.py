@@ -599,11 +599,11 @@ def test_one_way_ratchet_and_non_declassification(tmp_path: Path) -> None:
             row = conn.execute(f"SELECT sensitivity FROM {tbl} WHERE id = ?", (oid,)).fetchone()
             assert row["sensitivity"] == "dark", f"{tbl}:{oid} should have been ratcheted to dark"
 
-    # Declassification guard: missing confirm_declassify -> 403; missing reason -> 400
-    with pytest.raises(PermissionDeniedError):
+    # Declassification guard: include_dark=False hides dark entry (404); missing reason -> 400; two-stage confirm_token required
+    with pytest.raises(NotFoundError):
         svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="light", reason="误判")
     with pytest.raises(ValidationError):
-        svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="light", confirm_declassify=True)
+        svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="light", confirm_declassify=True, include_dark=True)
 
     # Boot doc rejects set_sensitivity outright
     b_entry = svc.ink(
@@ -615,12 +615,22 @@ def test_one_way_ratchet_and_non_declassification(tmp_path: Path) -> None:
         svc.mend("set_sensitivity", entry_id=b_entry["entry_id"], sensitivity="dark")
 
     # Confirmed declassification dark -> light MUST NOT declassify linked objects (ONE-WAY RATCHET)
-    svc.mend(
+    decl_s1 = svc.mend(
         "set_sensitivity",
         entry_id=e1["entry_id"],
         sensitivity="light",
         confirm_declassify=True,
         reason="确认误标，降回明区",
+        include_dark=True,
+    )
+    assert decl_s1["requires_confirmation"] is True
+    svc.mend(
+        "set_sensitivity",
+        entry_id=e1["entry_id"],
+        sensitivity="light",
+        reason="确认误标，降回明区",
+        confirm_token=decl_s1["confirm_token"],
+        include_dark=True,
     )
     with svc.db.read_conn() as conn:
         part_after = conn.execute("SELECT sensitivity FROM parts WHERE id = ?", (p1,)).fetchone()
@@ -791,7 +801,7 @@ def test_edit_entry_dark_removal_guard_and_undo_monotonic_version(tmp_path: Path
     )
     eid = e["entry_id"]
 
-    # Attempting to drop dark segment without confirm_remove_dark=True -> 403
+    # Editing a mixed entry without include_dark=True -> 403 dark_access_required
     with pytest.raises(PermissionDeniedError) as exc_dark:
         svc.mend(
             "edit_entry",
@@ -800,16 +810,17 @@ def test_edit_entry_dark_removal_guard_and_undo_monotonic_version(tmp_path: Path
             segments=[{"seg_id": "s1", "content": "白天吃了火锅", "sensitivity": "light"}],
         )
     assert exc_dark.value.status_code == 403
+    assert exc_dark.value.code == "dark_access_required"
 
-    # Regression: dropping existing dark seg s2 while turning s1 dark MUST still require confirm_remove_dark=True
-    with pytest.raises(PermissionDeniedError) as exc_swap:
-        svc.mend(
-            "edit_entry",
-            entry_id=eid,
-            expected_version=1,
-            segments=[{"seg_id": "s1", "content": "冒充暗段覆盖", "sensitivity": "dark"}],
-        )
-    assert exc_swap.value.status_code == 403
+    # Regression: dropping existing dark seg s2 while turning s1 dark MUST require two-stage confirm_token
+    swap_s1 = svc.mend(
+        "edit_entry",
+        entry_id=eid,
+        expected_version=1,
+        segments=[{"seg_id": "s1", "content": "冒充暗段覆盖", "sensitivity": "dark"}],
+        include_dark=True,
+    )
+    assert swap_s1["requires_confirmation"] is True
 
     # Regression: bool values must be rejected for integer version & pagination fields
     with pytest.raises(ValidationError):
@@ -833,7 +844,7 @@ def test_edit_entry_dark_removal_guard_and_undo_monotonic_version(tmp_path: Path
     with pytest.raises(ValidationError):
         svc.leaf("list_docs", offset=False)  # type: ignore[arg-type]
 
-    # Editing dark text while keeping dark segment requires NO confirm_remove_dark
+    # Editing dark text while keeping dark segment requires NO confirm_token (just include_dark=True)
     v2 = svc.mend(
         "edit_entry",
         entry_id=eid,
@@ -842,33 +853,45 @@ def test_edit_entry_dark_removal_guard_and_undo_monotonic_version(tmp_path: Path
             {"seg_id": "s1", "content": "白天吃了麻辣火锅", "sensitivity": "light"},
             {"seg_id": "s2", "content": "深夜私密记录（补充细节）", "sensitivity": "dark"},
         ],
+        include_dark=True,
     )
     assert v2["version"] == 2
 
-    # Explicitly confirming dark removal succeeds -> v3
-    v3 = svc.mend(
+    # Explicitly confirming dark removal via two-stage confirm_token succeeds -> v3
+    v3_s1 = svc.mend(
         "edit_entry",
         entry_id=eid,
         expected_version=2,
         segments=[{"seg_id": "s1", "content": "只保留白天火锅", "sensitivity": "light"}],
         confirm_remove_dark=True,
         reason="手动清理暗段",
+        include_dark=True,
+    )
+    assert v3_s1["requires_confirmation"] is True
+    v3 = svc.mend(
+        "edit_entry",
+        entry_id=eid,
+        expected_version=2,
+        segments=[{"seg_id": "s1", "content": "只保留白天火锅", "sensitivity": "light"}],
+        reason="手动清理暗段",
+        confirm_token=v3_s1["confirm_token"],
+        include_dark=True,
     )
     assert v3["version"] == 3
     assert v3["has_dark"] is False
 
     # undo_entry restores v2 as strictly monotonic v4 (prevents stale writes)
-    v4 = svc.mend("undo_entry", entry_id=eid, expected_version=3)
+    v4 = svc.mend("undo_entry", entry_id=eid, expected_version=3, include_dark=True)
     assert v4["version"] == 4
     assert v4["restored_from_version"] == 2
     assert v4["has_dark"] is True
 
     # Regression: target_version=True must be rejected as non-int bool
     with pytest.raises(ValidationError):
-        svc.mend("undo_entry", entry_id=eid, expected_version=4, target_version=True)  # type: ignore[arg-type]
+        svc.mend("undo_entry", entry_id=eid, expected_version=4, target_version=True, include_dark=True)  # type: ignore[arg-type]
 
     # undo_entry with explicit target_version=1 restores v1 as v5
-    v5 = svc.mend("undo_entry", entry_id=eid, expected_version=4, target_version=1)
+    v5 = svc.mend("undo_entry", entry_id=eid, expected_version=4, target_version=1, include_dark=True)
     assert v5["version"] == 5
     assert v5["restored_from_version"] == 1
     restored = svc.leaf("get_entry", entry_id=eid, include_dark=True)
@@ -1066,7 +1089,7 @@ def test_soft_delete_restore_preserves_embeddings_and_human_purge(tmp_path: Path
         assert lsum["entry_count"] == 0
 
     # Also soft-delete dark entry and check get_trash_summary zero leakage
-    svc.mend("soft_delete", entry_id=e_dark["entry_id"], reason="清理暗区", now="2026-12-10T10:00:00+08:00")
+    svc.mend("soft_delete", entry_id=e_dark["entry_id"], reason="清理暗区", include_dark=True, now="2026-12-10T10:00:00+08:00")
     trash_light = svc.get_trash_summary(include_dark=False, now="2026-12-15T12:00:00+08:00")
     trash_dark = svc.get_trash_summary(include_dark=True, now="2026-12-15T12:00:00+08:00")
     assert trash_light["count"] == 1
@@ -1120,7 +1143,15 @@ def test_soft_delete_restore_preserves_embeddings_and_human_purge(tmp_path: Path
             "INSERT INTO part_embeddings (part_id, model_name, dim, vector) VALUES (?, 'BAAI/bge-m3', 4, ?)",
             (t_e1["part_ids"][0], vec_blob),
         )
-    sd_doc = svc.mend("soft_delete", doc_id="topic:cascade", reason="整本软删", now="2026-12-20T10:00:00+08:00")
+    sd_doc_s1 = svc.mend("soft_delete", doc_id="topic:cascade", reason="整本软删", now="2026-12-20T10:00:00+08:00")
+    assert sd_doc_s1["requires_confirmation"] is True
+    sd_doc = svc.mend(
+        "soft_delete",
+        doc_id="topic:cascade",
+        reason="整本软删",
+        confirm_token=sd_doc_s1["confirm_token"],
+        now="2026-12-20T10:00:00+08:00",
+    )
     assert set(sd_doc["entry_ids"]) == {t_e1["entry_id"], t_e2["entry_id"]}
     with pytest.raises(NotFoundError):
         svc.leaf("get_doc", doc_id="topic:cascade")

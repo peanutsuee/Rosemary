@@ -1089,7 +1089,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
 
         # 7) Explicit declassify (dark -> light) requires confirm_declassify=True + reason,
         #    and MUST keep ALL 4 linked tables dark (STRICT ONE-WAY RATCHET)!
-        r_decl_no_confirm = client.post(
+        r_decl_hidden = client.post(
             "/api/v1/mend",
             headers=headers,
             json={
@@ -1099,7 +1099,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                 "reason": "test",
             },
         )
-        assert r_decl_no_confirm.status_code == 403
+        assert r_decl_hidden.status_code == 404
 
         r_decl_no_reason = client.post(
             "/api/v1/mend",
@@ -1109,11 +1109,12 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                 "entry_id": e_solo["entry_id"],
                 "sensitivity": "light",
                 "confirm_declassify": True,
+                "include_dark": True,
             },
         )
         assert r_decl_no_reason.status_code == 400
 
-        r_decl_ok = client.post(
+        r_decl_stage1 = client.post(
             "/api/v1/mend",
             headers=headers,
             json={
@@ -1122,6 +1123,23 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                 "sensitivity": "light",
                 "confirm_declassify": True,
                 "reason": "human confirmed declassification",
+                "include_dark": True,
+                "now": now_str,
+            },
+        )
+        assert r_decl_stage1.status_code == 200
+        assert r_decl_stage1.json()["requires_confirmation"] is True
+
+        r_decl_ok = client.post(
+            "/api/v1/mend",
+            headers=headers,
+            json={
+                "action": "set_sensitivity",
+                "entry_id": e_solo["entry_id"],
+                "sensitivity": "light",
+                "reason": "human confirmed declassification",
+                "confirm_token": r_decl_stage1.json()["confirm_token"],
+                "include_dark": True,
                 "now": now_str,
             },
         )
@@ -1434,7 +1452,13 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
     await _call_mcp_json(
         mcp,
         "mend",
-        {"action": "soft_delete", "entry_id": t_dark["entry_id"], "reason": "test dark trash", "now": del_now},
+        {
+            "action": "soft_delete",
+            "entry_id": t_dark["entry_id"],
+            "reason": "test dark trash",
+            "include_dark": True,
+            "now": del_now,
+        },
     )
     assert del_light["purge_after"].startswith("2027-01-15")  # +30d
 

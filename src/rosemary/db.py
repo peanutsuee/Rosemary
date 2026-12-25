@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rosemary.time_utils import DEFAULT_TZ, now_iso
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. documents
@@ -194,19 +194,22 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 7b. reminders
     """
     CREATE TABLE IF NOT EXISTS reminders (
-        id                  TEXT PRIMARY KEY,
-        idempotency_key     TEXT UNIQUE,
-        title               TEXT NOT NULL,
-        notes               TEXT,
-        due_at              TEXT,
-        recurrence          TEXT CHECK (recurrence IN ('daily', 'weekly', 'monthly', 'yearly', 'every_n_days')),
-        recurrence_interval INTEGER,
-        sensitivity         TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
-        source_entry_id     TEXT REFERENCES entries(id),
-        completed_at        TEXT,
-        snoozed_until       TEXT,
-        deleted_at          TEXT,
-        updated_at          TEXT NOT NULL
+        id                        TEXT PRIMARY KEY,
+        idempotency_key           TEXT UNIQUE,
+        title                     TEXT NOT NULL,
+        notes                     TEXT,
+        due_at                    TEXT,
+        anchor_due_at             TEXT,
+        recurrence                TEXT CHECK (recurrence IN ('daily', 'weekly', 'monthly', 'yearly', 'every_n_days')),
+        recurrence_interval       INTEGER,
+        sensitivity               TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
+        source_entry_id           TEXT REFERENCES entries(id),
+        completed_at              TEXT,
+        snoozed_until             TEXT,
+        last_complete_key         TEXT,
+        last_complete_result_json TEXT,
+        deleted_at                TEXT,
+        updated_at                TEXT NOT NULL
     )
     """,
     # 7c. postcards
@@ -291,6 +294,7 @@ INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_bookmark_logs_bm_created ON bookmark_logs(bookmark_id, created_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_bookmark_logs_source ON bookmark_logs(source_entry_id)",
     "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(deleted_at, completed_at, due_at)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_reminders_last_complete_key ON reminders(last_complete_key) WHERE last_complete_key IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_postcards_channel ON postcards(channel, archived_at, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_conflicts_status ON conflicts(status, sensitivity)",
     "CREATE INDEX IF NOT EXISTS idx_sensitivity_links_source ON sensitivity_links(source_type, source_id)",
@@ -599,6 +603,38 @@ class Database:
             """
         )
 
+    @staticmethod
+    def _migrate_to_v4(conn: sqlite3.Connection) -> None:
+        """Smoothly migrate schema v3 -> v4 with zero data loss.
+
+        Adds `anchor_due_at`, `last_complete_key`, and `last_complete_result_json` to `reminders`,
+        backfills `anchor_due_at` for existing recurring reminders, and adds the partial unique index.
+        """
+        rem_cols = {row["name"] for row in conn.execute("PRAGMA table_info(reminders)").fetchall()}
+        if "anchor_due_at" not in rem_cols:
+            conn.execute("ALTER TABLE reminders ADD COLUMN anchor_due_at TEXT")
+        if "last_complete_key" not in rem_cols:
+            conn.execute("ALTER TABLE reminders ADD COLUMN last_complete_key TEXT")
+        if "last_complete_result_json" not in rem_cols:
+            conn.execute("ALTER TABLE reminders ADD COLUMN last_complete_result_json TEXT")
+
+        conn.execute(
+            """
+            UPDATE reminders
+            SET anchor_due_at = due_at
+            WHERE recurrence IS NOT NULL
+              AND anchor_due_at IS NULL
+              AND due_at IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_reminders_last_complete_key
+            ON reminders(last_complete_key)
+            WHERE last_complete_key IS NOT NULL
+            """
+        )
+
     def init_db(self) -> None:
         """Idempotently enable WAL once, probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
         if not self._is_memory:
@@ -636,6 +672,11 @@ class Database:
                 self._migrate_to_v3(conn)
                 conn.execute("PRAGMA user_version = 3")
                 current_version = 3
+
+            if current_version < 4:
+                self._migrate_to_v4(conn)
+                conn.execute("PRAGMA user_version = 4")
+                current_version = 4
 
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)

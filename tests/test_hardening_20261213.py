@@ -30,7 +30,7 @@ from rosemary.config import RosemaryConfig
 from rosemary.conflicts import detect_and_record_conflicts
 from rosemary.date_hints import extract_explicit_past_date
 from rosemary.db import CURRENT_SCHEMA_VERSION, Database
-from rosemary.errors import ConflictError, PermissionDeniedError, ValidationError
+from rosemary.errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from rosemary.exporter import export_markdown
 from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
 from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
@@ -93,11 +93,11 @@ def _make_service(
 
 @pytest.mark.asyncio
 async def test_global_hardening_invariants(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 3
+    assert CURRENT_SCHEMA_VERSION == 4
     svc = _make_service(tmp_path)
     with svc.db.read_conn() as conn:
         uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    assert uv == 3
+    assert uv == 4
 
     mcp = create_mcp_server(svc)
     tools = await mcp.list_tools()
@@ -366,11 +366,11 @@ def test_undo_entry_dark_guards_wordlist_and_light_boot_tokenizer_sync(tmp_path:
         occurred_start="2026-12-10T10:00:00+08:00",
     )
     svc.mend("set_sensitivity", entry_id=e1["entry_id"], sensitivity="dark")
-    # Without confirm_declassify -> rejected
-    with pytest.raises(PermissionDeniedError) as exc_d:
+    # Without include_dark=True -> hidden as 404 (zero dark existence leak)
+    with pytest.raises(NotFoundError) as exc_nf:
         svc.mend("undo_entry", entry_id=e1["entry_id"], expected_version=2, target_version=1)
-    assert exc_d.value.code == "confirm_declassify_required"
-    # Without reason -> rejected
+    assert exc_nf.value.code == "entry_not_found"
+    # With include_dark=True but without reason -> rejected before preview
     with pytest.raises(ValidationError) as exc_r:
         svc.mend(
             "undo_entry",
@@ -378,16 +378,28 @@ def test_undo_entry_dark_guards_wordlist_and_light_boot_tokenizer_sync(tmp_path:
             expected_version=2,
             target_version=1,
             confirm_declassify=True,
+            include_dark=True,
         )
     assert exc_r.value.code == "reason_required"
-    # With both confirm_declassify=True and reason -> succeeds
-    ok_undo = svc.mend(
+    # Stage 1 preview + Stage 2 confirm_token -> succeeds
+    undo_s1 = svc.mend(
         "undo_entry",
         entry_id=e1["entry_id"],
         expected_version=2,
         target_version=1,
         confirm_declassify=True,
         reason="confirmed safe",
+        include_dark=True,
+    )
+    assert undo_s1["requires_confirmation"] is True
+    ok_undo = svc.mend(
+        "undo_entry",
+        entry_id=e1["entry_id"],
+        expected_version=2,
+        target_version=1,
+        reason="confirmed safe",
+        confirm_token=undo_s1["confirm_token"],
+        include_dark=True,
     )
     assert ok_undo["has_dark"] is False
 
@@ -406,15 +418,25 @@ def test_undo_entry_dark_guards_wordlist_and_light_boot_tokenizer_sync(tmp_path:
             {"seg_id": "s2", "content": "新增暗区片段", "sensitivity": "dark"},
         ],
     )
-    with pytest.raises(PermissionDeniedError) as exc_rm:
+    with pytest.raises(PermissionDeniedError) as exc_rm_dark:
         svc.mend("undo_entry", entry_id=e2["entry_id"], expected_version=2, target_version=1)
-    assert exc_rm.value.code == "confirm_remove_dark_required"
-    ok_rm = svc.mend(
+    assert exc_rm_dark.value.code == "dark_access_required"
+    rm_s1 = svc.mend(
         "undo_entry",
         entry_id=e2["entry_id"],
         expected_version=2,
         target_version=1,
         confirm_remove_dark=True,
+        include_dark=True,
+    )
+    assert rm_s1["requires_confirmation"] is True
+    ok_rm = svc.mend(
+        "undo_entry",
+        entry_id=e2["entry_id"],
+        expected_version=2,
+        target_version=1,
+        confirm_token=rm_s1["confirm_token"],
+        include_dark=True,
     )
     assert ok_rm["has_dark"] is False
 
@@ -514,6 +536,7 @@ def test_phase15_four_idempotency_keys_dark_to_light_409_zero_leak(tmp_path: Pat
         content="暗区打卡日志",
         sensitivity="dark",
         idempotency_key="idem-log-dark",
+        include_dark=True,
         now=now_str,
     )
     log_id = log_res["appended_log"]["id"]

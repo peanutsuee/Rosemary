@@ -318,9 +318,10 @@ def test_bookmark_scope_and_wake_mode_isolation(tmp_path: Path) -> None:
     # code: light global (concise 1-liner without verbose logs) + light code (with recent logs); zero talk, zero dark
     w_code = svc.wake(mode="code", now=now_str, lazy_seal=False)
     assert {b["id"] for b in w_code["bookmarks"]} == {bm_g, bm_c}
-    assert "- [global] 全局近况（第 1 天）\n" in w_code["dynamic_text"] or w_code["dynamic_text"].endswith("- [global] 全局近况（第 1 天）")
+    global_line = f"- [global] 全局近况（第 1 天） (id: {bm_g})"
+    assert f"{global_line}\n" in w_code["dynamic_text"] or w_code["dynamic_text"].endswith(global_line)
     assert "全局详细日志不应该塞满code模式" not in w_code["dynamic_text"]
-    assert "- [code] 代码发版倒计时（目标 2026-12-15，余 5 天） | 近期记录: [2026-12-10] 已完成单测回归 (cc-1)" in w_code["dynamic_text"]
+    assert f"- [code] 代码发版倒计时（目标 2026-12-15，余 5 天） (id: {bm_c}) | 近期记录: [2026-12-10] 已完成单测回归 (cc-1)" in w_code["dynamic_text"]
     assert "聊天专属书签" not in w_code["rendered_text"]
     assert "暗区全局书签" not in w_code["rendered_text"]
     assert "暗区代码书签" not in w_code["rendered_text"]
@@ -496,9 +497,11 @@ def test_remind_recurrence_complete_snooze_and_delete(tmp_path: Path) -> None:
     assert all(r["id"] != r_once for r in svc.remind("list", now="2026-12-11T09:05:00+08:00")["reminders"])
     assert any(r["id"] == r_once for r in svc.remind("list", include_completed=True, now="2026-12-11T09:05:00+08:00")["reminders"])
 
-    with pytest.raises(ConflictError) as exc_comp:
-        svc.remind("complete", reminder_id=r_once, now="2026-12-11T09:10:00+08:00")
-    assert exc_comp.value.code == "reminder_already_completed"
+    comp_again = svc.remind("complete", reminder_id=r_once, now="2026-12-11T09:10:00+08:00")
+    assert comp_again["recurred"] is False
+    assert comp_again["already_completed"] is True
+    assert comp_again["deduplicated"] is True
+    assert comp_again["dedup_reason"] == "already_completed"
 
     with pytest.raises(ConflictError):
         svc.remind("snooze", reminder_id=r_once, snooze_minutes=15, now="2026-12-11T09:10:00+08:00")
@@ -655,13 +658,13 @@ def test_phase15_dark_inheritance_hard_floor_and_one_way_ratchet(tmp_path: Path)
     assert wl_pc["matched_terms"]
     assert wl_pc["postcard"]["sensitivity"] == "dark"
 
-    # D. Direct declassification guard on dark bookmark / reminder update
+    # D. Direct declassification guard on dark bookmark / reminder update (requires include_dark=True to even see dark item)
     with pytest.raises(PermissionDeniedError) as exc_bm_dec:
-        svc.bookmark("upsert", bookmark_id=wl_bm["bookmark"]["id"], sensitivity="light", now=now_str)
+        svc.bookmark("upsert", bookmark_id=wl_bm["bookmark"]["id"], sensitivity="light", include_dark=True, now=now_str)
     assert exc_bm_dec.value.code == "declassify_not_allowed"
 
     with pytest.raises(PermissionDeniedError) as exc_rem_dec:
-        svc.remind("upsert", reminder_id=wl_rem_title["reminder"]["id"], sensitivity="light", now=now_str)
+        svc.remind("upsert", reminder_id=wl_rem_title["reminder"]["id"], sensitivity="light", include_dark=True, now=now_str)
     assert exc_rem_dec.value.code == "declassify_not_allowed"
 
     # E. Retroactive ratchet via mend(set_sensitivity light->dark) + zero leakage + one-way non-declassification
@@ -712,12 +715,22 @@ def test_phase15_dark_inheritance_hard_floor_and_one_way_ratchet(tmp_path: Path)
     assert svc_r.postcard("list", include_dark=True, now=now_str)["total"] == 1
 
     # Confirmed declassification of source entry MUST NOT downgrade linked bookmark/remind/postcard
+    decl_s1 = svc_r.mend(
+        "set_sensitivity",
+        entry_id=e_light,
+        sensitivity="light",
+        reason="false alarm check",
+        include_dark=True,
+        now=now_str,
+    )
+    assert decl_s1["requires_confirmation"] is True
     svc_r.mend(
         "set_sensitivity",
         entry_id=e_light,
         sensitivity="light",
-        confirm_declassify=True,
         reason="false alarm check",
+        confirm_token=decl_s1["confirm_token"],
+        include_dark=True,
         now=now_str,
     )
     assert svc_r.bookmark("list", include_dark=False, now=now_str)["total"] == 0
@@ -998,7 +1011,13 @@ async def test_phase15_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         ).json()["bookmark"]["id"]
         e403 = client.post(
             "/api/v1/bookmark",
-            json={"action": "upsert", "bookmark_id": dark_bm, "sensitivity": "light", "now": now_str},
+            json={
+                "action": "upsert",
+                "bookmark_id": dark_bm,
+                "sensitivity": "light",
+                "include_dark": True,
+                "now": now_str,
+            },
             headers=auth_headers,
         )
         assert e403.status_code == 403
@@ -1239,7 +1258,7 @@ def test_bookmark_logs_bidirectional_dark_inheritance_and_ratchet(tmp_path: Path
 
     # A. Parent bookmark is dark -> new log inherits dark automatically
     dark_bm = svc.bookmark("upsert", title="暗区书签", kind="ongoing", sensitivity="dark", now=now_str)["bookmark"]["id"]
-    log_on_dark = svc.bookmark("append_log", bookmark_id=dark_bm, content="普通措辞日志", now=now_str)
+    log_on_dark = svc.bookmark("append_log", bookmark_id=dark_bm, content="普通措辞日志", include_dark=True, now=now_str)
     assert log_on_dark["inherited_dark"] is True
     assert log_on_dark["appended_log"]["sensitivity"] == "dark"
 
@@ -1274,12 +1293,12 @@ def test_bookmark_logs_bidirectional_dark_inheritance_and_ratchet(tmp_path: Path
 
 
 def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) -> None:
-    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (3)
+    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (4)
     fresh_db = Database(tmp_path / "fresh.db")
     fresh_db.init_db()
     with fresh_db.read_conn() as conn:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == CURRENT_SCHEMA_VERSION == 3
+        assert ver == CURRENT_SCHEMA_VERSION == 4
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         assert "logs_json" not in bm_cols
         assert "idempotency_key" in bm_cols
@@ -1387,7 +1406,7 @@ def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) 
         tokenizer=ChineseTokenizer(isolated=True),
     )
     with migrated_svc.db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         rem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
         pc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}

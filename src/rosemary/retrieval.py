@@ -366,6 +366,46 @@ def _fetch_context_window(
     return before, after
 
 
+def _collect_all_lexical_ids(
+    conn: sqlite3.Connection,
+    *,
+    fts_query: str | None,
+    like_pattern: str | None,
+    where_common: str,
+    base_params: list[Any],
+) -> set[str]:
+    """Collect the complete set of distinct lexical-matching part IDs (without candidate_limit)."""
+    matched: set[str] = set()
+    if fts_query:
+        for r in conn.execute(
+            f"""
+            SELECT p.id AS part_id
+            FROM parts_fts
+            JOIN parts p ON p.id = parts_fts.part_id
+            JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = p.doc_id
+            WHERE parts_fts MATCH ?
+              AND {where_common}
+            """,
+            [fts_query, *base_params],
+        ).fetchall():
+            matched.add(str(r["part_id"]))
+    if like_pattern is not None:
+        for r in conn.execute(
+            f"""
+            SELECT p.id AS part_id
+            FROM parts p
+            JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = p.doc_id
+            WHERE p.content LIKE ? ESCAPE '\\'
+              AND {where_common}
+            """,
+            [like_pattern, *base_params],
+        ).fetchall():
+            matched.add(str(r["part_id"]))
+    return matched
+
+
 def _finalize_recall_hits(
     conn: sqlite3.Connection,
     *,
@@ -380,9 +420,9 @@ def _finalize_recall_hits(
     limit: int,
     context_window: int,
     include_dark: bool,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     if not all_candidate_ids:
-        return []
+        return [], 0
 
     placeholders = ",".join("?" for _ in all_candidate_ids)
     meta_rows = conn.execute(
@@ -391,7 +431,7 @@ def _finalize_recall_hits(
             p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
             p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
             p.allow_resurface, p.cues_json,
-            e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
+            e.seq, e.author, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
             d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
         FROM parts p
         JOIN entries e ON e.id = p.entry_id
@@ -446,7 +486,7 @@ def _finalize_recall_hits(
                 context_after=after,
             )
         )
-    return results
+    return results, len(fused)
 
 
 def recall_parts(
@@ -540,7 +580,7 @@ def recall_parts(
                     p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
                     p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
                     p.allow_resurface, p.cues_json,
-                    e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
+                    e.seq, e.author, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
                     d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
                 FROM parts p
                 JOIN entries e ON e.id = p.entry_id
@@ -557,6 +597,8 @@ def recall_parts(
                     "query": query,
                     "results": [],
                     "total": 0,
+                    "total_matched": 0,
+                    "has_more": False,
                     "used_vector": False,
                     "embed_model": None,
                     "degraded_to_bm25": False,
@@ -580,11 +622,15 @@ def recall_parts(
                         "query": query,
                         "results": [],
                         "total": 0,
+                        "total_matched": 0,
+                        "has_more": False,
                         "used_vector": False,
                         "embed_model": None,
                         "degraded_to_bm25": False,
                         "like_fallback_used": False,
                     }
+
+            total_pool = len(pool)
 
             rng = random.Random(flashback_seed) if flashback_seed is not None else random.Random()
             remaining: list[tuple[sqlite3.Row, float]] = [
@@ -633,6 +679,8 @@ def recall_parts(
             "query": query,
             "results": fb_results,
             "total": len(fb_results),
+            "total_matched": total_pool,
+            "has_more": total_pool > len(fb_results),
             "used_vector": False,
             "embed_model": None,
             "degraded_to_bm25": False,
@@ -686,13 +734,25 @@ def recall_parts(
 
         # Special case: empty query with only_key=True returns key_longer items directly.
         if not trimmed_query and only_key:
+            total_key_matched = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE {where_common}
+                    """,
+                    base_params,
+                ).fetchone()["cnt"]
+            )
             key_rows = conn.execute(
                 f"""
                 SELECT
                     p.id AS part_id, p.entry_id, p.doc_id, p.seg_id, p.part_index,
                     p.source, p.content, p.sensitivity, p.is_verbatim, p.is_playful, p.keep_longer,
                     p.allow_resurface, p.cues_json,
-                    e.seq, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
+                    e.seq, e.author, e.occurred_start, e.occurred_end, e.recorded_tz, e.created_at,
                     d.slug AS doc_slug, d.doc_type, d.title AS doc_title, d.diary_date
                 FROM parts p
                 JOIN entries e ON e.id = p.entry_id
@@ -732,6 +792,8 @@ def recall_parts(
                 "query": query,
                 "results": results,
                 "total": len(results),
+                "total_matched": total_key_matched,
+                "has_more": total_key_matched > len(results),
                 "used_vector": False,
                 "embed_model": None,
                 "degraded_to_bm25": False,
@@ -767,9 +829,11 @@ def recall_parts(
         lexical_ids = list(fts_part_ids)
         is_short_cjk = bool(_SHORT_CJK_RE.match(trimmed_query))
         need_like = mode == "exact" or (is_short_cjk and len(fts_part_ids) < 3)
+        effective_like_pattern: str | None = None
+        like_rows_count = 0
 
         if need_like:
-            like_pattern = f"%{_escape_like_pattern(trimmed_query)}%"
+            effective_like_pattern = f"%{_escape_like_pattern(trimmed_query)}%"
             like_rows = conn.execute(
                 f"""
                 SELECT p.id AS part_id
@@ -781,8 +845,9 @@ def recall_parts(
                 ORDER BY e.occurred_start DESC, e.seq DESC, p.part_index ASC
                 LIMIT ?
                 """,
-                [like_pattern, *base_params, candidate_limit],
+                [effective_like_pattern, *base_params, candidate_limit],
             ).fetchall()
+            like_rows_count = len(like_rows)
 
             if is_short_cjk and len(fts_part_ids) < 3:
                 like_fallback_used = True
@@ -847,12 +912,13 @@ def recall_parts(
                 cue_emb_snapshot = [(str(r["part_id"]), int(r["dim"]), bytes(r["vector"])) for r in cue_emb_rows]
 
         lexical_ranks: dict[str, int] = {pid: rank for rank, pid in enumerate(lexical_ids, start=1)}
+        lexical_capped = len(fts_part_ids) >= candidate_limit or (need_like and like_rows_count >= candidate_limit)
 
         # Fast path: when no external embedding call is needed (or uncalibrated model with 0 lexical hits),
         # finalize in this single read_conn.
         need_vector_call = bool(emb_snapshot or cue_emb_snapshot) and (vector_calibrated or bool(lexical_ids))
         if not need_vector_call:
-            results = _finalize_recall_hits(
+            results, total_fused = _finalize_recall_hits(
                 conn,
                 all_candidate_ids=list(dict.fromkeys(lexical_ids)),
                 where_common=where_common,
@@ -866,11 +932,24 @@ def recall_parts(
                 context_window=context_window,
                 include_dark=include_dark,
             )
+            if min_score is None and lexical_capped:
+                all_lex_ids = _collect_all_lexical_ids(
+                    conn,
+                    fts_query=fts_query,
+                    like_pattern=effective_like_pattern,
+                    where_common=where_common,
+                    base_params=base_params,
+                )
+                total_matched = max(total_fused, len(all_lex_ids))
+            else:
+                total_matched = total_fused
             response: dict[str, Any] = {
                 "mode": mode,
                 "query": query,
                 "results": results,
                 "total": len(results),
+                "total_matched": total_matched,
+                "has_more": total_matched > len(results),
                 "used_vector": used_vector,
                 "embed_model": active_embed_model,
                 "degraded_to_bm25": degraded_to_bm25,
@@ -885,6 +964,7 @@ def recall_parts(
     # 3. Vector channel strictly OUTSIDE db.read_conn() (network call + cosine scoring)
     vector_ranks: dict[str, int] = {}
     vector_sims: dict[str, float] = {}
+    all_vec_ids: set[str] = set()
     assert embed_provider is not None
     try:
         query_vecs = embed_provider.embed_texts([trimmed_query])
@@ -941,6 +1021,7 @@ def recall_parts(
 
         if scored_vecs:
             scored_vecs.sort(key=lambda item: (-item[0], item[1]))
+            all_vec_ids = {pid for _, pid in scored_vecs}
             for rank, (sim, pid) in enumerate(scored_vecs[:candidate_limit], start=1):
                 vector_ranks[pid] = rank
                 vector_sims[pid] = sim
@@ -962,6 +1043,8 @@ def recall_parts(
             "query": query,
             "results": [],
             "total": 0,
+            "total_matched": 0,
+            "has_more": False,
             "used_vector": used_vector,
             "embed_model": active_embed_model,
             "degraded_to_bm25": degraded_to_bm25,
@@ -974,7 +1057,7 @@ def recall_parts(
         return response
 
     with db.read_conn() as conn:
-        results = _finalize_recall_hits(
+        results, total_fused = _finalize_recall_hits(
             conn,
             all_candidate_ids=all_candidate_ids,
             where_common=where_common,
@@ -988,12 +1071,29 @@ def recall_parts(
             context_window=context_window,
             include_dark=include_dark,
         )
+        if min_score is None:
+            if lexical_capped:
+                full_lex_ids = _collect_all_lexical_ids(
+                    conn,
+                    fts_query=fts_query,
+                    like_pattern=effective_like_pattern,
+                    where_common=where_common,
+                    base_params=base_params,
+                )
+            else:
+                full_lex_ids = set(lexical_ids)
+            union_ids = (full_lex_ids | all_vec_ids) if vector_calibrated else full_lex_ids
+            total_matched = max(total_fused, len(union_ids))
+        else:
+            total_matched = total_fused
 
     response = {
         "mode": mode,
         "query": query,
         "results": results,
         "total": len(results),
+        "total_matched": total_matched,
+        "has_more": total_matched > len(results),
         "used_vector": used_vector,
         "embed_model": active_embed_model,
         "degraded_to_bm25": degraded_to_bm25,
@@ -1039,6 +1139,7 @@ def _format_hit(
         "part_index": int(row["part_index"]),
         "seg_id": row["seg_id"],
         "source": row["source"],
+        "author": row["author"] if "author" in row_keys else None,
         "content": row["content"],
         "sensitivity": row["sensitivity"],
         "is_verbatim": bool(row["is_verbatim"]),

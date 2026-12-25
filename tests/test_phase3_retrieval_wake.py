@@ -614,7 +614,7 @@ def test_wake_prompt_cache_static_layout_and_light_alert_isolation(tmp_path: Pat
             """,
             (dark_part_id, dark_part_id),
         )
-    svc.mend("soft_delete", entry_id=dark_trash["entry_id"], reason="cleanup", now="2026-12-16T09:00:00+08:00")
+    svc.mend("soft_delete", entry_id=dark_trash["entry_id"], reason="cleanup", include_dark=True, now="2026-12-16T09:00:00+08:00")
 
     # Wake in day (lazy_seal=True seals overdue past days & weeks automatically)
     now_str = "2026-12-16T10:30:00+08:00"

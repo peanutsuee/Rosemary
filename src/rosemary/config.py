@@ -158,6 +158,14 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
         "ROSEMARY_TRUSTED_PROXY_IPS",
         "TRUSTED_PROXY_IPS",
     ),
+    "mcp_stateless_http": (
+        "ROSEMARY_MCP_STATELESS_HTTP",
+        "MCP_STATELESS_HTTP",
+    ),
+    "response_seal": (
+        "ROSEMARY_RESPONSE_SEAL",
+        "RESPONSE_SEAL",
+    ),
 }
 
 
@@ -223,6 +231,12 @@ class RosemaryConfig(BaseModel):
     # Explicitly trusted reverse-proxy IPs / CIDRs for X-Forwarded-For (empty = ignore XFF)
     trusted_proxy_ips: list[str] = Field(default_factory=list)
 
+    # MCP Streamable HTTP stateless mode (set true behind remote proxies/connectors)
+    mcp_stateless_http: bool = Field(default=False)
+
+    # Optional response seal appended to wake dynamic_text & recall response (empty = disabled)
+    response_seal: str = Field(default="")
+
     @field_validator("user_tz")
     @classmethod
     def _validate_user_tz(cls, value: str) -> str:
@@ -284,6 +298,7 @@ class RosemaryConfig(BaseModel):
         "embed_api_key",
         "embed_model",
         "backup_token",
+        "response_seal",
         mode="before",
     )
     @classmethod

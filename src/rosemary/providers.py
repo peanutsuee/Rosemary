@@ -478,7 +478,7 @@ class RuleBasedLLMProvider:
         new_clean = re.sub(r"\s+", " ", new_text).strip()
         old_clean = re.sub(r"\s+", " ", existing_text).strip()
         if not new_clean or not old_clean or new_clean == old_clean:
-            return {"is_conflict": False, "evidence": ""}
+            return {"same_fact": False, "conflict": False, "is_conflict": False, "evidence": ""}
 
         # 1. Residence change: e.g., "住在杭州" vs "搬到上海" / "住在上海"
         old_res = _CONFLICT_RESIDENCE_RE.search(old_clean)
@@ -488,6 +488,8 @@ class RuleBasedLLMProvider:
             new_place = new_res.group(1)
             if old_place != new_place and old_place not in new_place and new_place not in old_place:
                 return {
+                    "same_fact": True,
+                    "conflict": True,
                     "is_conflict": True,
                     "evidence": f"居住地变更：旧记录「{old_place}」与新记录「{new_place}」冲突",
                 }
@@ -500,6 +502,8 @@ class RuleBasedLLMProvider:
             new_val = new_attr.group(2)
             if old_val.lower() != new_val.lower() and old_val not in new_val and new_val not in old_val:
                 return {
+                    "same_fact": True,
+                    "conflict": True,
                     "is_conflict": True,
                     "evidence": f"属性「{old_attr.group(1)}」变更：旧值「{old_val}」与新值「{new_val}」冲突",
                 }
@@ -522,11 +526,13 @@ class RuleBasedLLMProvider:
             if shared:
                 sample = "、".join(shared[:3])
                 return {
+                    "same_fact": True,
+                    "conflict": True,
                     "is_conflict": True,
                     "evidence": f"新记忆出现状态变更/否定标记「{matched_marker}」，与旧记忆共享主题「{sample}」",
                 }
 
-        return {"is_conflict": False, "evidence": ""}
+        return {"same_fact": False, "conflict": False, "is_conflict": False, "evidence": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -934,10 +940,14 @@ class OpenAICompatibleLLMProvider:
         existing_context: str = "",
     ) -> dict[str, Any]:
         system_prompt = (
-            "你是 Rosemary 记忆库的事实冲突检测器（只读派生，严禁改变密级）。"
-            "请判断新记忆是否在客观事实、偏好、习惯或状态上明确推翻/矛盾于旧记忆；"
-            "忽略玩笑、调侃、角色扮演与互补性补充细节，只有在明确矛盾或新状态取代旧状态时才判为冲突。"
-            '只输出 JSON：{"is_conflict": true/false, "evidence": "简短中文依据"}。'
+            "你是 Rosemary 记忆库的事实冲突双门控检测器（只读派生，严禁改变密级）。"
+            "请按两步严格判断："
+            "1) same_fact：新旧两条记忆是否在描述同一个具体事实、偏好、属性、习惯或约定？"
+            "仅仅共享年份、人名、地点、项目名或同一大话题，不算 same_fact；"
+            "2) conflict：在 same_fact 为 true 的前提下，新记忆是否与旧记忆明确矛盾或新状态明确推翻/取代旧状态？"
+            "正常的随时间状态演进、阶段性进展、互补性补充细节、玩笑调侃或角色扮演都不算 conflict。"
+            "只有当 same_fact 和 conflict 同时为 true 时才构成真正的冲突。"
+            '只输出 JSON：{"same_fact": true/false, "conflict": true/false, "evidence": "引用新旧原文关键片段的简短中文依据"}。'
         )
         user_prompt = json.dumps(
             {
@@ -949,8 +959,18 @@ class OpenAICompatibleLLMProvider:
             ensure_ascii=False,
         )
         data = self._chat_json(system_prompt, user_prompt)
+        if "same_fact" in data and "conflict" in data:
+            same_fact = bool(data["same_fact"])
+            conflict = bool(data["conflict"])
+            is_conflict = same_fact and conflict
+        else:
+            is_conflict = bool(data.get("is_conflict", False))
+            same_fact = bool(data.get("same_fact", is_conflict))
+            conflict = bool(data.get("conflict", is_conflict))
         return {
-            "is_conflict": bool(data.get("is_conflict", False)),
+            "same_fact": same_fact,
+            "conflict": conflict,
+            "is_conflict": is_conflict,
             "evidence": str(data.get("evidence") or "").strip(),
         }
 

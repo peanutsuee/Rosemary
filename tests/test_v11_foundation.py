@@ -111,7 +111,7 @@ class _DeterministicEmbedder:
 
 
 def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 3
+    assert CURRENT_SCHEMA_VERSION == 4
     assert len(DEFAULT_BOOT_DOCS) == 4
 
     v2_path = tmp_path / "legacy_v2.db"
@@ -299,7 +299,7 @@ def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> 
     db.init_db()
 
     with db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
 
         # Existing rows preserved with default allow_resurface=1 and cues_json=NULL
         e_row = conn.execute("SELECT id, allow_resurface FROM entries WHERE id = 'ent_v2_keep'").fetchone()
@@ -684,12 +684,12 @@ def test_cues_derivation_dark_boundary_reindex_restore_edit_and_purge(tmp_path: 
         assert models_cue == {"text-embedding-3-small"}
 
     # Soft delete -> parts_fts cleared, part_cue_embeddings preserved; Restore -> FTS with cues restored!
-    svc.mend("soft_delete", entry_id=eid, reason="temp hide", now="2026-12-10T16:00:00+08:00")
+    svc.mend("soft_delete", entry_id=eid, reason="temp hide", include_dark=True, now="2026-12-10T16:00:00+08:00")
     assert svc.recall("关西旅游攻略", mode="exact")["total"] == 0
     with svc.db.read_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM part_cue_embeddings WHERE part_id = ?", (light_p["id"],)).fetchone()[0] == 3
 
-    svc.mend("restore", entry_id=eid, now="2026-12-10T16:05:00+08:00")
+    svc.mend("restore", entry_id=eid, include_dark=True, now="2026-12-10T16:05:00+08:00")
     assert svc.recall("关西旅游攻略", mode="exact")["total"] == 1
     with svc.db.read_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM part_cue_embeddings WHERE part_id = ?", (light_p["id"],)).fetchone()[0] == 3
