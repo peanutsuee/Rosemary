@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ def _make_service(
     auth_tokens: list[str] | None = None,
     embed_provider: Any = None,
     llm_provider: Any = None,
+    wake_include_conflicts: bool = False,
 ) -> RosemaryService:
     cfg = RosemaryConfig(
         db_path=tmp_path / db_name,
@@ -40,6 +42,7 @@ def _make_service(
         mcp_stateless_http=mcp_stateless_http,
         auth_tokens=auth_tokens or [],
         recall_hook_gate_enabled=False,
+        wake_include_conflicts=wake_include_conflicts,
     )
     return RosemaryService(cfg, llm_provider=llm_provider, embed_provider=embed_provider)
 
@@ -99,7 +102,10 @@ def test_a1_dual_target_guard_and_boot_delete_protection(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_a2_two_stage_confirm_token_all_four_paths_and_failure_modes(tmp_path: Path) -> None:
+def test_a2_two_stage_confirm_token_all_four_paths_and_failure_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     svc = _make_service(tmp_path)
     t0 = "2026-12-25T10:00:00+08:00"
     t_valid = "2026-12-25T10:04:00+08:00"
@@ -190,7 +196,9 @@ def test_a2_two_stage_confirm_token_all_four_paths_and_failure_modes(tmp_path: P
         )
     assert exc_used.value.code == "confirm_token_used"
 
-    # Expired token fails closed and gets pruned
+    # Expired token fails closed and gets pruned (TTL bound to real server UTC clock)
+    utc_clock = [datetime(2026, 12, 25, 2, 0, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(svc, "_real_now_utc", lambda: utc_clock[0])
     stage1_exp = svc.mend(
         "set_sensitivity",
         entry_id=e_dark["entry_id"],
@@ -199,6 +207,7 @@ def test_a2_two_stage_confirm_token_all_four_paths_and_failure_modes(tmp_path: P
         include_dark=True,
         now=t0,
     )
+    utc_clock[0] = utc_clock[0] + timedelta(seconds=301)
     with pytest.raises(PermissionDeniedError) as exc_exp:
         svc.mend(
             "set_sensitivity",
@@ -579,12 +588,12 @@ def test_a5_v3_to_v4_migration_zero_data_loss_and_anchor_backfill(tmp_path: Path
         )
         conn.execute("PRAGMA user_version = 3")
 
-    # Re-run init_db() -> real v3 -> v4 migration
+    # Re-run init_db() -> real v3 -> v4 -> v5 migration
     db2 = Database(db_path, user_tz="Asia/Shanghai")
     db2.init_db()
     with db2.read_conn() as conn:
         ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        assert ver == CURRENT_SCHEMA_VERSION == 4
+        assert ver == CURRENT_SCHEMA_VERSION == 5
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
         assert {"anchor_due_at", "last_complete_key", "last_complete_result_json"} <= cols
         idx_names = {r["name"] for r in conn.execute("PRAGMA index_list(reminders)").fetchall()}
@@ -818,7 +827,7 @@ def test_a6_dark_existence_isolation_on_write_paths(tmp_path: Path) -> None:
 
 
 def test_a7_wake_truncation_transparency_ids_and_full_bookmark_logs(tmp_path: Path) -> None:
-    svc = _make_service(tmp_path)
+    svc = _make_service(tmp_path, wake_include_conflicts=True)
     today = "2026-12-25"
     yesterday = "2026-12-24"
     now_str = f"{today}T12:00:00+08:00"
@@ -987,18 +996,36 @@ def test_a8_and_b6_fact_provenance_quote_reminder_downgrade_and_hook_truncation(
     )
     assert "quote_reminder" not in plain_ink
 
-    # 2) postcard(write) quote_reminder (fresh + replay)
+    # author="assistant" and author="mixed" with quotes do NOT trigger quote_reminder
+    assistant_q_ink = svc.ink(
+        "diary",
+        [{"content": "助手总结提到「早点休息」这句话", "sensitivity": "light", "verbatim": False}],
+        author="assistant",
+        occurred_start="2026-12-03T20:10:00+08:00",
+        server_received_at="2026-12-03T20:10:00+08:00",
+    )
+    assert "quote_reminder" not in assistant_q_ink
+
+    mixed_q_ink = svc.ink(
+        "diary",
+        [{"content": "混合记录提到「晚安」", "sensitivity": "light", "verbatim": False}],
+        author="mixed",
+        occurred_start="2026-12-03T20:20:00+08:00",
+        server_received_at="2026-12-03T20:20:00+08:00",
+    )
+    assert "quote_reminder" not in mixed_q_ink
+
+    # 2) postcard(write) does NOT trigger quote_reminder (narrowed to ink user_quote + verbatim=False)
     pc_q = svc.postcard("write", channel="talk", content="记得转告「早点休息」", idempotency_key="pc-q1")
-    expected_pc_q = "正文有 1 处引号（「」或 “”）。请确认是不是逐字原话；不是请去掉引号。"
-    assert pc_q["quote_reminder"] == expected_pc_q
+    assert "quote_reminder" not in pc_q
     pc_q_rep = svc.postcard("write", channel="talk", content="记得转告「早点休息」", idempotency_key="pc-q1")
     assert pc_q_rep["deduplicated"] is True
-    assert pc_q_rep["quote_reminder"] == expected_pc_q
+    assert "quote_reminder" not in pc_q_rep
 
     pc_plain = svc.postcard("write", channel="talk", content="普通交接无引号")
     assert "quote_reminder" not in pc_plain
 
-    # 3) patch_entry & edit_entry downgrade author user_quote -> mixed + quote_reminder
+    # 3) patch_entry & edit_entry downgrade author user_quote -> mixed (so no quote_reminder after downgrade)
     p_res = svc.mend(
         "patch_entry",
         entry_id=q_ink["entry_id"],
@@ -1007,7 +1034,7 @@ def test_a8_and_b6_fact_provenance_quote_reminder_downgrade_and_hook_truncation(
     )
     assert p_res["author"] == "mixed"
     assert p_res["author_downgraded"] is True
-    assert "quote_reminder" in p_res
+    assert "quote_reminder" not in p_res
     assert svc.leaf("get_entry", entry_id=q_ink["entry_id"])["entry"]["author"] == "mixed"
 
     e_uq = svc.ink(
@@ -1025,7 +1052,7 @@ def test_a8_and_b6_fact_provenance_quote_reminder_downgrade_and_hook_truncation(
     )
     assert ed_res["author"] == "mixed"
     assert ed_res["author_downgraded"] is True
-    assert "quote_reminder" in ed_res
+    assert "quote_reminder" not in ed_res
 
     # 4) recall includes author across hybrid, exact, only_key, flashback
     r_hyb = svc.recall("绝不改写这一句", mode="hybrid")

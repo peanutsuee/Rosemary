@@ -16,7 +16,7 @@ from rosemary.config import RosemaryConfig
 from rosemary.db import Database
 from rosemary.errors import ValidationError
 from rosemary.providers import LLMProvider, RuleBasedLLMProvider
-from rosemary.time_utils import compute_diary_date, iso_week_key, monday_of, now_iso
+from rosemary.time_utils import DEFAULT_DAY_CUTOFF, compute_diary_date, iso_week_key, monday_of, now_iso
 
 FINE_TEXT_MAX_CHARS = 500
 COARSE_DAY_MAX_CHARS = 180
@@ -647,6 +647,7 @@ def generate_week_summary(
     current_business_date: date | str | None = None,
     auto_seal_days: bool = True,
     user_tz: str = "Asia/Shanghai",
+    day_cutoff: str = DEFAULT_DAY_CUTOFF,
     allow_external_dark_derivation: bool = True,
 ) -> dict[str, Any]:
     """Generate and seal a natural-week summary strictly from the 7 days' sealed summaries.
@@ -666,7 +667,7 @@ def generate_week_summary(
     cutoff_date = (
         _coerce_date(current_business_date)
         if current_business_date is not None
-        else date.fromisoformat(compute_diary_date(ts, user_tz, "00:00"))
+        else date.fromisoformat(compute_diary_date(ts, user_tz, day_cutoff))
     )
 
     # Hard ironclad rule: NEVER seal or invoke weekly summary LLM for an unfinished natural week.
@@ -970,6 +971,7 @@ def seal_overdue_summaries(
                 current_business_date=today_date,
                 auto_seal_days=True,
                 user_tz=config.user_tz,
+                day_cutoff=config.day_cutoff,
                 allow_external_dark_derivation=config.allow_external_dark_derivation,
             )
             if not week_res.get("stale_discarded") and not week_res.get("skipped"):

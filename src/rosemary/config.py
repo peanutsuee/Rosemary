@@ -154,6 +154,10 @@ _ENV_MAP: dict[str, tuple[str, ...]] = {
         "ROSEMARY_CONFLICT_MIN_SIMILARITY",
         "CONFLICT_MIN_SIMILARITY",
     ),
+    "wake_include_conflicts": (
+        "ROSEMARY_WAKE_INCLUDE_CONFLICTS",
+        "WAKE_INCLUDE_CONFLICTS",
+    ),
     "trusted_proxy_ips": (
         "ROSEMARY_TRUSTED_PROXY_IPS",
         "TRUSTED_PROXY_IPS",
@@ -227,6 +231,7 @@ class RosemaryConfig(BaseModel):
     # Conflict detection switch & configurable vector candidate threshold
     conflict_detection_enabled: bool = Field(default=True)
     conflict_min_similarity: float = Field(default=0.68)
+    wake_include_conflicts: bool = Field(default=False)
 
     # Explicitly trusted reverse-proxy IPs / CIDRs for X-Forwarded-For (empty = ignore XFF)
     trusted_proxy_ips: list[str] = Field(default_factory=list)
@@ -364,9 +369,16 @@ class RosemaryConfig(BaseModel):
         return "min_vector_similarity" in self.model_fields_set
 
     def resolve_gate_llm_config(self) -> LLMSlotConfig:
-        """Resolve the gate/classification LLM slot, smoothly falling back to `llm_*`."""
+        """Resolve the gate/classification LLM slot, smoothly falling back to `llm_*`.
+
+        Never leaks `llm_api_key` to a differently configured `gate_llm_base_url`.
+        """
+        sub_url = self.gate_llm_base_url.strip().rstrip("/")
+        main_url = self.llm_base_url.strip().rstrip("/")
         base_url = self.gate_llm_base_url or self.llm_base_url
-        if "gate_llm_api_key" in self.model_fields_set and self.gate_llm_base_url:
+        if (bool(sub_url) and sub_url != main_url) or (
+            "gate_llm_api_key" in self.model_fields_set and bool(sub_url)
+        ):
             api_key = self.gate_llm_api_key
         else:
             api_key = self.gate_llm_api_key or self.llm_api_key
@@ -374,9 +386,16 @@ class RosemaryConfig(BaseModel):
         return LLMSlotConfig(base_url=base_url, api_key=api_key, model=model)
 
     def resolve_summary_llm_config(self) -> LLMSlotConfig:
-        """Resolve the summary/writing LLM slot, smoothly falling back to `llm_*`."""
+        """Resolve the summary/writing LLM slot, smoothly falling back to `llm_*`.
+
+        Never leaks `llm_api_key` to a differently configured `summary_llm_base_url`.
+        """
+        sub_url = self.summary_llm_base_url.strip().rstrip("/")
+        main_url = self.llm_base_url.strip().rstrip("/")
         base_url = self.summary_llm_base_url or self.llm_base_url
-        if "summary_llm_api_key" in self.model_fields_set and self.summary_llm_base_url:
+        if (bool(sub_url) and sub_url != main_url) or (
+            "summary_llm_api_key" in self.model_fields_set and bool(sub_url)
+        ):
             api_key = self.summary_llm_api_key
         else:
             api_key = self.summary_llm_api_key or self.llm_api_key

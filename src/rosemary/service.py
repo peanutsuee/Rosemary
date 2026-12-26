@@ -15,7 +15,7 @@ import threading
 import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from rosemary.config import RosemaryConfig
@@ -240,6 +240,7 @@ _REMIND_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "due_at",
             "recurrence",
             "recurrence_interval",
+            "lead_days",
             "sensitivity",
             "source_entry_id",
             "include_dark",
@@ -268,6 +269,7 @@ _REMIND_PARAM_DEFAULTS: dict[str, Any] = {
     "due_at": None,
     "recurrence": None,
     "recurrence_interval": None,
+    "lead_days": None,
     "sensitivity": None,
     "source_entry_id": None,
     "snoozed_until": None,
@@ -378,7 +380,13 @@ def _count_paired_quotes(text: str) -> int:
     return len(_PAIRED_QUOTES_RE.findall(text))
 
 
-def _build_segments_quote_reminder(segments: Iterable[Mapping[str, Any]]) -> str | None:
+def _build_segments_quote_reminder(
+    segments: Iterable[Mapping[str, Any]],
+    *,
+    author: str,
+) -> str | None:
+    if author != "user_quote":
+        return None
     count = 0
     for seg in segments:
         if not seg.get("verbatim"):
@@ -386,13 +394,6 @@ def _build_segments_quote_reminder(segments: Iterable[Mapping[str, Any]]) -> str
     if count <= 0:
         return None
     return f"正文有 {count} 处引号（「」或 “”）。请确认是不是逐字原话；若确为原话请标 verbatim=True，不是请去掉引号。"
-
-
-def _build_postcard_quote_reminder(content: str) -> str | None:
-    count = _count_paired_quotes(content)
-    if count <= 0:
-        return None
-    return f"正文有 {count} 处引号（「」或 “”）。请确认是不是逐字原话；不是请去掉引号。"
 
 
 def _hash_canonical(obj: Any) -> str:
@@ -471,16 +472,21 @@ class RosemaryService:
     # Two-stage high-risk confirmation token store (300s TTL, one-shot)
     # ------------------------------------------------------------------
 
+    def _real_now_utc(self) -> datetime:
+        return datetime.now(timezone.utc)
+
     def _prune_confirm_tokens_locked(
         self,
-        now_dt: datetime,
+        now_dt: datetime | None = None,
         *,
         exclude_token: str | None = None,
     ) -> None:
+        _ = now_dt  # Ignored: always prune using real server UTC clock.
+        real_now = self._real_now_utc()
         expired_keys = [
             tok
             for tok, rec in self._confirm_tokens.items()
-            if tok != exclude_token and now_dt > rec["expires_at"]
+            if tok != exclude_token and real_now > rec["expires_at"]
         ]
         for tok in expired_keys:
             self._confirm_tokens.pop(tok, None)
@@ -493,19 +499,21 @@ class RosemaryService:
         state_fingerprint: str,
         payload_digest: str,
         include_dark: bool,
-        now_dt: datetime,
+        now_dt: datetime | None = None,
     ) -> str:
+        _ = now_dt  # Ignored: token TTL is strictly bound to real server UTC clock.
+        real_now = self._real_now_utc()
         token = f"cfm_{secrets.token_hex(16)}"
         with self._confirm_tokens_lock:
-            self._prune_confirm_tokens_locked(now_dt)
+            self._prune_confirm_tokens_locked()
             self._confirm_tokens[token] = {
                 "action": action,
                 "target_key": target_key,
                 "state_fingerprint": state_fingerprint,
                 "payload_digest": payload_digest,
                 "include_dark": bool(include_dark),
-                "issued_at": now_dt,
-                "expires_at": now_dt + timedelta(seconds=_CONFIRM_TOKEN_TTL_SECONDS),
+                "issued_at": real_now,
+                "expires_at": real_now + timedelta(seconds=_CONFIRM_TOKEN_TTL_SECONDS),
                 "used": False,
             }
         return token
@@ -519,10 +527,12 @@ class RosemaryService:
         state_fingerprint: str,
         payload_digest: str,
         include_dark: bool,
-        now_dt: datetime,
+        now_dt: datetime | None = None,
     ) -> dict[str, Any]:
+        _ = now_dt  # Ignored: expiry check is strictly bound to real server UTC clock.
+        real_now = self._real_now_utc()
         record = self._confirm_tokens.get(token)
-        self._prune_confirm_tokens_locked(now_dt, exclude_token=token)
+        self._prune_confirm_tokens_locked(exclude_token=token)
         if record is None:
             raise PermissionDeniedError(
                 "Invalid confirmation token.",
@@ -533,7 +543,7 @@ class RosemaryService:
                 "Confirmation token has already been used.",
                 code="confirm_token_used",
             )
-        if now_dt > record["expires_at"]:
+        if real_now > record["expires_at"]:
             self._confirm_tokens.pop(token, None)
             raise PermissionDeniedError(
                 "Confirmation token has expired; request a new preview.",
@@ -992,12 +1002,15 @@ class RosemaryService:
         doc_id: str,
         segments: list[dict[str, Any]],
         now_str: str,
+        entry_allow_resurface: bool = True,
+        resurface_by_seg_content: dict[tuple[str, str], bool] | None = None,
         supersession_by_seg_content: dict[tuple[str, str], tuple[str, str | None, str | None]] | None = None,
         uniform_supersession_by_seg: dict[str, tuple[str, str | None, str | None]] | None = None,
     ) -> list[str]:
         part_ids: list[str] = []
         by_sc = supersession_by_seg_content or {}
         by_seg = uniform_supersession_by_seg or {}
+        resurface_snap = resurface_by_seg_content or {}
         for idx, seg in enumerate(segments):
             part_id = _new_id("prt")
             source = "verbatim_bypass" if seg["verbatim"] else "raw_fallback"
@@ -1007,6 +1020,11 @@ class RosemaryService:
                 by_seg_content=by_sc,
                 uniform_by_seg=by_seg,
             )
+            resurface_key = (str(seg["seg_id"]), str(seg["content"]).strip())
+            if resurface_key in resurface_snap:
+                part_allow_resurface = bool(resurface_snap[resurface_key])
+            else:
+                part_allow_resurface = bool(seg.get("allow_resurface", entry_allow_resurface))
             conn.execute(
                 """
                 INSERT INTO parts (
@@ -1030,7 +1048,7 @@ class RosemaryService:
                     int(bool(seg["verbatim"])),
                     int(bool(seg["playful"])),
                     int(bool(seg["keep_longer"])),
-                    int(bool(seg.get("allow_resurface", True))),
+                    int(part_allow_resurface),
                     sup_at,
                     sup_by,
                     sup_reason,
@@ -1053,9 +1071,36 @@ class RosemaryService:
         doc_id: str,
         segments: list[dict[str, Any]],
         now_str: str,
+        entry_allow_resurface: bool | None = None,
+        skip_resurface_snapshot_seg_ids: Iterable[str] | None = None,
     ) -> list[str]:
         by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, entry_id)
-        old_part_rows = conn.execute("SELECT id FROM parts WHERE entry_id = ?", (entry_id,)).fetchall()
+        old_part_rows = conn.execute(
+            "SELECT id, seg_id, content, allow_resurface FROM parts WHERE entry_id = ?",
+            (entry_id,),
+        ).fetchall()
+        skip_seg_ids = {str(s) for s in (skip_resurface_snapshot_seg_ids or ())}
+        resurface_by_seg_content: dict[tuple[str, str], bool] = {}
+        for row in old_part_rows:
+            seg_id = str(row["seg_id"])
+            if seg_id in skip_seg_ids:
+                continue
+            key = (seg_id, str(row["content"]).strip())
+            val = bool(int(row["allow_resurface"]))
+            if key in resurface_by_seg_content:
+                resurface_by_seg_content[key] = resurface_by_seg_content[key] and val
+            else:
+                resurface_by_seg_content[key] = val
+
+        if entry_allow_resurface is None:
+            ent_row = conn.execute(
+                "SELECT allow_resurface FROM entries WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+            eff_entry_allow = bool(int(ent_row["allow_resurface"])) if ent_row is not None else True
+        else:
+            eff_entry_allow = bool(entry_allow_resurface)
+
         old_part_ids = [row["id"] for row in old_part_rows]
         if old_part_ids:
             placeholders = ",".join("?" for _ in old_part_ids)
@@ -1081,6 +1126,8 @@ class RosemaryService:
             doc_id=doc_id,
             segments=segments,
             now_str=now_str,
+            entry_allow_resurface=eff_entry_allow,
+            resurface_by_seg_content=resurface_by_seg_content,
             supersession_by_seg_content=by_seg_content,
             uniform_supersession_by_seg=uniform_by_seg,
         )
@@ -1688,6 +1735,8 @@ class RosemaryService:
                 doc_title = title.strip()
             elif slug == "boot:preferences":
                 doc_title = "喜好与雷区便签"
+            elif slug == "boot:people":
+                doc_title = "重要人物便签"
             else:
                 doc_title = slug.removeprefix("boot:")
 
@@ -1750,7 +1799,10 @@ class RosemaryService:
                         existing_segs = json.loads(existing_idem["raw_segments_json"])
                     except (TypeError, ValueError):
                         existing_segs = submitted_segments
-                    idem_quote_rem = _build_segments_quote_reminder(existing_segs)
+                    idem_quote_rem = _build_segments_quote_reminder(
+                        existing_segs,
+                        author=str(existing_idem["author"]),
+                    )
                     if idem_quote_rem is not None:
                         idem_result["quote_reminder"] = idem_quote_rem
                     return idem_result
@@ -1812,7 +1864,10 @@ class RosemaryService:
                                 recent_segs = json.loads(recent["raw_segments_json"])
                             except (TypeError, ValueError):
                                 recent_segs = submitted_segments
-                            win_quote_rem = _build_segments_quote_reminder(recent_segs)
+                            win_quote_rem = _build_segments_quote_reminder(
+                                recent_segs,
+                                author=str(recent["author"]),
+                            )
                             if win_quote_rem is not None:
                                 win_result["quote_reminder"] = win_quote_rem
                             return win_result
@@ -1882,10 +1937,10 @@ class RosemaryService:
                 boot_profiles_json: str | None = None
 
                 if target_type == "boot":
-                    if slug == "boot:preferences":
+                    if slug in ("boot:preferences", "boot:people"):
                         if fixed_sensitivity == "dark":
                             raise ValidationError(
-                                "Boot document 'boot:preferences' is strictly light-only; "
+                                f"Boot document '{slug}' is strictly light-only; "
                                 "store dark preferences in 'boot:intimate' instead.",
                                 code="boot_sensitivity_mismatch",
                             )
@@ -2091,7 +2146,7 @@ class RosemaryService:
             result["fixed_sensitivity"] = doc_fixed_sens or "light"
         if notice:
             result["notice"] = notice
-        quote_reminder = _build_segments_quote_reminder(final_segments)
+        quote_reminder = _build_segments_quote_reminder(final_segments, author=author)
         if quote_reminder is not None:
             result["quote_reminder"] = quote_reminder
         return result
@@ -2434,6 +2489,7 @@ class RosemaryService:
                 doc_id=doc["id"],
                 segments=final_segments,
                 now_str=now_str,
+                entry_allow_resurface=bool(int(entry["allow_resurface"])),
             )
             if doc["doc_type"] == "topic" and new_has_dark:
                 topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
@@ -2498,7 +2554,7 @@ class RosemaryService:
             if include_dark
             else [seg for seg in final_segments if seg.get("sensitivity") == "light"]
         )
-        quote_reminder = _build_segments_quote_reminder(segs_for_quote)
+        quote_reminder = _build_segments_quote_reminder(segs_for_quote, author=new_author)
         if quote_reminder is not None:
             result["quote_reminder"] = quote_reminder
         return result
@@ -2694,12 +2750,30 @@ class RosemaryService:
                 now_dt=now_dt,
                 now_str=now_str,
             )
+            old_by_id_resurface = {
+                str(seg["seg_id"]): bool(seg.get("allow_resurface", bool(int(entry["allow_resurface"]))))
+                for seg in old_segments
+            }
+            skip_resurface_snapshot_seg_ids: set[str] = set()
+            assert isinstance(segments, list)
+            for raw_seg, final_seg in zip(segments, final_segments):
+                sid = str(final_seg["seg_id"])
+                if (
+                    isinstance(raw_seg, dict)
+                    and "allow_resurface" in raw_seg
+                    and sid in old_by_id_resurface
+                    and bool(final_seg["allow_resurface"]) != old_by_id_resurface[sid]
+                ):
+                    skip_resurface_snapshot_seg_ids.add(sid)
+
             part_ids = self._rebuild_entry_parts(
                 conn,
                 entry_id=entry_id,
                 doc_id=doc["id"],
                 segments=final_segments,
                 now_str=now_str,
+                entry_allow_resurface=bool(new_allow_resurface),
+                skip_resurface_snapshot_seg_ids=skip_resurface_snapshot_seg_ids,
             )
             if doc["doc_type"] == "topic" and new_has_dark:
                 topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
@@ -2769,7 +2843,7 @@ class RosemaryService:
         if author_downgraded:
             result["author"] = "mixed"
             result["author_downgraded"] = True
-        quote_reminder = _build_segments_quote_reminder(final_segments)
+        quote_reminder = _build_segments_quote_reminder(final_segments, author=new_author)
         if quote_reminder is not None:
             result["quote_reminder"] = quote_reminder
         return result
@@ -3436,13 +3510,19 @@ class RosemaryService:
                         if seg.get("seg_id") == seg_id:
                             seg["allow_resurface"] = seg_flag_bool
                 new_raw_json = json.dumps(segments, ensure_ascii=False)
+                new_sha = self._compute_content_sha256(
+                    target_type=doc["doc_type"],
+                    slug=doc["slug"],
+                    author=entry["author"],
+                    segments=segments,
+                )
                 conn.execute(
                     """
                     UPDATE entries
-                    SET allow_resurface = ?, raw_segments_json = ?, updated_at = ?
+                    SET allow_resurface = ?, raw_segments_json = ?, content_sha256 = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_entry_allow, new_raw_json, now_str, target_entry_id),
+                    (new_entry_allow, new_raw_json, new_sha, now_str, target_entry_id),
                 )
             else:
                 assert cleaned_entry_id is not None
@@ -3468,15 +3548,21 @@ class RosemaryService:
                 for seg in segments:
                     seg["allow_resurface"] = allow_resurface
                 new_raw_json = json.dumps(segments, ensure_ascii=False)
+                new_sha = self._compute_content_sha256(
+                    target_type=doc["doc_type"],
+                    slug=doc["slug"],
+                    author=entry["author"],
+                    segments=segments,
+                )
                 new_entry_allow = flag_int
 
                 conn.execute(
                     """
                     UPDATE entries
-                    SET allow_resurface = ?, raw_segments_json = ?, updated_at = ?
+                    SET allow_resurface = ?, raw_segments_json = ?, content_sha256 = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (flag_int, new_raw_json, now_str, target_entry_id),
+                    (flag_int, new_raw_json, new_sha, now_str, target_entry_id),
                 )
                 updated_part_ids = [
                     str(r["id"])
@@ -5283,15 +5369,20 @@ class RosemaryService:
                 conn,
                 include_dark=include_dark,
             )
-            conflict_count = self._wake_count_pending_conflicts(
-                conn,
-                include_dark=include_dark,
-            )
-            pending_conflicts = self._wake_load_pending_conflicts(
-                conn,
-                include_dark=include_dark,
-                limit=5,
-            )
+            show_conflicts = bool(getattr(self.config, "wake_include_conflicts", False))
+            if show_conflicts:
+                conflict_count = self._wake_count_pending_conflicts(
+                    conn,
+                    include_dark=include_dark,
+                )
+                pending_conflicts = self._wake_load_pending_conflicts(
+                    conn,
+                    include_dark=include_dark,
+                    limit=5,
+                )
+            else:
+                conflict_count = 0
+                pending_conflicts = []
 
         flashback: dict[str, Any] | None = None
         if mode in ("day", "night") and self.config.wake_flashback_probability > 0.0:
@@ -5903,7 +5994,7 @@ class RosemaryService:
         due_items: list[dict[str, Any]] = []
         for r in rows:
             item = self._serialize_reminder(r, now_dt=now_dt)
-            if not item["is_due"]:
+            if not (item["is_due"] or item["is_lead_preview"]):
                 continue
             due_items.append(item)
         return due_items
@@ -6197,7 +6288,14 @@ class RosemaryService:
         for rem in reminders:
             due_hint = f" (截止: {rem['due_at']})" if rem["due_at"] else ""
             notes_hint = f" - {rem['notes']}" if rem["notes"] else ""
-            br_lines.append(f"- [提醒] {rem['title']}{due_hint}{notes_hint} (id: {rem['id']})")
+            if rem.get("is_lead_preview") and not rem.get("is_due"):
+                days = rem.get("days_until_due")
+                day_label = f"还有{days}天" if days is not None else "即将到期"
+                br_lines.append(
+                    f"- [预告·{day_label}] {rem['title']}{due_hint}{notes_hint} (id: {rem['id']})"
+                )
+            else:
+                br_lines.append(f"- [提醒] {rem['title']}{due_hint}{notes_hint} (id: {rem['id']})")
         if br_lines:
             blocks.append("## 书签与提醒\n" + "\n".join(br_lines))
 
@@ -6655,15 +6753,30 @@ class RosemaryService:
         *,
         now_dt: datetime,
     ) -> dict[str, Any]:
+        row_keys = set(row.keys())
+        lead_days = int(row["lead_days"] or 0) if "lead_days" in row_keys else 0
         is_snoozed = bool(row["snoozed_until"] and self._parse_reminder_ts(row["snoozed_until"]) > now_dt)
-        if row["deleted_at"] is not None or row["completed_at"] is not None or is_snoozed:
+        is_inactive = row["deleted_at"] is not None or row["completed_at"] is not None or is_snoozed
+        due_dt: datetime | None = self._parse_reminder_ts(row["due_at"]) if row["due_at"] else None
+
+        if is_inactive:
             is_due = False
-        elif row["due_at"]:
-            is_due = self._parse_reminder_ts(row["due_at"]) <= now_dt
+            is_lead_preview = False
+            days_until_due: int | None = None
+        elif due_dt is not None:
+            is_due = due_dt <= now_dt
+            if not is_due and lead_days > 0 and now_dt >= due_dt - timedelta(days=lead_days):
+                is_lead_preview = True
+                remaining_sec = (due_dt - now_dt).total_seconds()
+                days_until_due = max(1, math.ceil(remaining_sec / 86400.0))
+            else:
+                is_lead_preview = False
+                days_until_due = None
         else:
             is_due = True
+            is_lead_preview = False
+            days_until_due = None
 
-        row_keys = set(row.keys())
         return {
             "id": row["id"],
             "idempotency_key": row["idempotency_key"],
@@ -6673,6 +6786,7 @@ class RosemaryService:
             "anchor_due_at": row["anchor_due_at"] if "anchor_due_at" in row_keys else None,
             "recurrence": row["recurrence"],
             "recurrence_interval": row["recurrence_interval"],
+            "lead_days": lead_days,
             "sensitivity": row["sensitivity"],
             "source_entry_id": row["source_entry_id"],
             "completed_at": row["completed_at"],
@@ -6681,6 +6795,8 @@ class RosemaryService:
             "updated_at": row["updated_at"],
             "is_due": is_due,
             "is_snoozed": is_snoozed,
+            "is_lead_preview": is_lead_preview,
+            "days_until_due": days_until_due,
         }
 
     @staticmethod
@@ -7431,6 +7547,7 @@ class RosemaryService:
         due_at: str | datetime | None = None,
         recurrence: str | None = None,
         recurrence_interval: int | None = None,
+        lead_days: int | None = None,
         sensitivity: str | None = None,
         source_entry_id: str | None = None,
         snoozed_until: str | datetime | None = None,
@@ -7462,6 +7579,7 @@ class RosemaryService:
                 "due_at": due_at,
                 "recurrence": recurrence,
                 "recurrence_interval": recurrence_interval,
+                "lead_days": lead_days,
                 "sensitivity": sensitivity,
                 "source_entry_id": source_entry_id,
                 "snoozed_until": snoozed_until,
@@ -7543,6 +7661,11 @@ class RosemaryService:
                 cleaned_title = title.strip()
             if notes is not None and not isinstance(notes, str):
                 raise ValidationError("notes must be a string", code="invalid_notes")
+            if lead_days is not None and (not _is_strict_int(lead_days) or lead_days < 0):
+                raise ValidationError(
+                    "lead_days must be an integer >= 0",
+                    code="invalid_lead_days",
+                )
             normalized_due_at = (
                 self._normalize_date_or_iso(due_at, date_only_time=date_only_time, field_name="due_at")
                 if due_at is not None
@@ -7570,6 +7693,16 @@ class RosemaryService:
                             if normalized_due_at is not None
                             else (existing_idem["recurrence"] is not None or existing_idem["due_at"] is None)
                         )
+                        existing_lead = (
+                            int(existing_idem["lead_days"] or 0)
+                            if "lead_days" in existing_idem.keys()
+                            else 0
+                        )
+                        expected_lead = (
+                            lead_days
+                            if lead_days is not None
+                            else (existing_lead if cleaned_reminder_id is not None else 0)
+                        )
                         same_payload = (
                             (cleaned_reminder_id is None or cleaned_reminder_id == existing_idem["id"])
                             and cleaned_title == existing_idem["title"]
@@ -7577,6 +7710,7 @@ class RosemaryService:
                             and due_matches
                             and exp_rec == existing_idem["recurrence"]
                             and exp_int == existing_idem["recurrence_interval"]
+                            and expected_lead == existing_lead
                             and cleaned_source_entry_id == existing_idem["source_entry_id"]
                             and existing_idem["sensitivity"] == projected_sens
                         )
@@ -7628,6 +7762,7 @@ class RosemaryService:
                     if eff_recurrence is not None and effective_due_at is None:
                         effective_due_at = now_str
                     effective_anchor_due_at = effective_due_at if eff_recurrence is not None else None
+                    effective_lead_days = lead_days if lead_days is not None else 0
 
                     final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                         conn,
@@ -7643,12 +7778,12 @@ class RosemaryService:
                         """
                         INSERT INTO reminders (
                             id, idempotency_key, title, notes, due_at, anchor_due_at,
-                            recurrence, recurrence_interval,
+                            recurrence, recurrence_interval, lead_days,
                             sensitivity, source_entry_id, completed_at, snoozed_until,
                             last_complete_key, last_complete_result_json,
                             deleted_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)
                         """,
                         (
                             effective_id,
@@ -7659,6 +7794,7 @@ class RosemaryService:
                             effective_anchor_due_at,
                             eff_recurrence,
                             eff_interval,
+                            effective_lead_days,
                             final_sens,
                             cleaned_source_entry_id,
                             now_str,
@@ -7718,6 +7854,13 @@ class RosemaryService:
                         target_id=effective_id,
                     )
 
+                    existing_lead_days = (
+                        int(existing["lead_days"] or 0)
+                        if "lead_days" in existing.keys()
+                        else 0
+                    )
+                    effective_lead_days = lead_days if lead_days is not None else existing_lead_days
+
                     conn.execute(
                         """
                         UPDATE reminders
@@ -7728,6 +7871,7 @@ class RosemaryService:
                             anchor_due_at = ?,
                             recurrence = ?,
                             recurrence_interval = ?,
+                            lead_days = ?,
                             sensitivity = ?,
                             source_entry_id = ?,
                             updated_at = ?
@@ -7741,6 +7885,7 @@ class RosemaryService:
                             effective_anchor_due_at,
                             eff_recurrence,
                             eff_interval,
+                            effective_lead_days,
                             final_sens,
                             effective_source_entry_id,
                             now_str,
@@ -8186,7 +8331,7 @@ class RosemaryService:
                                 code="idempotency_conflict",
                                 details=err_details,
                             )
-                        idem_pc_res: dict[str, Any] = {
+                        return {
                             "action": "write",
                             "deduplicated": True,
                             "dedup_reason": "idempotency_key",
@@ -8195,10 +8340,6 @@ class RosemaryService:
                             "auto_upgraded": False,
                             "matched_terms": [],
                         }
-                        idem_q_rem = _build_postcard_quote_reminder(existing_idem["content"])
-                        if idem_q_rem is not None:
-                            idem_pc_res["quote_reminder"] = idem_q_rem
-                        return idem_pc_res
                 else:
                     projected_sens = self._project_aux_sensitivity(
                         conn,
@@ -8223,7 +8364,7 @@ class RosemaryService:
                         latest_dt = parse_iso(latest_pc["created_at"], default_tz=self.config.user_tz)
                         delta_sec = (now_dt - latest_dt).total_seconds()
                         if 0 <= delta_sec <= _AUX_DEDUP_WINDOW_SECONDS:
-                            win_pc_res: dict[str, Any] = {
+                            return {
                                 "action": "write",
                                 "deduplicated": True,
                                 "dedup_reason": "recent_window",
@@ -8232,10 +8373,6 @@ class RosemaryService:
                                 "auto_upgraded": False,
                                 "matched_terms": [],
                             }
-                            win_q_rem = _build_postcard_quote_reminder(latest_pc["content"])
-                            if win_q_rem is not None:
-                                win_pc_res["quote_reminder"] = win_q_rem
-                            return win_pc_res
 
                 final_sens, inherited_dark, auto_upgraded, matched_terms = self._resolve_aux_sensitivity(
                     conn,
@@ -8268,7 +8405,7 @@ class RosemaryService:
                 assert row is not None
                 serialized = self._serialize_postcard(row)
 
-            pc_result: dict[str, Any] = {
+            return {
                 "action": "write",
                 "deduplicated": False,
                 "dedup_reason": None,
@@ -8277,10 +8414,6 @@ class RosemaryService:
                 "auto_upgraded": auto_upgraded,
                 "matched_terms": matched_terms,
             }
-            quote_reminder = _build_postcard_quote_reminder(content)
-            if quote_reminder is not None:
-                pc_result["quote_reminder"] = quote_reminder
-            return pc_result
 
         # action == "archive"
         if cleaned_postcard_id is None:

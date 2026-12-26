@@ -6,11 +6,13 @@ Features:
 - Skips heartbeats, ping/pong, slash commands, system wrappers, image/media-only messages,
   and exact-sentence pure greetings / pure actions / short emotions (with forced bypass when
   explicit recall keywords like `还记得`/`上次`/`那次`/`之前说过` appear).
-- For short-reference messages (< 20 chars), concatenates the latest 1-2 recent user utterances
-  isolated strictly by `(chat_id, mode)`.
+- Records recent user utterances isolated strictly by `(chat_id, mode)` and forwards them via
+  `recent_turns` (without client-side pre-concatenation into `query`) so the server performs
+  short/coreferential query completion and deterministic preference/people matching cleanly.
 - Maintains a configurable local `seen.json` deduplication cache (default 12 hours for CC)
   and passes `exclude_entry_ids`.
-- Sends `Authorization: Bearer <ROSEMARY_TOKEN>` with a short timeout (~1.5s).
+- Sends `Authorization: Bearer <ROSEMARY_TOKEN>` with an 8.0s timeout (accommodating server-side
+  short-query rewrite + companion LLM gate).
 - Strictly fail-open: on ANY error, timeout, missing token, or unreachable server, prints nothing
   and exits with status code 0 so user prompts are never blocked.
 
@@ -19,8 +21,8 @@ Environment variables:
 - ROSEMARY_TOKEN: Main auth token sent in Authorization: Bearer header (required)
 - ROSEMARY_RECALL_MODE: "light" (default) or "dark"
 - ROSEMARY_RECALL_LIMIT: Number of memories to surface, 1..3 (default: 2)
-- ROSEMARY_RECALL_TIMEOUT: HTTP timeout in seconds (default: 1.5)
-- ROSEMARY_EXCLUDE_RECENT_DAYS: Days excluded from surfacing (default: 3)
+- ROSEMARY_RECALL_TIMEOUT: HTTP timeout in seconds (default: 8.0)
+- ROSEMARY_EXCLUDE_RECENT_DAYS: Days excluded from surfacing (default: 0)
 - ROSEMARY_MIN_VECTOR_SIMILARITY: Optional cosine similarity floor override
 - ROSEMARY_SEEN_PATH: Path to dedup cache JSON (default: ~/.cache/rosemary/cc_seen.json)
 - ROSEMARY_SEEN_TTL_HOURS: Dedup TTL in hours (default: 12)
@@ -39,9 +41,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_TIMEOUT_SECONDS = 1.5
+DEFAULT_TIMEOUT_SECONDS = 8.0
 DEFAULT_SEEN_TTL_SECONDS = 12 * 3600
 SHORT_QUERY_CHAR_THRESHOLD = 20
+MAX_RECORDED_UTTERANCE_CHARS = 500
 
 _HEARTBEAT_WORDS = frozenset(
     {
@@ -335,11 +338,18 @@ class SeenCache:
 
 
 class RecentUtteranceCache:
-    """Recent user utterance buffer strictly isolated by `(chat_id, mode)` for <20 char follow-ups."""
+    """Recent user utterance buffer strictly isolated by `(chat_id, mode)` for server `recent_turns`."""
 
-    def __init__(self, path: str | Path, *, max_items: int = 2) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        max_items: int = 2,
+        max_chars: int = MAX_RECORDED_UTTERANCE_CHARS,
+    ) -> None:
         self.path = Path(path)
         self.max_items = max(1, int(max_items))
+        self.max_chars = max(1, int(max_chars))
 
     @staticmethod
     def _scope_key(chat_id: str | int | None, mode: str) -> str:
@@ -382,6 +392,33 @@ class RecentUtteranceCache:
         scope = self._scope_key(chat_id, mode)
         return list(self._read_all().get(scope, []))[-self.max_items :]
 
+    def record(
+        self,
+        utterance: str,
+        *,
+        chat_id: str | int | None = None,
+        mode: str = "light",
+    ) -> str:
+        """Record a trimmed utterance into `(chat_id, mode)` history without concatenating prior turns.
+
+        Skips empty messages, pure greetings/emotions, and overly long dumps; always returns the raw
+        trimmed utterance unchanged.
+        """
+        trimmed = utterance.strip()
+        if not trimmed:
+            return ""
+        if len(trimmed) > self.max_chars or is_pure_greeting_or_emotion(trimmed):
+            return trimmed
+
+        scope = self._scope_key(chat_id, mode)
+        store = self._read_all()
+        history = list(store.get(scope, []))
+        if not history or history[-1] != trimmed:
+            history.append(trimmed)
+        store[scope] = history[-self.max_items :]
+        self._write_all(store)
+        return trimmed
+
     def build_query_and_record(
         self,
         utterance: str,
@@ -389,7 +426,7 @@ class RecentUtteranceCache:
         chat_id: str | int | None = None,
         mode: str = "light",
     ) -> str:
-        """For <20 char utterances, prepend latest 1-2 prior utterances from the same `(chat_id, mode)`."""
+        """Legacy helper: for <20 char utterances, prepend latest 1-2 prior utterances from `(chat_id, mode)`."""
         trimmed = utterance.strip()
         if not trimmed:
             return ""
@@ -446,7 +483,7 @@ def fetch_recall_context(
     token: str,
     mode: str = "light",
     limit: int = 2,
-    exclude_recent_days: int = 3,
+    exclude_recent_days: int = 0,
     min_score: float | None = None,
     min_vector_similarity: float | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -455,24 +492,22 @@ def fetch_recall_context(
     chat_id: str | int | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """Call `POST /recall-hook` with short timeout and silent fail-open error handling."""
+    """Call `POST /recall-hook` with fail-open error handling and server-side `recent_turns`."""
     if not token or not base_url or should_skip_message(query):
         return None
 
     effective_mode = "dark" if mode == "dark" else "light"
+    trimmed_query = query.strip()
     prior_turns = (
         recent_cache.get_recent(chat_id=chat_id, mode=effective_mode)
         if recent_cache is not None
         else []
     )
-    effective_query = (
-        recent_cache.build_query_and_record(query, chat_id=chat_id, mode=effective_mode)
-        if recent_cache is not None
-        else query.strip()
-    )
+    if recent_cache is not None:
+        recent_cache.record(trimmed_query, chat_id=chat_id, mode=effective_mode)
     exclude_entry_ids = seen_cache.get_exclude_ids(now=now) if seen_cache is not None else []
     body: dict[str, Any] = {
-        "query": effective_query,
+        "query": trimmed_query,
         "mode": effective_mode,
         "limit": max(1, min(int(limit), 3)),
         "exclude_recent_days": max(0, int(exclude_recent_days)),
@@ -564,7 +599,7 @@ def handle_hook_payload(
     resolved_recent = (
         exclude_recent_days
         if exclude_recent_days is not None
-        else int(os.environ.get("ROSEMARY_EXCLUDE_RECENT_DAYS", "3"))
+        else int(os.environ.get("ROSEMARY_EXCLUDE_RECENT_DAYS", "0"))
     )
     resolved_min_sim = (
         min_vector_similarity
@@ -574,7 +609,7 @@ def handle_hook_payload(
     resolved_timeout = (
         timeout
         if timeout is not None
-        else float(os.environ.get("ROSEMARY_RECALL_TIMEOUT", str(DEFAULT_TIMEOUT_SECONDS)))
+        else float(os.environ.get("ROSEMARY_RECALL_TIMEOUT", "8.0"))
     )
     resolved_ttl = (
         seen_ttl_seconds

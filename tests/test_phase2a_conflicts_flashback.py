@@ -15,6 +15,7 @@ from rosemary.errors import ConflictError, NotFoundError
 from rosemary.http_app import create_app
 from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
 from rosemary.providers import RuleBasedLLMProvider
+import rosemary.retrieval as retrieval_mod
 from rosemary.service import RosemaryService
 from rosemary.tokenizer import ChineseTokenizer
 from rosemary.worker import DerivationWorker
@@ -50,6 +51,7 @@ def _make_service(
     db_name: str = "phase2a.db",
     allow_external_dark_derivation: bool = True,
     wake_flashback_probability: float = 0.0,
+    wake_include_conflicts: bool = False,
     llm_provider: Any = None,
     auth_tokens: list[str] | None = None,
 ) -> RosemaryService:
@@ -59,6 +61,7 @@ def _make_service(
         day_cutoff="00:00",
         allow_external_dark_derivation=allow_external_dark_derivation,
         wake_flashback_probability=wake_flashback_probability,
+        wake_include_conflicts=wake_include_conflicts,
         auth_tokens=auth_tokens if auth_tokens is not None else ["phase2a-token-xyz"],
         backup_monitor_enabled=False,
     )
@@ -75,7 +78,7 @@ def _make_service(
 
 
 def test_worker_conflict_detection_and_playful_skip_boot_guards(tmp_path: Path) -> None:
-    svc = _make_service(tmp_path, db_name="conflict_detect.db")
+    svc = _make_service(tmp_path, db_name="conflict_detect.db", wake_include_conflicts=True)
     worker = DerivationWorker(svc, llm_provider=RuleBasedLLMProvider())
 
     # Seed existing factual preference
@@ -160,6 +163,7 @@ def test_dark_conflict_isolation_and_external_dark_derivation_guard(tmp_path: Pa
         tmp_path,
         db_name="dark_conflict.db",
         allow_external_dark_derivation=False,
+        wake_include_conflicts=True,
         llm_provider=spy_llm,
     )
     worker = DerivationWorker(svc, llm_provider=spy_llm)
@@ -436,7 +440,10 @@ def test_recall_flashback_and_wake_dynamic_flashback(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
+async def test_phase2a_mcp_8_tools_and_rest_api_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     token = "phase2a-e2e-token-777"
     svc = _make_service(tmp_path, db_name="phase2a_e2e.db", auth_tokens=[token])
     worker = DerivationWorker(svc, llm_provider=RuleBasedLLMProvider())
@@ -451,7 +458,7 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
     assert len(names) == 8
     assert "purge" not in names
 
-    with pytest.raises(ToolError, match="purge_not_allowed"):
+    with pytest.raises(ToolError, match=r"purge_not_allowed|literal_error|validation error"):
         await mcp.call_tool("mend", {"action": "purge", "entry_id": "ent_x"})
 
     # Seed conflict for MCP + REST E2E
@@ -479,6 +486,15 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         assert r_list.status_code == 200
         cf = r_list.json()["conflicts"][0]
 
+        clock = ["2026-12-16T10:00:00+08:00"]
+        orig_resolve_now = svc._resolve_now
+        monkeypatch.setattr(
+            svc,
+            "_resolve_now",
+            lambda now=None: orig_resolve_now(clock[0] if now in (None, "") else now),
+        )
+        monkeypatch.setattr(retrieval_mod, "now_iso", lambda *_a, **_kw: clock[0])
+
         # Resolve via MCP mend(action="supersede_part")
         mcp_sup = await mcp.call_tool(
             "mend",
@@ -486,7 +502,6 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
                 "action": "supersede_part",
                 "conflict_id": cf["id"],
                 "reason": "MCP确认已切换浏览器",
-                "now": "2026-12-16T10:00:00+08:00",
             },
         )
         assert not mcp_sup.is_error
@@ -498,14 +513,14 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         assert client.get("/api/v1/conflicts?status=pending", headers=headers).json()["total"] == 0
         assert client.get("/api/v1/conflicts?status=superseded", headers=headers).json()["total"] == 1
 
-        # REST POST /api/v1/recall mode="flashback" (use now > 7 days after 2026-12-10 since empty pool returns [])
+        # REST POST /api/v1/recall mode="flashback" (advance clock > 7 days after 2026-12-10)
+        clock[0] = "2026-12-20T10:00:00+08:00"
         r_fb = client.post(
             "/api/v1/recall",
             json={
                 "mode": "flashback",
                 "limit": 2,
                 "flashback_seed": 9,
-                "now": "2026-12-20T10:00:00+08:00",
             },
             headers=headers,
         )
@@ -518,7 +533,7 @@ async def test_phase2a_mcp_8_tools_and_rest_api_e2e(tmp_path: Path) -> None:
         # MCP recall(mode="flashback")
         mcp_fb = await mcp.call_tool(
             "recall",
-            {"mode": "flashback", "limit": 2, "flashback_seed": 9, "now": "2026-12-20T10:00:00+08:00"},
+            {"mode": "flashback", "limit": 2, "flashback_seed": 9},
         )
         assert not mcp_fb.is_error
         assert json.loads(mcp_fb.content[0].text)["results"] == fb_json["results"]

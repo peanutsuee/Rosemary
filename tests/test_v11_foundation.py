@@ -35,6 +35,7 @@ from rosemary.providers import (
     build_gate_llm_provider,
     build_llm_provider,
     build_summary_llm_provider,
+    clear_thinking_param_cache,
     normalize_cues,
     pack_vector,
 )
@@ -111,7 +112,7 @@ class _DeterministicEmbedder:
 
 
 def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 4
+    assert CURRENT_SCHEMA_VERSION == 5
     assert len(DEFAULT_BOOT_DOCS) == 4
 
     v2_path = tmp_path / "legacy_v2.db"
@@ -299,7 +300,7 @@ def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> 
     db.init_db()
 
     with db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
         # Existing rows preserved with default allow_resurface=1 and cues_json=NULL
         e_row = conn.execute("SELECT id, allow_resurface FROM entries WHERE id = 'ent_v2_keep'").fetchone()
@@ -559,45 +560,49 @@ def test_openai_provider_cues_gate_and_rewrite_with_think_stripping() -> None:
             )
         return httpx.Response(404)
 
+    clear_thinking_param_cache()
     transport = httpx.MockTransport(handler)
-    with httpx.Client(transport=transport) as client:
-        llm = OpenAICompatibleLLMProvider(
-            base_url="https://api.example.com/v1",
-            api_key="test-key",
-            model_name="qwen-test",
-            client=client,
-        )
+    try:
+        with httpx.Client(transport=transport) as client:
+            llm = OpenAICompatibleLLMProvider(
+                base_url="https://api.example.com/v1",
+                api_key="test-key",
+                model_name="qwen-test",
+                client=client,
+            )
 
-        # A. split_segment_with_cues strips <think>, deduplicates, and caps at 3 cues
-        structured = llm.split_segment_with_cues("下午在京都喝了抹茶拿铁")
-        assert len(structured) == 1
-        assert structured[0]["content"] == "下午在京都喝了抹茶拿铁"
-        assert structured[0]["cues"] == ["日本旅行", "去京都玩", "第四条会被截断"]
+            # A. split_segment_with_cues strips <think>, deduplicates, and caps at 3 cues
+            structured = llm.split_segment_with_cues("下午在京都喝了抹茶拿铁")
+            assert len(structured) == 1
+            assert structured[0]["content"] == "下午在京都喝了抹茶拿铁"
+            assert structured[0]["cues"] == ["日本旅行", "去京都玩", "第四条会被截断"]
 
-        # Legacy split_segment still returns list[str]
-        assert llm.split_segment("下午在京都喝了抹茶拿铁") == ["下午在京都喝了抹茶拿铁"]
+            # Legacy split_segment still returns list[str]
+            assert llm.split_segment("下午在京都喝了抹茶拿铁") == ["下午在京都喝了抹茶拿铁"]
 
-        # B. gate_recall_candidates uses temperature=0, enable_thinking=False, retries 400, validates IDs
-        selected = llm.gate_recall_candidates(
-            query="好想去关西旅游",
-            candidates=[
-                {"part_id": "prt_1", "content": "候选1"},
-                {"part_id": "prt_2", "content": "候选2"},
-            ],
-            limit=2,
-            recent_turns=["最近想请年假"],
-        )
-        assert selected == ["prt_2", "prt_1"]  # hallucinated ID stripped, deduped, order preserved
-        gate_first_req = seen_bodies[2]
-        assert gate_first_req["temperature"] == 0.0
-        assert gate_first_req["enable_thinking"] is False
-        assert "enable_thinking" not in seen_bodies[3]  # fallback retry succeeded
+            # B. gate_recall_candidates uses temperature=0, enable_thinking=False, retries 400, validates IDs
+            selected = llm.gate_recall_candidates(
+                query="好想去关西旅游",
+                candidates=[
+                    {"part_id": "prt_1", "content": "候选1"},
+                    {"part_id": "prt_2", "content": "候选2"},
+                ],
+                limit=2,
+                recent_turns=["最近想请年假"],
+            )
+            assert selected == ["prt_2", "prt_1"]  # hallucinated ID stripped, deduped, order preserved
+            gate_first_req = seen_bodies[2]
+            assert gate_first_req["temperature"] == 0.0
+            assert gate_first_req["enable_thinking"] is False
+            assert "enable_thinking" not in seen_bodies[3]  # fallback retry succeeded
 
-        # C. rewrite_short_query
-        rewritten = llm.rewrite_short_query("那家店叫啥来着？", ["刚才提到京都抹茶"])
-        assert rewritten == "上次去京都喝的那家抹茶拿铁"
-        assert seen_bodies[-1]["temperature"] == 0.0
-        assert seen_bodies[-1]["enable_thinking"] is False
+            # C. rewrite_short_query skips enable_thinking via cached (base_url, model) endpoint
+            rewritten = llm.rewrite_short_query("那家店叫啥来着？", ["刚才提到京都抹茶"])
+            assert rewritten == "上次去京都喝的那家抹茶拿铁"
+            assert seen_bodies[-1]["temperature"] == 0.0
+            assert "enable_thinking" not in seen_bodies[-1]
+    finally:
+        clear_thinking_param_cache()
 
     # Direct normalize_cues edge cases
     assert normalize_cues(["  foo  ", "FOO", "", "bar\nbaz", "c3", "c4"]) == ["foo", "bar baz", "c3"]

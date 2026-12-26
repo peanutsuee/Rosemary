@@ -44,6 +44,70 @@ _DIARY_KINDS = frozenset({"diary", "session", "daily", "journal", "chat", "log",
 _DARK_SENS_VALUES = frozenset({"dark", "intimate", "nsfw", "private", "secret", "restricted", "sealed"})
 _LIGHT_SENS_VALUES = frozenset({"light", "public", "safe", "normal"})
 
+_SUSPECTED_SENSITIVE_KEYWORDS: tuple[str, ...] = (
+    "nsfw",
+    "intimate",
+    "erotic",
+    "kink",
+    "fetish",
+    "secret",
+    "private",
+    "sex",
+    "r18",
+    "亲密",
+    "私密",
+    "秘密",
+    "敏感",
+    "隐私",
+    "情欲",
+    "色色",
+    "调教",
+    "床事",
+    "性爱",
+    "做爱",
+    "禁区",
+)
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+
+
+def _compile_suspected_keyword_pattern(keyword: str) -> re.Pattern[str]:
+    escaped = re.escape(keyword)
+    prefix = r"(?<![A-Za-z0-9])" if _ASCII_ALNUM_RE.match(keyword[0]) else ""
+    suffix = r"(?![A-Za-z0-9])" if _ASCII_ALNUM_RE.match(keyword[-1]) else ""
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+_SUSPECTED_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kw, _compile_suspected_keyword_pattern(kw)) for kw in _SUSPECTED_SENSITIVE_KEYWORDS
+)
+
+
+def _find_suspected_sensitive_keywords(
+    *,
+    title: str,
+    tags: list[str],
+    scanner: SensitivityScanner,
+) -> list[str]:
+    """Scan title and tags for privacy/intimate/secret keywords or explicit wordlist terms."""
+    metadata_parts = [p for p in (title, *tags) if p and p.strip()]
+    if not metadata_parts:
+        return []
+    haystack = "\n".join(metadata_parts)
+    matched: list[str] = []
+    seen: set[str] = set()
+    for kw, pattern in _SUSPECTED_SENSITIVE_PATTERNS:
+        if pattern.search(haystack) is not None:
+            key = kw.casefold()
+            if key not in seen:
+                seen.add(key)
+                matched.append(kw)
+    for term in scanner.scan(haystack):
+        key = term.casefold()
+        if key not in seen:
+            seen.add(key)
+            matched.append(term)
+    return matched
+
 _CODE_BOOT_KEYWORDS = ("code_rules", "code", "coding", "dev", "engineering", "写代码", "代码规矩", "工程")
 _RULES_BOOT_KEYWORDS = ("rules", "rule", "habit", "guideline", "规矩", "习惯", "相处", "规则", "协议", "底线")
 
@@ -641,6 +705,7 @@ class PlannedBucket:
     sensitivity: str = "dark"
     conservative_dark: bool = False
     conservative_dark_reasons: list[str] = field(default_factory=list)
+    suspected_sensitive_keywords: list[str] = field(default_factory=list)
     superseded: bool = False
     superseded_at: str | None = None
     occurred_start: str = ""
@@ -870,7 +935,13 @@ def _plan_buckets(
             sensitivity = "dark"
             conservative_dark = True
             conservative_reasons.append("ambiguous_classification")
-        elif raw_sens in _LIGHT_SENS_VALUES or _is_explicit_false(raw.get("is_dark")) or "light" in tags_lower:
+        elif (
+            raw_sens in _LIGHT_SENS_VALUES
+            or _is_explicit_false(raw.get("is_dark"))
+            or _is_explicit_false(raw.get("sealed"))
+            or _is_explicit_false(raw.get("is_sealed"))
+            or "light" in tags_lower
+        ):
             matched_terms = scanner.scan(content)
             if matched_terms:
                 sensitivity = "dark"
@@ -887,6 +958,14 @@ def _plan_buckets(
         if ambiguous and "ambiguous_classification" not in conservative_reasons:
             conservative_dark = True
             conservative_reasons.append("ambiguous_classification")
+
+        suspected_sensitive_keywords: list[str] = []
+        if sensitivity == "light" and not is_sealed:
+            suspected_sensitive_keywords = _find_suspected_sensitive_keywords(
+                title=title,
+                tags=tags,
+                scanner=scanner,
+            )
 
         # Target slug, topic category & diary date
         diary_date: str | None = None
@@ -966,6 +1045,7 @@ def _plan_buckets(
                 sensitivity=sensitivity,
                 conservative_dark=conservative_dark,
                 conservative_dark_reasons=conservative_reasons,
+                suspected_sensitive_keywords=suspected_sensitive_keywords,
                 superseded=is_superseded,
                 superseded_at=superseded_at_raw,
                 occurred_start=occurred_start,
@@ -1106,6 +1186,7 @@ def dry_run_ob_migration(
     light_samples: list[dict[str, Any]] = []
     dark_samples: list[dict[str, Any]] = []
     conservative_review_samples: list[dict[str, Any]] = []
+    suspected_sensitive_review: list[dict[str, Any]] = []
 
     missing_timestamps: list[dict[str, Any]] = []
     oversized_buckets: list[dict[str, Any]] = []
@@ -1169,6 +1250,19 @@ def dry_run_ob_migration(
                 }
             )
 
+        if plan.suspected_sensitive_keywords:
+            suspected_sensitive_review.append(
+                {
+                    "ob_id": plan.ob_id,
+                    "title": plan.title,
+                    "tags": list(plan.tags),
+                    "matched_keywords": list(plan.suspected_sensitive_keywords),
+                    "target_type": plan.target_type,
+                    "target_id": plan.target_slug,
+                    "sensitivity": plan.sensitivity,
+                }
+            )
+
         if plan.missing_timestamp:
             missing_timestamps.append(
                 {
@@ -1229,7 +1323,16 @@ def dry_run_ob_migration(
         if sensitivity_counts["conservative_dark"] > 0
         else None
     )
-    review_warnings = [w for w in (boot_intimate_warning, conservative_dark_warning) if w]
+    suspected_sensitive_warning = (
+        f"有 {len(suspected_sensitive_review)} 条未封存明区桶的标题或标签命中疑似敏感关键词，正式导入前请人工复核 suspected_sensitive_review"
+        if suspected_sensitive_review
+        else None
+    )
+    review_warnings = [
+        w
+        for w in (boot_intimate_warning, conservative_dark_warning, suspected_sensitive_warning)
+        if w
+    ]
 
     return {
         "dry_run": True,
@@ -1249,6 +1352,7 @@ def dry_run_ob_migration(
             "dark": dark_samples,
             "conservative_dark_review": conservative_review_samples,
         },
+        "suspected_sensitive_review": suspected_sensitive_review,
         "anomalies": {
             "missing_timestamps": missing_timestamps,
             "oversized_buckets": oversized_buckets,
@@ -1260,7 +1364,10 @@ def dry_run_ob_migration(
         "boot_merge_plan": boot_merge_plan,
         "manual_review_highlights": {
             "requires_review": bool(
-                boot_merge_plan or sensitivity_counts["conservative_dark"] > 0 or missing_timestamps
+                boot_merge_plan
+                or sensitivity_counts["conservative_dark"] > 0
+                or missing_timestamps
+                or suspected_sensitive_review
             ),
             "warnings": review_warnings,
             "boot_merge_plan": {
@@ -1275,6 +1382,12 @@ def dry_run_ob_migration(
                 "by_reason": conservative_dark_reason_counts,
                 "sample_ob_ids": [s["ob_id"] for s in conservative_review_samples],
                 "warning": conservative_dark_warning,
+            },
+            "suspected_sensitive_review": {
+                "count": len(suspected_sensitive_review),
+                "ob_ids": [item["ob_id"] for item in suspected_sensitive_review],
+                "items": suspected_sensitive_review,
+                "warning": suspected_sensitive_warning,
             },
             "missing_timestamps": {
                 "count": len(missing_timestamps),
@@ -1539,6 +1652,7 @@ def _migrate_boot_group(
             expected_version=int(existing_entry["version"]),
             segments=updated_segments,
             reason="ob_migrate_merge_boot",
+            include_dark=(sensitivity == "dark"),
             now=now_str,
         )
         final_segments = updated_segments
@@ -1602,17 +1716,23 @@ def _fetch_missing_ob_migration_parts_for_embedding(
     model_name: str,
 ) -> list[tuple[str, str]]:
     """Query DB for active ob_migrate:* parts still missing embeddings for `model_name` (true resume)."""
-    sens_clause = "" if service.config.allow_external_dark_derivation else "AND p.sensitivity = 'light'"
+    sens_clause = (
+        ""
+        if service.config.allow_external_dark_derivation
+        else "AND p.sensitivity = 'light' AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity != 'dark')"
+    )
     with service.db.read_conn() as conn:
         rows = conn.execute(
             f"""
             SELECT p.id, p.content
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = p.doc_id
             LEFT JOIN part_embeddings pe
               ON pe.part_id = p.id AND pe.model_name = ?
             WHERE p.deleted_at IS NULL
               AND e.deleted_at IS NULL
+              AND d.deleted_at IS NULL
               AND pe.part_id IS NULL
               AND p.source != 'raw_fallback'
               AND (
@@ -1648,7 +1768,16 @@ def _batch_embed_parts(
                 chunk_ids = all_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk_ids)
                 for row in conn.execute(
-                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND sensitivity = 'light'",
+                    f"""
+                    SELECT p.id
+                    FROM parts p
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.id IN ({placeholders})
+                      AND p.deleted_at IS NULL
+                      AND d.deleted_at IS NULL
+                      AND p.sensitivity = 'light'
+                      AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity != 'dark')
+                    """,
                     chunk_ids,
                 ).fetchall():
                     light_ids.add(row["id"])
@@ -1732,6 +1861,7 @@ def run_ob_migration(
     superseded_marked_count = 0
     rule_direct_count = 0
     llm_jobs_enqueued = 0
+    touched_topic_doc_ids: set[str] = set()
     archived_topic_doc_ids: set[str] = set()
     recent_summary_days: set[str] = set()
     older_diary_days_no_summary: set[str] = set()
@@ -1839,12 +1969,18 @@ def run_ob_migration(
         if plan.superseded:
             superseded_marked_count += 1
 
-        # Archive migrated topics by default for OB plain backups so old buckets stay searchable without cluttering wake().
-        if effective_archive_topics and plan.target_type == "topic" and doc_id not in archived_topic_doc_ids:
+        if plan.target_type == "topic":
+            touched_topic_doc_ids.add(doc_id)
+
+    # Archive all touched topics AFTER all ink writes complete so multiple buckets routing to the
+    # same topic:<slug> are not left active by auto-reactivation, and pass include_dark=True for dark topics.
+    if effective_archive_topics and touched_topic_doc_ids:
+        for doc_id in sorted(touched_topic_doc_ids):
             service.mend(
                 action="set_doc_status",
                 doc_id=doc_id,
                 status="archived",
+                include_dark=True,
                 now=now_str,
             )
             archived_topic_doc_ids.add(doc_id)

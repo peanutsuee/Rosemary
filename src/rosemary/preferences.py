@@ -19,6 +19,26 @@ _PREF_LINE_RE = re.compile(
     r"^\s*(?:[-*•]\s*)?(?:(?:\[([^\]]+)\]|【([^】]+)】)\s*)?(.+?)\s*(?:[|｜]\s*)?触发词\s*[:：]\s*(.+?)\s*$"
 )
 _TRIGGER_SPLIT_RE = re.compile(r"[,，、;；/／|｜]+")
+_ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+
+
+def _trigger_matches(trigger: str, folded_query: str) -> bool:
+    """Match a trigger against casefolded query, enforcing ASCII alnum boundaries on ASCII edges.
+
+    Uses ASCII lookarounds (`(?<![A-Za-z0-9_])` / `(?![A-Za-z0-9_])`) instead of `\\b` so
+    short ASCII triggers like "ai" or "go" do not false-match inside "said"/"email"/"good",
+    while still matching seamlessly next to CJK text like "聊聊ai" or "找Tom吃饭".
+    """
+    trigger_folded = trigger.casefold()
+    if not trigger_folded:
+        return False
+    need_left = _ASCII_WORD_CHAR_RE.fullmatch(trigger_folded[0]) is not None
+    need_right = _ASCII_WORD_CHAR_RE.fullmatch(trigger_folded[-1]) is not None
+    if not need_left and not need_right:
+        return trigger_folded in folded_query
+    prefix = "(?<![A-Za-z0-9_])" if need_left else ""
+    suffix = "(?![A-Za-z0-9_])" if need_right else ""
+    return re.search(f"{prefix}{re.escape(trigger_folded)}{suffix}", folded_query) is not None
 
 
 @dataclass(frozen=True)
@@ -123,7 +143,7 @@ def _compute_watermark(conn: sqlite3.Connection, *, include_dark: bool) -> tuple
         FROM entries e
         JOIN documents d ON d.id = e.doc_id
         WHERE d.doc_type = 'boot'
-          AND d.slug = 'boot:preferences'
+          AND d.slug IN ('boot:preferences', 'boot:people')
           AND d.fixed_sensitivity = 'light'
           AND d.deleted_at IS NULL
           AND e.deleted_at IS NULL
@@ -225,21 +245,23 @@ def _compute_watermark(conn: sqlite3.Connection, *, include_dark: bool) -> tuple
 def _load_notes_from_conn(conn: sqlite3.Connection, *, include_dark: bool) -> tuple[PreferenceNote, ...]:
     notes: list[PreferenceNote] = []
 
-    # 1. Light boot:preferences (always eligible)
+    # 1. Light boot:preferences & boot:people (always eligible)
     light_boot_rows = conn.execute(
         """
         SELECT d.slug, e.raw_segments_json
         FROM entries e
         JOIN documents d ON d.id = e.doc_id
         WHERE d.doc_type = 'boot'
-          AND d.slug = 'boot:preferences'
+          AND d.slug IN ('boot:preferences', 'boot:people')
           AND d.fixed_sensitivity = 'light'
           AND d.deleted_at IS NULL
           AND e.deleted_at IS NULL
-        ORDER BY e.seq ASC
+        ORDER BY d.slug ASC, e.seq ASC
         """
     ).fetchall()
     for row in light_boot_rows:
+        slug = str(row["slug"])
+        default_category = "人物" if slug == "boot:people" else "偏好"
         try:
             segs = json.loads(row["raw_segments_json"])
         except (TypeError, json.JSONDecodeError):
@@ -251,7 +273,8 @@ def _load_notes_from_conn(conn: sqlite3.Connection, *, include_dark: bool) -> tu
                         str(seg.get("content") or ""),
                         sensitivity="light",
                         source_type="boot",
-                        source_id="boot:preferences",
+                        source_id=slug,
+                        default_category=default_category,
                     )
                 )
 
@@ -377,7 +400,7 @@ def match_preference_notes(
     for note in notes:
         if not include_dark and note.sensitivity == "dark":
             continue
-        matched_triggers = [t for t in note.triggers if t.casefold() in folded_query]
+        matched_triggers = [t for t in note.triggers if _trigger_matches(t, folded_query)]
         if not matched_triggers:
             continue
         dedup_key = (note.category, note.description, note.sensitivity)

@@ -29,6 +29,7 @@ from rosemary.auth import (
 )
 from rosemary.backup import BackupError, HotBackupManager, verify_sqlite_integrity
 from rosemary.config import RosemaryConfig
+import rosemary.http_app as http_app_mod
 from rosemary.http_app import RECALL_HOOK_NOTICE, create_app
 from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
 from rosemary.service import RosemaryService
@@ -146,12 +147,12 @@ async def test_mcp_tool_registry_and_end_to_end_calls(tmp_path: Path) -> None:
     mend_data = json.loads(mend_res.content[0].text)
     assert mend_data["version"] == 2
 
-    # mend(action="purge") MUST be rejected on MCP
-    with pytest.raises(ToolError, match="purge_not_allowed"):
+    # mend(action="purge") MUST be rejected on MCP (Pydantic Literal rejects 'purge')
+    with pytest.raises(ToolError, match=r"purge_not_allowed|literal_error|validation error"):
         await mcp.call_tool("mend", {"action": "purge", "entry_id": entry_id})
 
     # wake via MCP (strictly slimmed & Prompt-Cache-ordered)
-    wake_res = await mcp.call_tool("wake", {"mode": "day", "now": "2026-12-09T10:00:00+08:00"})
+    wake_res = await mcp.call_tool("wake", {"mode": "day"})
     wake_data = json.loads(wake_res.content[0].text)
     assert list(wake_data.keys()) == ["mode", "rendered_text", "truncated"]
     assert wake_data["mode"] == "day"
@@ -220,7 +221,10 @@ def test_mcp_streamable_http_mount_auth_and_tools(tmp_path: Path) -> None:
         assert purge_resp.status_code == 200
         call_result = purge_resp.json()["result"]
         assert call_result.get("isError") is True
-        assert "purge_not_allowed" in call_result["content"][0]["text"]
+        err_text = call_result["content"][0]["text"]
+        assert ("purge_not_allowed" in err_text) or (
+            ("literal_error" in err_text or "validation error" in err_text) and "purge" in err_text
+        )
 
     # Access logs never contain the raw token
     joined_logs = "\n".join(handler.messages)
@@ -323,13 +327,23 @@ def test_http_auth_multitoken_rest_api_and_mandatory_log_redaction(tmp_path: Pat
 # ---------------------------------------------------------------------------
 
 
-def test_recall_hook_filters_boundaries_limits_and_read_only(tmp_path: Path) -> None:
+def test_recall_hook_filters_boundaries_limits_and_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     service = _make_service(tmp_path, auth_tokens=["hook-tok-123"])
     app = create_app(service)
     headers = {"Authorization": "Bearer hook-tok-123"}
 
     # Reference date D = 2026-12-09 (exclude_recent_days=3 excludes D, D-1..D-3 -> keeps <= 2026-12-05)
     now_str = "2026-12-09T18:00:00+08:00"
+    orig_resolve_now = service._resolve_now
+    monkeypatch.setattr(
+        service,
+        "_resolve_now",
+        lambda now=None: orig_resolve_now(now_str if now in (None, "") else now),
+    )
+    monkeypatch.setattr(http_app_mod, "now_iso", lambda *_a, **_kw: now_str)
 
     # 1) Boot doc (MUST be excluded even though it matches keyword)
     service.ink(
@@ -415,7 +429,7 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(tmp_path: Path) -> 
         # Default light mode + limit > 3 clamped to 3
         resp = client.post(
             "/recall-hook",
-            json={"query": "星云拿铁", "limit": 9, "now": now_str},
+            json={"query": "星云拿铁", "limit": 9},
             headers=headers,
         )
         assert resp.status_code == 200
@@ -452,7 +466,6 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(tmp_path: Path) -> 
                 "query": "星云拿铁",
                 "limit": 3,
                 "exclude_entry_ids": [e_old_1, e_old_2],
-                "now": now_str,
             },
             headers=headers,
         )
@@ -465,7 +478,7 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(tmp_path: Path) -> 
         # mode="dark" can surface dark memory while STILL excluding boot/deleted/superseded/recent
         resp_dark = client.post(
             "/recall-hook",
-            json={"query": "午夜星云拿铁悄悄话", "mode": "dark", "limit": 2, "now": now_str},
+            json={"query": "午夜星云拿铁悄悄话", "mode": "dark", "limit": 2},
             headers=headers,
         )
         assert resp_dark.status_code == 200
@@ -475,7 +488,7 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(tmp_path: Path) -> 
         # limit < 1 rejected
         resp_bad_limit = client.post(
             "/recall-hook",
-            json={"query": "星云拿铁", "limit": 0, "now": now_str},
+            json={"query": "星云拿铁", "limit": 0},
             headers=headers,
         )
         assert resp_bad_limit.status_code == 422
@@ -727,8 +740,8 @@ def test_claude_code_hook_skip_rules_seen_dedup_and_fail_open(
         def __exit__(self, *args: Any) -> None:
             return None
 
-    def _fake_urlopen(req: Any, timeout: float = 1.5) -> _FakeResp:
-        assert timeout <= 2.0
+    def _fake_urlopen(req: Any, timeout: float = 8.0) -> _FakeResp:
+        assert timeout == 8.0
         headers_dict = {k.lower(): v for k, v in req.header_items()}
         body = json.loads(req.data.decode("utf-8"))
         captured_requests.append((headers_dict, body))

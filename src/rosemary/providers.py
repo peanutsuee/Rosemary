@@ -6,6 +6,7 @@ import json
 import math
 import re
 import struct
+import threading
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -566,6 +567,16 @@ def _extract_json_payload(raw_text: str) -> Any:
         raise
 
 
+_NO_THINKING_PARAM_ENDPOINTS: set[tuple[str, str]] = set()
+_NO_THINKING_LOCK = threading.Lock()
+
+
+def clear_thinking_param_cache() -> None:
+    """Clear the in-memory cache of (base_url, model) endpoints that reject `enable_thinking`."""
+    with _NO_THINKING_LOCK:
+        _NO_THINKING_PARAM_ENDPOINTS.clear()
+
+
 class OpenAICompatibleLLMProvider:
     """Provider-agnostic OpenAI-compatible chat completions client for derivation & summaries."""
 
@@ -581,6 +592,7 @@ class OpenAICompatibleLLMProvider:
     ) -> None:
         if not model_name or not model_name.strip():
             raise ValueError("model_name must be non-empty")
+        self.base_url = base_url.strip().rstrip("/")
         self.endpoint = _build_endpoint(base_url, "/chat/completions")
         self.api_key = api_key.strip()
         self.model_name = model_name.strip()
@@ -634,13 +646,19 @@ class OpenAICompatibleLLMProvider:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        cache_key = (self.base_url.rstrip("/"), self.model_name)
         if disable_thinking:
-            payload["enable_thinking"] = False
+            with _NO_THINKING_LOCK:
+                skip_thinking_param = cache_key in _NO_THINKING_PARAM_ENDPOINTS
+            if not skip_thinking_param:
+                payload["enable_thinking"] = False
         if extra_body:
             payload.update(extra_body)
 
         resp = self._post_chat(payload, timeout=eff_timeout)
         if disable_thinking and resp.status_code in (400, 422) and "enable_thinking" in payload:
+            with _NO_THINKING_LOCK:
+                _NO_THINKING_PARAM_ENDPOINTS.add(cache_key)
             fallback_payload = dict(payload)
             fallback_payload.pop("enable_thinking", None)
             resp = self._post_chat(fallback_payload, timeout=eff_timeout)
@@ -829,6 +847,8 @@ class OpenAICompatibleLLMProvider:
             "你是 Rosemary 日记摘要生成器（只读派生，不改变密级）。"
             "请根据单日日记生成细日摘要（fine_text，<=500字）、粗日摘要（coarse_text，<=180字）"
             "和关键锚点清单（key_points，每条<=1句，必须完整保住所有 keep_longer_items 核心信息）。"
+            "并在细日摘要（fine_text）末尾用极简一句话保留当天的「收尾心境/未完话头」，"
+            "方便次日自然接续，整体仍<=500字。"
             '只输出 JSON：{"fine_text": "...", "coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(
@@ -885,6 +905,8 @@ class OpenAICompatibleLLMProvider:
         system_prompt = (
             "你是 Rosemary 超长单日摘要的 Reduce 阶段合并器。请合并各分段摘要为最终单日摘要："
             "fine_text（<=500字）、coarse_text（<=180字）、key_points（每条<=1句，必保所有 keep_longer_items）。"
+            "并在细日摘要（fine_text）末尾用极简一句话保留当天的「收尾心境/未完话头」，"
+            "方便次日自然接续，整体仍<=500字。"
             '只输出 JSON：{"fine_text": "...", "coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(

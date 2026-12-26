@@ -9,9 +9,15 @@
 #   4. Your `age` PRIVATE key MUST NEVER be stored on this server! Keep it offline
 #      in at least TWO separate physical/encrypted locations, and drill decryption
 #      & recovery at least once a month:
-#        age -d -i /offline/rosemary-backup.key rosemary-YYYYMMDD-HHMMSS.db.gz.age \
+#        age -d -i /offline/rosemary-backup.key rosemary-YYYYMMDDTHHMMSSZ.db.gz.age \
 #          | gunzip > restored.db
 #        sqlite3 restored.db "PRAGMA integrity_check;"
+#   5. **IMPORTANT / 重要恢复警告：恢复前必须先停止 Rosemary 服务并删除旧 `.db-wal` 和 `.db-shm` 文件！**
+#      NEVER overwrite the database while stale WAL/SHM sidecar files remain, or
+#      SQLite may replay old WAL frames and corrupt the restored database:
+#        # Stop the Rosemary service first, then remove stale WAL/SHM files:
+#        rm -f rosemary.db-wal rosemary.db-shm
+#        mv restored.db rosemary.db
 #
 # WORKFLOW:
 #   VACUUM INTO -> PRAGMA integrity_check -> gzip -> age -r "$AGE_RECIPIENT"
@@ -135,12 +141,12 @@ case "$BACKUP_UPLOAD_METHOD" in
     mkdir -p "$BACKUP_LOCAL_DIR"
     cp "$TMP_ENCRYPTED" "${BACKUP_LOCAL_DIR}/${ARCHIVE_NAME}"
     # Prune old archives beyond BACKUP_KEEP_COUNT
-    mapfile -t OLD_FILES < <(
+    while IFS= read -r old_file; do
+      [[ -n "$old_file" ]] || continue
+      rm -f "$old_file"
+    done < <(
       ls -1t "${BACKUP_LOCAL_DIR}/${BACKUP_PREFIX}"-*.db.gz.age 2>/dev/null | tail -n +$((BACKUP_KEEP_COUNT + 1)) || true
     )
-    for old_file in "${OLD_FILES[@]}"; do
-      rm -f "$old_file"
-    done
     ;;
 
   gh_release)
@@ -153,14 +159,14 @@ case "$BACKUP_UPLOAD_METHOD" in
       || gh release create "$GH_BACKUP_TAG" -R "$GH_BACKUP_REPO" --title "Rosemary Encrypted Backups" --notes "Encrypted with age public key."
     gh release upload "$GH_BACKUP_TAG" "$TMP_ENCRYPTED" -R "$GH_BACKUP_REPO" --clobber
     # Prune old assets on the release beyond BACKUP_KEEP_COUNT
-    mapfile -t OLD_ASSETS < <(
+    while IFS= read -r old_asset; do
+      [[ -n "$old_asset" ]] || continue
+      gh release delete-asset "$GH_BACKUP_TAG" "$old_asset" -R "$GH_BACKUP_REPO" -y >/dev/null 2>&1 || true
+    done < <(
       gh release view "$GH_BACKUP_TAG" -R "$GH_BACKUP_REPO" --json assets --jq \
         ".assets | map(select(.name | startswith(\"${BACKUP_PREFIX}-\"))) | sort_by(.createdAt) | reverse | .[$BACKUP_KEEP_COUNT:] | .[].name" \
         2>/dev/null || true
     )
-    for old_asset in "${OLD_ASSETS[@]}"; do
-      gh release delete-asset "$GH_BACKUP_TAG" "$old_asset" -R "$GH_BACKUP_REPO" -y >/dev/null 2>&1 || true
-    done
     ;;
 
   rclone)
@@ -170,12 +176,12 @@ case "$BACKUP_UPLOAD_METHOD" in
     fi
     command -v rclone >/dev/null 2>&1 || { echo "ERROR: rclone not installed" >&2; exit 1; }
     rclone copyto "$TMP_ENCRYPTED" "${RCLONE_REMOTE}/${ARCHIVE_NAME}"
-    mapfile -t OLD_REMOTE < <(
+    while IFS= read -r old_item; do
+      [[ -n "$old_item" ]] || continue
+      rclone deletefile "${RCLONE_REMOTE}/${old_item}" >/dev/null 2>&1 || true
+    done < <(
       rclone lsf --files-only "$RCLONE_REMOTE" | grep "^${BACKUP_PREFIX}-.*\.db\.gz\.age$" | sort -r | tail -n +$((BACKUP_KEEP_COUNT + 1)) || true
     )
-    for old_item in "${OLD_REMOTE[@]}"; do
-      rclone deletefile "${RCLONE_REMOTE}/${old_item}" >/dev/null 2>&1 || true
-    done
     ;;
 
   *)

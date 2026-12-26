@@ -36,7 +36,11 @@ def reindex_embeddings(
     model_name = model_name.strip()
 
     allow_ext_dark = bool(service.config.allow_external_dark_derivation)
-    sens_clause = "" if allow_ext_dark else "AND p.sensitivity = 'light'"
+    sens_clause = (
+        ""
+        if allow_ext_dark
+        else "AND p.sensitivity = 'light' AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity != 'dark')"
+    )
 
     with service.db.read_conn() as conn:
         rows = conn.execute(
@@ -80,7 +84,11 @@ def reindex_embeddings(
     batch_count = 0
     vector_dim: int | None = None
 
-    active_sens_clause = "" if allow_ext_dark else "AND sensitivity = 'light'"
+    active_sens_clause = (
+        ""
+        if allow_ext_dark
+        else "AND p.sensitivity = 'light' AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity != 'dark')"
+    )
 
     for start in range(0, total_parts, batch_size):
         batch = parts_to_index[start : start + batch_size]
@@ -100,7 +108,17 @@ def reindex_embeddings(
             still_active = {
                 row["id"]
                 for row in conn.execute(
-                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND deleted_at IS NULL {active_sens_clause}",
+                    f"""
+                    SELECT p.id
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.id IN ({placeholders})
+                      AND p.deleted_at IS NULL
+                      AND e.deleted_at IS NULL
+                      AND d.deleted_at IS NULL
+                      {active_sens_clause}
+                    """,
                     batch_ids,
                 ).fetchall()
             }
@@ -144,7 +162,17 @@ def reindex_embeddings(
             still_active = {
                 row["id"]
                 for row in conn.execute(
-                    f"SELECT id FROM parts WHERE id IN ({placeholders}) AND deleted_at IS NULL {active_sens_clause}",
+                    f"""
+                    SELECT p.id
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    JOIN documents d ON d.id = p.doc_id
+                    WHERE p.id IN ({placeholders})
+                      AND p.deleted_at IS NULL
+                      AND e.deleted_at IS NULL
+                      AND d.deleted_at IS NULL
+                      {active_sens_clause}
+                    """,
                     cue_part_ids,
                 ).fetchall()
             }

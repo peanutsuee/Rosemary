@@ -24,6 +24,7 @@ from rosemary.backup import verify_sqlite_integrity
 from rosemary.cli import main as cli_main
 from rosemary.config import RosemaryConfig
 from rosemary.exporter import export_markdown
+import rosemary.http_app as http_app_mod
 from rosemary.http_app import create_app
 from rosemary.mcp_server import MCP_TOOL_NAMES, create_mcp_server
 from rosemary.migrate_ob import run_ob_migration
@@ -203,6 +204,7 @@ def test_gitattributes_and_backup_sh_lf_hardening() -> None:
 @pytest.mark.asyncio
 async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Full 40-day lifecycle via HTTP + MCP, worker + seal, wake views, and non-retroactive TZ switch."""
     auth_token = "e2e-scenario1-main-token-abcdef123456"
@@ -235,6 +237,13 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
     # Anchor "today" as Wednesday 2026-12-16 -> 40 days cover 2026-11-07 .. 2026-12-16
     today = date(2026, 12, 16)
     now_shanghai = "2026-12-16T10:00:00+08:00"
+    orig_resolve_now = service._resolve_now
+    monkeypatch.setattr(
+        service,
+        "_resolve_now",
+        lambda now=None: orig_resolve_now(now_shanghai if now in (None, "") else now),
+    )
+    monkeypatch.setattr(http_app_mod, "now_iso", lambda *_a, **_kw: now_shanghai)
     windows = compute_wake_windows(today)
     # W_cut = 2026-12-07 (Mon); weeks = W47 (11-16..11-22), W48 (11-23..11-29), W49 (11-30..12-06)
     assert windows.w_cut == date(2026, 12, 7)
@@ -613,14 +622,14 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         r_wake_light = client.post(
             "/api/v1/wake",
             headers=auth_headers,
-            json={"mode": "day", "now": now_shanghai},
+            json={"mode": "day"},
         )
         assert r_wake_light.status_code == 200
         wake_light = r_wake_light.json()
         wake_light_mcp = await _call_mcp_json(
             mcp,
             "wake",
-            {"mode": "day", "now": now_shanghai},
+            {"mode": "day"},
         )
         assert list(wake_light_mcp.keys()) == ["mode", "rendered_text", "truncated"]
         assert wake_light["rendered_text"] == wake_light_mcp["rendered_text"]
@@ -693,7 +702,7 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         wake_dark = client.post(
             "/api/v1/wake",
             headers=auth_headers,
-            json={"mode": "night", "now": now_shanghai},
+            json={"mode": "night"},
         ).json()
         rendered_dark = wake_dark["rendered_text"]
         assert "DARK_BOOT_SECRET_ALPHA" in rendered_dark
@@ -708,7 +717,7 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         wake_code = client.post(
             "/api/v1/wake",
             headers=auth_headers,
-            json={"mode": "code", "now": now_shanghai},
+            json={"mode": "code"},
         ).json()
         assert wake_code["week_summaries"] == []
         assert wake_code["coarse_day_summaries"] == []
@@ -784,6 +793,7 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
 
 def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_ratchet(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify immediate zero-window seal across wake/recall/recall-hook/leaf/export & one-way ratchet."""
     auth_token = "e2e-scenario2-main-token-1234567890"
@@ -793,6 +803,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         day_cutoff="00:00",
         auth_tokens=[auth_token],
         backup_monitor_enabled=False,
+        wake_include_conflicts=True,
     )
     llm = RuleBasedLLMProvider()
     embedder = _DeterministicEmbedProvider("e2e-embed-s2")
@@ -810,6 +821,13 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
     #   2026-12-10 is in coarse_days (AND > 3 days before 12-16 -> eligible for /recall-hook!)
     #   2026-12-14 is in fine_days (mixed day: one entry sealed dark, one remains light)
     now_str = "2026-12-16T12:00:00+08:00"
+    orig_resolve_now = service._resolve_now
+    monkeypatch.setattr(
+        service,
+        "_resolve_now",
+        lambda now=None: orig_resolve_now(now_str if now in (None, "") else now),
+    )
+    monkeypatch.setattr(http_app_mod, "now_iso", lambda *_a, **_kw: now_str)
 
     token_solo_day = "SEAL_SOLO_OMEGA_9911"
     token_week_day = "SEAL_WEEK_ALPHA_7722"
@@ -959,7 +977,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         pre_wake = client.post(
             "/api/v1/wake",
             headers=headers,
-            json={"mode": "day", "now": now_str, "lazy_seal": False},
+            json={"mode": "day", "lazy_seal": False},
         ).json()
         assert token_solo_day in pre_wake["rendered_text"]
         assert token_week_day in pre_wake["rendered_text"]
@@ -969,7 +987,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         pre_hook = client.post(
             "/recall-hook",
             headers=headers,
-            json={"query": token_solo_day, "mode": "light", "now": now_str},
+            json={"query": token_solo_day, "mode": "light"},
         ).json()
         assert pre_hook["total"] == 1
 
@@ -982,7 +1000,6 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                     "action": "set_sensitivity",
                     "entry_id": target_eid,
                     "sensitivity": "dark",
-                    "now": now_str,
                 },
             )
             assert r_seal.status_code == 200, r_seal.text
@@ -992,7 +1009,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
             post_wake_light = client.post(
                 "/api/v1/wake",
                 headers=headers,
-                json={"mode": "day", "now": now_str, "lazy_seal": lazy_flag},
+                json={"mode": "day", "lazy_seal": lazy_flag},
             ).json()
             rendered = post_wake_light["rendered_text"]
             for secret in (token_solo_day, token_week_day, token_mixed_seal):
@@ -1027,7 +1044,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         hook_light = client.post(
             "/recall-hook",
             headers=headers,
-            json={"query": token_solo_day, "mode": "light", "now": now_str},
+            json={"query": token_solo_day, "mode": "light"},
         ).json()
         assert hook_light["total"] == 0
         assert hook_light["context_text"] == ""
@@ -1035,7 +1052,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
         hook_dark = client.post(
             "/recall-hook",
             headers=headers,
-            json={"query": token_solo_day, "mode": "dark", "now": now_str},
+            json={"query": token_solo_day, "mode": "dark"},
         ).json()
         assert hook_dark["total"] == 1
         assert token_solo_day in hook_dark["context_text"]
@@ -1124,7 +1141,6 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                 "confirm_declassify": True,
                 "reason": "human confirmed declassification",
                 "include_dark": True,
-                "now": now_str,
             },
         )
         assert r_decl_stage1.status_code == 200
@@ -1140,7 +1156,6 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
                 "reason": "human confirmed declassification",
                 "confirm_token": r_decl_stage1.json()["confirm_token"],
                 "include_dark": True,
-                "now": now_str,
             },
         )
         assert r_decl_ok.status_code == 200
@@ -1160,6 +1175,7 @@ def test_scenario2_zero_window_light_to_dark_across_all_surfaces_and_one_way_rat
 async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise offline LLM failure, stale-write discard, strict patch_entry, 30d trash, and CLI purge."""
     db_path = tmp_path / "scenario3.db"
@@ -1185,6 +1201,14 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
 
     t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=get_zoneinfo("Asia/Shanghai"))
     t0_str = t0.isoformat(timespec="seconds")
+    current_now = [t0_str]
+    orig_resolve_now = service._resolve_now
+    monkeypatch.setattr(
+        service,
+        "_resolve_now",
+        lambda now=None: orig_resolve_now(current_now[0] if now in (None, "") else now),
+    )
+    monkeypatch.setattr(http_app_mod, "now_iso", lambda *_a, **_kw: current_now[0])
 
     # 1. Offline degradation: ink via MCP -> immediately searchable via raw_fallback FTS
     light_off = await _call_mcp_json(
@@ -1252,13 +1276,13 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         assert int(d_row["derivation_attempts"]) == 3
 
     # wake(day) survives failing LLM AND reports ONLY 1 light failure (zero dark failure leak!)
-    wake_light_off = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": t0_str})
+    wake_light_off = await _call_mcp_json(mcp, "wake", {"mode": "day"})
     assert list(wake_light_off.keys()) == ["mode", "rendered_text", "truncated"]
     assert "派生失败 1 条" in wake_light_off["rendered_text"]
     assert "OFFLINE_DARK_FAILURE_SECRET" not in wake_light_off["rendered_text"]
     assert service.wake(mode="day", now=t0_str, lazy_seal=False)["alerts"]["derivation_failed_count"] == 1
 
-    wake_dark_off = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": t0_str})
+    wake_dark_off = await _call_mcp_json(mcp, "wake", {"mode": "night"})
     assert "派生失败 2 条" in wake_dark_off["rendered_text"]
     assert service.wake(mode="night", now=t0_str, lazy_seal=False)["alerts"]["derivation_failed_count"] == 2
 
@@ -1444,10 +1468,11 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
 
     # Soft-delete both light & dark entries
     del_now = "2026-12-16T11:00:00+08:00"
+    current_now[0] = del_now
     del_light = await _call_mcp_json(
         mcp,
         "mend",
-        {"action": "soft_delete", "entry_id": t_light["entry_id"], "reason": "test trash", "now": del_now},
+        {"action": "soft_delete", "entry_id": t_light["entry_id"], "reason": "test trash"},
     )
     await _call_mcp_json(
         mcp,
@@ -1457,20 +1482,19 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
             "entry_id": t_dark["entry_id"],
             "reason": "test dark trash",
             "include_dark": True,
-            "now": del_now,
         },
     )
     assert del_light["purge_after"].startswith("2027-01-15")  # +30d
 
     # wake(day) trash alert counts ONLY light (1), never dark (2)
-    wake_trash_light = await _call_mcp_json(mcp, "wake", {"mode": "day", "now": del_now})
+    wake_trash_light = await _call_mcp_json(mcp, "wake", {"mode": "day"})
     assert list(wake_trash_light.keys()) == ["mode", "rendered_text", "truncated"]
     assert "回收站现有 1 条，最早 30 天后清理" in wake_trash_light["rendered_text"]
     wake_trash_light_full = service.wake(mode="day", now=del_now, lazy_seal=False)
     assert wake_trash_light_full["alerts"]["trash"]["count"] == 1
     assert wake_trash_light_full["alerts"]["trash"]["earliest_days_remaining"] == 30
 
-    wake_trash_dark = await _call_mcp_json(mcp, "wake", {"mode": "night", "now": del_now})
+    wake_trash_dark = await _call_mcp_json(mcp, "wake", {"mode": "night"})
     assert "回收站现有 2 条" in wake_trash_dark["rendered_text"]
     assert service.wake(mode="night", now=del_now, lazy_seal=False)["alerts"]["trash"]["count"] == 2
 
@@ -1479,10 +1503,11 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
 
     # Restore light entry -> searchable again AND embeddings untouched (zero recompute!)
     embed_calls_before_restore = len(embedder.calls)
+    current_now[0] = "2026-12-16T11:05:00+08:00"
     await _call_mcp_json(
         mcp,
         "mend",
-        {"action": "restore", "entry_id": t_light["entry_id"], "now": "2026-12-16T11:05:00+08:00"},
+        {"action": "restore", "entry_id": t_light["entry_id"]},
     )
     assert len(embedder.calls) == embed_calls_before_restore
     assert (await _call_mcp_json(mcp, "recall", {"query": "松针茶"}))["total"] == 1
@@ -1501,8 +1526,8 @@ async def test_scenario3_offline_stale_write_patch_trash_and_purge_boundary(
         emb_after_snapshot = [(r["part_id"], r["model_name"], int(r["dim"]), bytes(r["vector"])) for r in emb_after]
         assert emb_after_snapshot == emb_snapshot
 
-    # MCP mend(action="purge") MUST be rejected!
-    with pytest.raises(ToolError, match="purge_not_allowed"):
+    # MCP mend(action="purge") MUST be rejected (Pydantic Literal rejects 'purge')!
+    with pytest.raises(ToolError, match=r"purge_not_allowed|literal_error|validation error"):
         await mcp.call_tool("mend", {"action": "purge", "entry_id": t_light["entry_id"]})
 
     # HTTP REST /api/v1/mend(action="purge") MUST also be rejected with 403!

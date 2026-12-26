@@ -412,11 +412,13 @@ class DerivationWorker:
         entry_allow_resurface = bool(entry["allow_resurface"])
 
         allow_ext_dark = bool(self.service.config.allow_external_dark_derivation)
+        doc_is_dark = doc["fixed_sensitivity"] == "dark"
 
         # Compute derived parts OUTSIDE the SQLite write lock.
         derived_specs: list[dict[str, Any]] = []
         for seg in segments:
             sensitivity = seg["sensitivity"]
+            is_dark_effective = sensitivity == "dark" or doc_is_dark
             is_verbatim = bool(seg.get("verbatim", False))
             is_playful = bool(seg.get("playful", False))
             keep_longer = bool(seg.get("keep_longer", False))
@@ -444,7 +446,7 @@ class DerivationWorker:
                 )
             else:
                 structured_pieces: list[dict[str, Any]] = []
-                if sensitivity == "dark" and not allow_ext_dark:
+                if is_dark_effective and not allow_ext_dark:
                     cleaned_pieces = rule_split_segment(raw_content, context_hint=context_hint) or [raw_content.strip()]
                     structured_pieces = [{"content": piece, "cues": []} for piece in cleaned_pieces]
                     source = "rule_split"
@@ -510,7 +512,7 @@ class DerivationWorker:
             eligible_indices = [
                 idx
                 for idx, spec in enumerate(derived_specs)
-                if allow_ext_dark or spec["sensitivity"] == "light"
+                if allow_ext_dark or (spec["sensitivity"] == "light" and not doc_is_dark)
             ]
             if eligible_indices:
                 embed_model_name = self.embed_provider.model_name.strip()
@@ -552,7 +554,36 @@ class DerivationWorker:
                     "actual_version": int(current["version"]) if current is not None else None,
                 }
 
+            current_doc = conn.execute(
+                "SELECT deleted_at, fixed_sensitivity FROM documents WHERE id = ?",
+                (entry["doc_id"],),
+            ).fetchone()
+            if current_doc is None or current_doc["deleted_at"] is not None:
+                return {
+                    "action": "stale_discarded",
+                    "reason": "doc_deleted_during_compute",
+                    "entry_id": entry_id,
+                    "expected_version": expected_version,
+                }
+            if not allow_ext_dark and current_doc["fixed_sensitivity"] == "dark":
+                vectors_by_index.clear()
+                cue_vectors_by_key.clear()
+
             by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, entry_id)
+
+            resurface_by_seg_content: dict[tuple[str, str], int] = {}
+            for prev_row in conn.execute(
+                """
+                SELECT seg_id, content, allow_resurface
+                FROM parts
+                WHERE entry_id = ?
+                ORDER BY part_index ASC, id ASC
+                """,
+                (entry_id,),
+            ).fetchall():
+                resurface_by_seg_content[(str(prev_row["seg_id"]), str(prev_row["content"]).strip())] = int(
+                    prev_row["allow_resurface"]
+                )
 
             old_part_ids = [
                 r["id"]
@@ -586,6 +617,10 @@ class DerivationWorker:
                     by_seg_content=by_seg_content,
                     uniform_by_seg=uniform_by_seg,
                 )
+                part_allow_resurface = resurface_by_seg_content.get(
+                    (str(spec["seg_id"]), str(spec["content"]).strip()),
+                    spec["allow_resurface"],
+                )
                 cues = spec["cues"]
                 cues_json = json.dumps(cues, ensure_ascii=False) if cues else None
                 conn.execute(
@@ -611,7 +646,7 @@ class DerivationWorker:
                         spec["is_verbatim"],
                         spec["is_playful"],
                         spec["keep_longer"],
-                        spec["allow_resurface"],
+                        part_allow_resurface,
                         cues_json,
                         sup_at,
                         sup_by,

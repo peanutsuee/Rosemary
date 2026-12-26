@@ -36,7 +36,7 @@ from rosemary.errors import RosemaryError
 from rosemary.mcp_server import create_mcp_server, create_mcp_streamable_http_app
 from rosemary.service import RosemaryService
 from rosemary.summaries import seal_overdue_summaries
-from rosemary.time_utils import compute_diary_date
+from rosemary.time_utils import compute_diary_date, now_iso
 from rosemary.worker import DerivationWorker
 
 RECALL_HOOK_NOTICE = (
@@ -48,6 +48,7 @@ RECALL_HOOK_MAX_LIMIT = 3
 RECALL_HOOK_BROAD_CANDIDATE_LIMIT = 12
 RECALL_HOOK_DEFAULT_MAX_CHARS = 120
 _SHORT_QUERY_REWRITE_MAX_CHARS = 25
+_SHORT_QUERY_REWRITE_MAX_LENGTH = 40
 _SHORT_QUERY_REWRITE_TIMEOUT_SECONDS = 4.0
 _COREF_MARKERS: tuple[str, ...] = (
     "那个",
@@ -97,7 +98,6 @@ class RecallHookRequest(BaseModel):
     exclude_recent_days: int = Field(default=3, ge=0)
     exclude_entry_ids: list[str] = Field(default_factory=list)
     use_gate: bool | None = None
-    now: str | None = None
 
 
 class WakeRequest(BaseModel):
@@ -105,7 +105,6 @@ class WakeRequest(BaseModel):
     profile: str | None = None
     channel: str | None = None
     token_budget: int | None = None
-    now: str | None = None
     lazy_seal: bool = False
     flashback_seed: int | None = None
 
@@ -163,7 +162,6 @@ class RecallRequest(BaseModel):
     min_vector_similarity: float | None = None
     flashback_seed: int | None = None
     exclude_recent_days: int = 7
-    now: str | None = None
 
 
 class MendRequest(BaseModel):
@@ -186,7 +184,6 @@ class MendRequest(BaseModel):
     allow_resurface: bool | None = None
     status: Literal["active", "archived"] | None = None
     reason: str | None = None
-    now: str | None = None
 
 
 class BookmarkRequest(BaseModel):
@@ -205,7 +202,6 @@ class BookmarkRequest(BaseModel):
     window_id: str | None = None
     include_dark: bool = False
     include_closed: bool = False
-    now: str | None = None
     limit: int = 50
     offset: int = 0
 
@@ -219,6 +215,7 @@ class RemindRequest(BaseModel):
     due_at: str | None = None
     recurrence: Literal["daily", "weekly", "monthly", "yearly", "every_n_days"] | None = None
     recurrence_interval: int | None = None
+    lead_days: int | None = Field(default=None, ge=0)
     sensitivity: Literal["light", "dark"] | None = None
     source_entry_id: str | None = None
     snoozed_until: str | None = None
@@ -229,7 +226,6 @@ class RemindRequest(BaseModel):
     include_completed: bool = False
     include_deleted: bool = False
     only_due: bool = False
-    now: str | None = None
     limit: int = 50
     offset: int = 0
 
@@ -244,7 +240,6 @@ class PostcardRequest(BaseModel):
     source_entry_id: str | None = None
     include_dark: bool = False
     include_archived: bool = False
-    now: str | None = None
     limit: int = 50
     offset: int = 0
 
@@ -266,6 +261,8 @@ def _truncate_hook_content(text: str, max_chars: int) -> str:
 def _needs_short_query_completion(query: str) -> bool:
     cleaned = query.strip()
     if not cleaned:
+        return False
+    if len(cleaned) >= _SHORT_QUERY_REWRITE_MAX_LENGTH:
         return False
     if len(cleaned) <= _SHORT_QUERY_REWRITE_MAX_CHARS:
         return True
@@ -670,7 +667,7 @@ def create_app(
     def recall_hook(payload: RecallHookRequest) -> dict[str, Any]:
         t_start = time.perf_counter()
         effective_limit = min(payload.limit, RECALL_HOOK_MAX_LIMIT)
-        _, now_str = service._resolve_now(payload.now)
+        now_str = now_iso(config.user_tz)
         today_str = compute_diary_date(now_str, config.user_tz, config.day_cutoff)
         today_date = date.fromisoformat(today_str)
 
@@ -880,13 +877,16 @@ def create_app(
                     zero_reason = "gate_rejected"
         else:
             selected_hits = list(main_candidates[:effective_limit])
-            if date_supplement is not None:
+            if date_supplement is not None and effective_limit > 0:
                 already_covered_selected = any(
                     (h.get("diary_date") or str(h.get("occurred_start") or "")[:10]) == hint_date
                     for h in selected_hits
                 )
                 if not already_covered_selected:
-                    selected_hits.append(date_supplement)
+                    if len(selected_hits) >= effective_limit:
+                        selected_hits[-1] = date_supplement
+                    else:
+                        selected_hits.append(date_supplement)
 
         if not selected_hits and zero_reason is None:
             if payload.exclude_entry_ids:
@@ -983,7 +983,6 @@ def create_app(
             profile=payload.profile,
             channel=payload.channel,
             token_budget=payload.token_budget,
-            now=payload.now,
             lazy_seal=payload.lazy_seal,
             flashback_seed=payload.flashback_seed,
         )
@@ -1047,7 +1046,6 @@ def create_app(
             min_vector_similarity=payload.min_vector_similarity,
             flashback_seed=payload.flashback_seed,
             exclude_recent_days=payload.exclude_recent_days,
-            now=payload.now,
         )
 
     @app.post("/api/v1/mend", dependencies=[Depends(require_main_auth)])
@@ -1072,7 +1070,6 @@ def create_app(
             allow_resurface=payload.allow_resurface,
             status=payload.status,
             reason=payload.reason,
-            now=payload.now,
         )
 
     @app.post("/api/v1/bookmark", dependencies=[Depends(require_main_auth)])
@@ -1093,7 +1090,6 @@ def create_app(
             window_id=payload.window_id,
             include_dark=payload.include_dark,
             include_closed=payload.include_closed,
-            now=payload.now,
             limit=payload.limit,
             offset=payload.offset,
         )
@@ -1109,6 +1105,7 @@ def create_app(
             due_at=payload.due_at,
             recurrence=payload.recurrence,
             recurrence_interval=payload.recurrence_interval,
+            lead_days=payload.lead_days,
             sensitivity=payload.sensitivity,
             source_entry_id=payload.source_entry_id,
             snoozed_until=payload.snoozed_until,
@@ -1119,7 +1116,6 @@ def create_app(
             include_completed=payload.include_completed,
             include_deleted=payload.include_deleted,
             only_due=payload.only_due,
-            now=payload.now,
             limit=payload.limit,
             offset=payload.offset,
         )
@@ -1136,7 +1132,6 @@ def create_app(
             source_entry_id=payload.source_entry_id,
             include_dark=payload.include_dark,
             include_archived=payload.include_archived,
-            now=payload.now,
             limit=payload.limit,
             offset=payload.offset,
         )

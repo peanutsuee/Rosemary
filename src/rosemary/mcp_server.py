@@ -51,7 +51,6 @@ def create_mcp_server(
         profile: str | None = None,
         channel: str | None = None,
         token_budget: int | None = None,
-        now: str | None = None,
         flashback_seed: int | None = None,
     ) -> dict[str, Any]:
         try:
@@ -60,7 +59,6 @@ def create_mcp_server(
                 profile=profile,
                 channel=channel,
                 token_budget=token_budget,
-                now=now,
                 lazy_seal=False,
                 flashback_seed=flashback_seed,
             )
@@ -179,7 +177,6 @@ def create_mcp_server(
         limit: int = 8,
         flashback_seed: int | None = None,
         exclude_recent_days: int = 7,
-        now: str | None = None,
     ) -> dict[str, Any]:
         try:
             return service.recall(
@@ -196,7 +193,6 @@ def create_mcp_server(
                 limit=limit,
                 flashback_seed=flashback_seed,
                 exclude_recent_days=exclude_recent_days,
-                now=now,
             )
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc
@@ -213,7 +209,19 @@ def create_mcp_server(
         ),
     )
     def mend(
-        action: str,
+        action: Literal[
+            "patch_entry",
+            "edit_entry",
+            "undo_entry",
+            "set_sensitivity",
+            "set_resurface",
+            "soft_delete",
+            "restore",
+            "set_doc_status",
+            "supersede_part",
+            "dismiss_conflict",
+            "retry_derivation",
+        ],
         entry_id: str | None = None,
         doc_id: str | None = None,
         part_id: str | None = None,
@@ -225,14 +233,11 @@ def create_mcp_server(
         target_version: int | None = None,
         sensitivity: Literal["light", "dark"] | None = None,
         seg_ids: list[str] | None = None,
-        confirm_remove_dark: bool = False,
-        confirm_declassify: bool = False,
         confirm_token: str | None = None,
         include_dark: bool = False,
         allow_resurface: bool | None = None,
         status: Literal["active", "archived"] | None = None,
         reason: str | None = None,
-        now: str | None = None,
     ) -> dict[str, Any]:
         if action == "purge":
             raise ToolError(
@@ -253,14 +258,11 @@ def create_mcp_server(
                 target_version=target_version,
                 sensitivity=sensitivity,
                 seg_ids=seg_ids,
-                confirm_remove_dark=confirm_remove_dark,
-                confirm_declassify=confirm_declassify,
                 confirm_token=confirm_token,
                 include_dark=include_dark,
                 allow_resurface=allow_resurface,
                 status=status,
                 reason=reason,
-                now=now,
             )
         except RosemaryError as exc:
             raise ToolError(f"[{exc.code}] {exc.message}") from exc
@@ -290,7 +292,6 @@ def create_mcp_server(
         window_id: str | None = None,
         include_dark: bool = False,
         include_closed: bool = False,
-        now: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -311,7 +312,6 @@ def create_mcp_server(
                 window_id=window_id,
                 include_dark=include_dark,
                 include_closed=include_closed,
-                now=now,
                 limit=limit,
                 offset=offset,
             )
@@ -336,6 +336,7 @@ def create_mcp_server(
         due_at: str | None = None,
         recurrence: Literal["daily", "weekly", "monthly", "yearly", "every_n_days"] | None = None,
         recurrence_interval: int | None = None,
+        lead_days: int | None = None,
         sensitivity: Literal["light", "dark"] | None = None,
         source_entry_id: str | None = None,
         snoozed_until: str | None = None,
@@ -346,7 +347,6 @@ def create_mcp_server(
         include_completed: bool = False,
         include_deleted: bool = False,
         only_due: bool = False,
-        now: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -360,6 +360,7 @@ def create_mcp_server(
                 due_at=due_at,
                 recurrence=recurrence,
                 recurrence_interval=recurrence_interval,
+                lead_days=lead_days,
                 sensitivity=sensitivity,
                 source_entry_id=source_entry_id,
                 snoozed_until=snoozed_until,
@@ -370,7 +371,6 @@ def create_mcp_server(
                 include_completed=include_completed,
                 include_deleted=include_deleted,
                 only_due=only_due,
-                now=now,
                 limit=limit,
                 offset=offset,
             )
@@ -395,7 +395,6 @@ def create_mcp_server(
         source_entry_id: str | None = None,
         include_dark: bool = False,
         include_archived: bool = False,
-        now: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -410,7 +409,6 @@ def create_mcp_server(
                 source_entry_id=source_entry_id,
                 include_dark=include_dark,
                 include_archived=include_archived,
-                now=now,
                 limit=limit,
                 offset=offset,
             )

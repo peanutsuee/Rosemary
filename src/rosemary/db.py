@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rosemary.time_utils import DEFAULT_TZ, now_iso
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. documents
@@ -202,6 +202,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         anchor_due_at             TEXT,
         recurrence                TEXT CHECK (recurrence IN ('daily', 'weekly', 'monthly', 'yearly', 'every_n_days')),
         recurrence_interval       INTEGER,
+        lead_days                 INTEGER NOT NULL DEFAULT 0 CHECK (lead_days >= 0),
         sensitivity               TEXT NOT NULL DEFAULT 'light' CHECK (sensitivity IN ('light', 'dark')),
         source_entry_id           TEXT REFERENCES entries(id),
         completed_at              TEXT,
@@ -635,6 +636,19 @@ class Database:
             """
         )
 
+    @staticmethod
+    def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+        """Smoothly migrate schema v4 -> v5 with zero data loss.
+
+        Adds `lead_days` to `reminders` for advance wake surfacing.
+        """
+        rem_cols = {row["name"] for row in conn.execute("PRAGMA table_info(reminders)").fetchall()}
+        if "lead_days" not in rem_cols:
+            conn.execute(
+                "ALTER TABLE reminders ADD COLUMN lead_days INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (lead_days >= 0)"
+            )
+
     def init_db(self) -> None:
         """Idempotently enable WAL once, probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
         if not self._is_memory:
@@ -677,6 +691,11 @@ class Database:
                 self._migrate_to_v4(conn)
                 conn.execute("PRAGMA user_version = 4")
                 current_version = 4
+
+            if current_version < 5:
+                self._migrate_to_v5(conn)
+                conn.execute("PRAGMA user_version = 5")
+                current_version = 5
 
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)

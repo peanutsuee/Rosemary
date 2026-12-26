@@ -192,6 +192,7 @@ def _make_service(
     embed_provider: Any = None,
     backup_monitor_enabled: bool = False,
     backup_alert_hours: int = 48,
+    wake_include_conflicts: bool = False,
     isolated_tokenizer: bool = False,
 ) -> RosemaryService:
     cfg = RosemaryConfig(
@@ -200,6 +201,7 @@ def _make_service(
         day_cutoff="00:00",
         backup_monitor_enabled=backup_monitor_enabled,
         backup_alert_hours=backup_alert_hours,
+        wake_include_conflicts=wake_include_conflicts,
     )
     return RosemaryService(
         cfg,
@@ -585,7 +587,13 @@ def test_zero_window_wake_day_after_light_to_dark(tmp_path: Path) -> None:
 
 def test_wake_prompt_cache_static_layout_and_light_alert_isolation(tmp_path: Path) -> None:
     llm = RuleBasedLLMProvider()
-    svc = _make_service(tmp_path, llm_provider=llm, backup_monitor_enabled=True, backup_alert_hours=48)
+    svc = _make_service(
+        tmp_path,
+        llm_provider=llm,
+        backup_monitor_enabled=True,
+        backup_alert_hours=48,
+        wake_include_conflicts=True,
+    )
 
     # Seed boot docs
     svc.ink("boot", [{"content": "用户昵称：婷", "sensitivity": "light"}], target_id="boot:profile")
