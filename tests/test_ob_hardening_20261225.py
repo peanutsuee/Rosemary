@@ -588,12 +588,12 @@ def test_a5_v3_to_v4_migration_zero_data_loss_and_anchor_backfill(tmp_path: Path
         )
         conn.execute("PRAGMA user_version = 3")
 
-    # Re-run init_db() -> real v3 -> v4 -> v5 migration
+    # Re-run init_db() -> real v3 -> v4 -> v5 -> v6 migration
     db2 = Database(db_path, user_tz="Asia/Shanghai")
     db2.init_db()
     with db2.read_conn() as conn:
         ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        assert ver == CURRENT_SCHEMA_VERSION == 5
+        assert ver == CURRENT_SCHEMA_VERSION == 6
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
         assert {"anchor_due_at", "last_complete_key", "last_complete_result_json"} <= cols
         idx_names = {r["name"] for r in conn.execute("PRAGMA index_list(reminders)").fetchall()}

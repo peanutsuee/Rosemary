@@ -16,8 +16,10 @@ import uuid
 from collections import deque
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from rosemary import dashboard_service as _dash
 from rosemary.config import RosemaryConfig
 from rosemary.conflicts import resolve_preserved_supersession, snapshot_part_supersessions
 from rosemary.db import Database
@@ -4848,6 +4850,7 @@ class RosemaryService:
         conn.execute("UPDATE reminders SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
         conn.execute("UPDATE postcards SET source_entry_id = NULL WHERE source_entry_id = ?", (entry_id,))
 
+        conn.execute("DELETE FROM topic_entry_links WHERE entry_id = ?", (entry_id,))
         conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
         conn.execute("DELETE FROM entry_revisions WHERE entry_id = ?", (entry_id,))
         conn.execute("DELETE FROM jobs WHERE dedup_key = ?", (f"derive_entry:{entry_id}",))
@@ -4885,6 +4888,63 @@ class RosemaryService:
         _, now_str = self._resolve_now(now)
         with self.db.write_tx() as conn:
             return self._purge_entry_in_tx(conn, entry_id, now_str=now_str)
+
+    def purge_doc(
+        self,
+        doc_id: str,
+        *,
+        now: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Irreversible physical purge of a document, all its entries, links, and derived traces."""
+        _, now_str = self._resolve_now(now)
+        with self.db.write_tx() as conn:
+            doc = self._find_doc(conn, doc_id)
+            if doc is None:
+                raise NotFoundError(f"Document not found: {doc_id}", code="doc_not_found")
+            target_doc_id = str(doc["id"])
+            entry_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM entries WHERE doc_id = ? ORDER BY seq ASC, id ASC",
+                    (target_doc_id,),
+                ).fetchall()
+            ]
+            for eid in entry_ids:
+                self._purge_entry_in_tx(conn, eid, now_str=now_str)
+
+            conn.execute("DELETE FROM topic_entry_links WHERE topic_doc_id = ?", (target_doc_id,))
+            conn.execute(
+                """
+                DELETE FROM sensitivity_links
+                WHERE (source_type IN ('doc', 'document') AND source_id = ?)
+                   OR (target_type IN ('doc', 'document') AND target_id = ?)
+                """,
+                (target_doc_id, target_doc_id),
+            )
+            conn.execute("DELETE FROM documents WHERE id = ?", (target_doc_id,))
+
+            if doc["doc_type"] == "diary" and doc["diary_date"]:
+                self._reconcile_summary_zero_window(
+                    conn,
+                    diary_date=str(doc["diary_date"]),
+                    track="light",
+                    now_str=now_str,
+                    only_if_exists=True,
+                )
+                self._reconcile_summary_zero_window(
+                    conn,
+                    diary_date=str(doc["diary_date"]),
+                    track="full",
+                    now_str=now_str,
+                    only_if_exists=True,
+                )
+
+        return {
+            "purged": True,
+            "doc_id": target_doc_id,
+            "doc_slug": str(doc["slug"]),
+            "purged_entries": len(entry_ids),
+        }
 
     def purge_expired_trash(
         self,
@@ -4927,6 +4987,7 @@ class RosemaryService:
                         (drow["id"],),
                     ).fetchone()["cnt"]
                     if int(remaining) == 0:
+                        conn.execute("DELETE FROM topic_entry_links WHERE topic_doc_id = ?", (drow["id"],))
                         conn.execute("DELETE FROM documents WHERE id = ?", (drow["id"],))
                         purged_doc_ids.append(drow["id"])
 
@@ -8452,3 +8513,439 @@ class RosemaryService:
             "already_archived": False,
             "postcard": serialized,
         }
+
+    # ------------------------------------------------------------------
+    # Web Dashboard Service Facade (delegates to rosemary.dashboard_service)
+    # ------------------------------------------------------------------
+
+    def dashboard_meta(self, *, include_dark: bool = False) -> dict[str, Any]:
+        return _dash.dashboard_meta(self, include_dark=include_dark)
+
+    def dashboard_calendar(
+        self,
+        *,
+        year: int,
+        month: int,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_calendar(
+            self,
+            year=year,
+            month=month,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_chronicle(
+        self,
+        *,
+        days: int = 180,
+        limit: int = 20,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_chronicle(
+            self,
+            days=days,
+            limit=limit,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_day(
+        self,
+        *,
+        diary_date: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_day(
+            self,
+            diary_date=diary_date,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_add_link(
+        self,
+        *,
+        topic_doc_id: str,
+        entry_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_add_link(
+            self,
+            topic_doc_id=topic_doc_id,
+            entry_id=entry_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_remove_link(
+        self,
+        *,
+        topic_doc_id: str,
+        entry_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_remove_link(
+            self,
+            topic_doc_id=topic_doc_id,
+            entry_id=entry_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_patch_part(
+        self,
+        *,
+        part_id: str,
+        cues: Any = _dash.UNSET,
+        keep_longer: Any = _dash.UNSET,
+        allow_resurface: Any = _dash.UNSET,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_patch_part(
+            self,
+            part_id=part_id,
+            cues=cues,
+            keep_longer=keep_longer,
+            allow_resurface=allow_resurface,
+            include_dark=include_dark,
+        )
+
+    def dashboard_manual_slice(
+        self,
+        *,
+        entry_id: str,
+        slices: list[str],
+        sensitivity: str | None = None,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_manual_slice(
+            self,
+            entry_id=entry_id,
+            slices=slices,
+            sensitivity=sensitivity,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            expected_version=expected_version,
+        )
+
+    def dashboard_reslice_entry(
+        self,
+        *,
+        entry_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_reslice_entry(
+            self,
+            entry_id=entry_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_list_buckets(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        include_archived: bool = False,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_list_buckets(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            include_archived=include_archived,
+            category=category,
+        )
+
+    def dashboard_get_bucket(
+        self,
+        *,
+        doc_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_get_bucket(
+            self,
+            doc_id=doc_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_patch_doc(
+        self,
+        *,
+        doc_id: str,
+        title: Any = _dash.UNSET,
+        category: Any = _dash.UNSET,
+        summary_hint: Any = _dash.UNSET,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_patch_doc(
+            self,
+            doc_id=doc_id,
+            title=title,
+            category=category,
+            summary_hint=summary_hint,
+            include_dark=include_dark,
+        )
+
+    def dashboard_list_people(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_list_people(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_create_person(
+        self,
+        *,
+        name: str,
+        relation: str = "",
+        circle: str | None = None,
+        note: str = "",
+        triggers: list[str] | None = None,
+        sensitivity: str = "light",
+        peers: list[dict[str, Any]] | None = None,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_create_person(
+            self,
+            name=name,
+            relation=relation,
+            circle=circle,
+            note=note,
+            triggers=triggers,
+            sensitivity=sensitivity,
+            peers=peers,
+            include_dark=include_dark,
+        )
+
+    def dashboard_update_person(
+        self,
+        *,
+        person_id: str,
+        name: Any = _dash.UNSET,
+        relation: Any = _dash.UNSET,
+        circle: Any = _dash.UNSET,
+        note: Any = _dash.UNSET,
+        triggers: Any = _dash.UNSET,
+        peers: Any = _dash.UNSET,
+        x: Any = _dash.UNSET,
+        y: Any = _dash.UNSET,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_update_person(
+            self,
+            person_id=person_id,
+            name=name,
+            relation=relation,
+            circle=circle,
+            note=note,
+            triggers=triggers,
+            peers=peers,
+            x=x,
+            y=y,
+            include_dark=include_dark,
+        )
+
+    def dashboard_delete_person(
+        self,
+        *,
+        person_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_delete_person(
+            self,
+            person_id=person_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_person_mentions(
+        self,
+        *,
+        person_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_person_mentions(
+            self,
+            person_id=person_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            limit=limit,
+        )
+
+    def dashboard_list_boot(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        include_people: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_list_boot(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            include_people=include_people,
+        )
+
+    def dashboard_delete_boot(
+        self,
+        *,
+        doc_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_delete_boot(
+            self,
+            doc_id=doc_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_entry_revisions(
+        self,
+        *,
+        entry_id: str,
+        include_dark: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_entry_revisions(
+            self,
+            entry_id=entry_id,
+            include_dark=include_dark,
+            limit=limit,
+        )
+
+    def dashboard_recall_logs(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_zero: bool = True,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_recall_logs(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            date_from=date_from,
+            date_to=date_to,
+            include_zero=include_zero,
+            limit=limit,
+            offset=offset,
+        )
+
+    def dashboard_search(
+        self,
+        *,
+        q: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_search(
+            self,
+            q=q,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            limit=limit,
+        )
+
+    def dashboard_list_trash(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_list_trash(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    def dashboard_purge_trash_item(
+        self,
+        *,
+        item_type: str,
+        item_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_purge_trash_item(
+            self,
+            item_type=item_type,
+            item_id=item_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_queue_status(
+        self,
+        *,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_queue_status(self, include_dark=include_dark)
+
+    def dashboard_retry_queue(
+        self,
+        *,
+        job_id: str | None = None,
+        entry_id: str | None = None,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_retry_queue(
+            self,
+            job_id=job_id,
+            entry_id=entry_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_export_markdown_zip(
+        self,
+        *,
+        include_dark: bool = False,
+        include_archived: bool = True,
+    ) -> bytes:
+        return _dash.dashboard_export_markdown_zip(
+            self,
+            include_dark=include_dark,
+            include_archived=include_archived,
+        )
+
+    def dashboard_ob_preview(
+        self,
+        source_path: str | Path,
+        *,
+        split_mode: str = "rule",
+    ) -> dict[str, Any]:
+        return _dash.dashboard_ob_preview(self, source_path, split_mode=split_mode)
+
+    def dashboard_ob_commit(
+        self,
+        source_path: str | Path,
+        *,
+        split_mode: str = "rule",
+        force_dark_ids: Iterable[str] | None = None,
+        force_light_ids: Iterable[str] | None = None,
+        skip_superseded: bool = False,
+        archive_topics: bool | None = None,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_ob_commit(
+            self,
+            source_path,
+            split_mode=split_mode,
+            force_dark_ids=force_dark_ids,
+            force_light_ids=force_light_ids,
+            skip_superseded=skip_superseded,
+            archive_topics=archive_topics,
+        )

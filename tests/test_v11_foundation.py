@@ -112,7 +112,7 @@ class _DeterministicEmbedder:
 
 
 def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 5
+    assert CURRENT_SCHEMA_VERSION == 6
     assert len(DEFAULT_BOOT_DOCS) == 4
 
     v2_path = tmp_path / "legacy_v2.db"
@@ -300,7 +300,7 @@ def test_schema_v2_to_v3_zero_loss_migration_and_constraints(tmp_path: Path) -> 
     db.init_db()
 
     with db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
         # Existing rows preserved with default allow_resurface=1 and cues_json=NULL
         e_row = conn.execute("SELECT id, allow_resurface FROM entries WHERE id = 'ent_v2_keep'").fetchone()

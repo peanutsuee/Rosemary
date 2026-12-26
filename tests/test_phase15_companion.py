@@ -1293,12 +1293,12 @@ def test_bookmark_logs_bidirectional_dark_inheritance_and_ratchet(tmp_path: Path
 
 
 def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) -> None:
-    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (5)
+    # A. Fresh DB sets PRAGMA user_version == CURRENT_SCHEMA_VERSION (6)
     fresh_db = Database(tmp_path / "fresh.db")
     fresh_db.init_db()
     with fresh_db.read_conn() as conn:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == CURRENT_SCHEMA_VERSION == 5
+        assert ver == CURRENT_SCHEMA_VERSION == 6
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         assert "logs_json" not in bm_cols
         assert "idempotency_key" in bm_cols
@@ -1406,7 +1406,7 @@ def test_schema_user_version_legacy_v0_migration_and_fts5_probe(tmp_path: Path) 
         tokenizer=ChineseTokenizer(isolated=True),
     )
     with migrated_svc.db.read_conn() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         bm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()}
         rem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()}
         pc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}

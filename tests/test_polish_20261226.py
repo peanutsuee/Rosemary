@@ -1260,7 +1260,7 @@ def test_p2_3_backup_sh_portable_lf_and_wal_shm_restore_warning() -> None:
 
 @pytest.mark.asyncio
 async def test_companion_remind_lead_days_migration_wake_mcp_and_rest(tmp_path: Path) -> None:
-    assert CURRENT_SCHEMA_VERSION == 5
+    assert CURRENT_SCHEMA_VERSION == 6
 
     # 1) Schema v4 -> v5 migration adds `lead_days` with default 0 and zero data loss
     v4_path = tmp_path / "legacy_v4.db"
@@ -1307,7 +1307,7 @@ async def test_companion_remind_lead_days_migration_wake_mcp_and_rest(tmp_path: 
         legacy_row = conn.execute(
             "SELECT title, lead_days FROM reminders WHERE id = 'rem_legacy_1'"
         ).fetchone()
-    assert uv == 5
+    assert uv == 6
     assert "lead_days" in cols
     assert legacy_row["title"] == "旧版提醒"
     assert int(legacy_row["lead_days"]) == 0
