@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -13,7 +16,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -31,8 +34,9 @@ from rosemary.auth import (
 )
 from rosemary.backup import HotBackupManager, iter_snapshot_and_cleanup, safe_unlink
 from rosemary.config import RosemaryConfig
+from rosemary.dashboard_service import UNSET as _DASH_UNSET
 from rosemary.date_hints import extract_explicit_past_date
-from rosemary.errors import RosemaryError
+from rosemary.errors import NotFoundError, RosemaryError, ValidationError
 from rosemary.mcp_server import create_mcp_server, create_mcp_streamable_http_app
 from rosemary.service import RosemaryService
 from rosemary.summaries import seal_overdue_summaries
@@ -80,6 +84,13 @@ _FORBIDDEN_BACKUP_QUERY_KEYS = frozenset(
     {"token", "access_token", "api_key", "apikey", "auth_token", "backup_token"}
 )
 _APP_LOGGER = logging.getLogger("rosemary.http")
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_STATIC_ASSETS_DIR = _STATIC_DIR / "assets"
+_OB_PREVIEW_MAX_BYTES = 100 * 1024 * 1024  # 100 MB
+_OB_PREVIEW_TTL_SECONDS = 1800.0  # 30 minutes
+_OB_ALLOWED_EXTENSIONS = frozenset(
+    {".tar", ".tgz", ".gz", ".json", ".jsonl", ".db", ".sqlite", ".sqlite3"}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +253,81 @@ class PostcardRequest(BaseModel):
     include_archived: bool = False
     limit: int = 50
     offset: int = 0
+
+
+class DashboardLinkRequest(BaseModel):
+    topic_doc_id: str
+    entry_id: str
+    include_dark: bool = False
+
+
+class DashboardPatchPartRequest(BaseModel):
+    cues: list[str] | None = None
+    keep_longer: bool | None = None
+    allow_resurface: bool | None = None
+    include_dark: bool = False
+
+
+class DashboardManualSliceRequest(BaseModel):
+    slices: list[str]
+    sensitivity: Literal["light", "dark"] | None = None
+    include_dark: bool = False
+    dark_only: bool = False
+    expected_version: int | None = None
+
+
+class DashboardResliceRequest(BaseModel):
+    include_dark: bool = False
+
+
+class DashboardPatchDocRequest(BaseModel):
+    title: str | None = None
+    category: str | None = None
+    summary_hint: str | None = None
+    include_dark: bool = False
+
+
+class DashboardCreatePersonRequest(BaseModel):
+    name: str
+    relation: str = ""
+    circle: str | None = None
+    note: str = ""
+    triggers: list[str] | None = None
+    sensitivity: Literal["light", "dark"] = "light"
+    peers: list[dict[str, Any]] | None = None
+    include_dark: bool = False
+
+
+class DashboardUpdatePersonRequest(BaseModel):
+    name: str | None = None
+    relation: str | None = None
+    circle: str | None = None
+    note: str | None = None
+    triggers: list[str] | None = None
+    peers: list[dict[str, Any]] | None = None
+    x: float | None = None
+    y: float | None = None
+    include_dark: bool = False
+
+
+class DashboardQueueRetryRequest(BaseModel):
+    job_id: str | None = None
+    entry_id: str | None = None
+    include_dark: bool = False
+
+
+class DashboardExportMarkdownRequest(BaseModel):
+    include_dark: bool = False
+    include_archived: bool = True
+
+
+class DashboardObCommitRequest(BaseModel):
+    preview_id: str
+    force_dark_ids: list[str] | None = None
+    force_light_ids: list[str] | None = None
+    split_mode: Literal["rule", "llm"] = "rule"
+    skip_superseded: bool = False
+    archive_topics: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +636,21 @@ def create_app(
         else float(config.embedded_worker_maintenance_interval)
     )
 
+    ob_previews_lock = threading.Lock()
+    ob_previews: dict[str, dict[str, Any]] = {}
+
+    def _prune_ob_previews(*, purge_all: bool = False) -> None:
+        now_mono = time.monotonic()
+        expired: list[tuple[str, dict[str, Any]]] = []
+        with ob_previews_lock:
+            for pid, rec in list(ob_previews.items()):
+                if purge_all or (now_mono - float(rec.get("created_at", 0.0))) > _OB_PREVIEW_TTL_SECONDS:
+                    expired.append((pid, ob_previews.pop(pid)))
+        for _, rec in expired:
+            tmpdir = rec.get("tmpdir")
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # P1-6: Clean any residual plaintext temporary snapshots left behind by crashes.
@@ -581,6 +682,7 @@ def create_app(
                 stop_event.set()
             if worker_thread is not None:
                 worker_thread.join(timeout=5.0)
+            _prune_ob_previews(purge_all=True)
 
     app = FastAPI(
         title="Rosemary Memory Server",
@@ -591,6 +693,8 @@ def create_app(
     app.state.mcp_server = mcp_server
     app.state.backup_manager = backup_manager
     app.state.backup_rate_limiter = backup_rate_limiter
+    app.state.ob_previews = ob_previews
+    app.state.ob_previews_lock = ob_previews_lock
     app.state.embedded_worker_stop_event = None
     app.state.embedded_worker_thread = None
 
@@ -621,12 +725,51 @@ def create_app(
             )
 
     # ------------------------------------------------------------------
-    # Health endpoint (public, zero sensitive info)
+    # Health & public static Dashboard hosting (no auth for static assets)
     # ------------------------------------------------------------------
 
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    def _serve_dashboard_html() -> FileResponse:
+        html_path = _STATIC_DIR / "dashboard.html"
+        if not html_path.is_file():
+            raise HTTPException(status_code=404, detail="Dashboard UI not found")
+        return FileResponse(
+            html_path,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/")
+    def root_dashboard() -> FileResponse:
+        return _serve_dashboard_html()
+
+    @app.get("/dashboard")
+    def dashboard_page() -> FileResponse:
+        return _serve_dashboard_html()
+
+    @app.get("/dashboard/assets/{filename}")
+    def dashboard_asset(filename: str) -> FileResponse:
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or "\x00" in filename
+            or Path(filename).name != filename
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+        assets_root = _STATIC_ASSETS_DIR.resolve()
+        candidate = (assets_root / filename).resolve()
+        try:
+            candidate.relative_to(assets_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Not Found") from exc
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(candidate)
 
     # ------------------------------------------------------------------
     # Read-only automatic memory surfacing endpoint: POST /recall-hook (v1.1 5-step pipeline)
@@ -1163,6 +1306,415 @@ def create_app(
             limit=limit,
             offset=offset,
         )
+
+    # ------------------------------------------------------------------
+    # Web Dashboard REST API under /api/v1/dashboard/* (auth required, service-only)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/dashboard/meta", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_meta(include_dark: bool = False) -> dict[str, Any]:
+        return service.dashboard_meta(include_dark=include_dark)
+
+    @app.get("/api/v1/dashboard/calendar", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_calendar(
+        year: int,
+        month: int,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_calendar(
+            year=year,
+            month=month,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.get("/api/v1/dashboard/chronicle", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_chronicle(
+        days: int = 180,
+        limit: int = 20,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_chronicle(
+            days=days,
+            limit=limit,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.get("/api/v1/dashboard/day/{diary_date}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_day(
+        diary_date: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_day(
+            diary_date=diary_date,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.post("/api/v1/dashboard/links", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_add_link(payload: DashboardLinkRequest) -> dict[str, Any]:
+        return service.dashboard_add_link(
+            topic_doc_id=payload.topic_doc_id,
+            entry_id=payload.entry_id,
+            include_dark=payload.include_dark,
+        )
+
+    @app.delete("/api/v1/dashboard/links", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_remove_link(payload: DashboardLinkRequest) -> dict[str, Any]:
+        return service.dashboard_remove_link(
+            topic_doc_id=payload.topic_doc_id,
+            entry_id=payload.entry_id,
+            include_dark=payload.include_dark,
+        )
+
+    @app.patch("/api/v1/dashboard/parts/{part_id}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_patch_part(part_id: str, payload: DashboardPatchPartRequest) -> dict[str, Any]:
+        fields = payload.model_fields_set
+        return service.dashboard_patch_part(
+            part_id=part_id,
+            cues=payload.cues if "cues" in fields else _DASH_UNSET,
+            keep_longer=payload.keep_longer if "keep_longer" in fields else _DASH_UNSET,
+            allow_resurface=payload.allow_resurface if "allow_resurface" in fields else _DASH_UNSET,
+            include_dark=payload.include_dark,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/entries/{entry_id}/manual-slice",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_manual_slice(
+        entry_id: str,
+        payload: DashboardManualSliceRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_manual_slice(
+            entry_id=entry_id,
+            slices=payload.slices,
+            sensitivity=payload.sensitivity,
+            include_dark=payload.include_dark,
+            dark_only=payload.dark_only,
+            expected_version=payload.expected_version,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/entries/{entry_id}/reslice",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_reslice(
+        entry_id: str,
+        payload: DashboardResliceRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_reslice_entry(
+            entry_id=entry_id,
+            include_dark=payload.include_dark,
+        )
+
+    @app.get(
+        "/api/v1/dashboard/entries/{entry_id}/revisions",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_entry_revisions(
+        entry_id: str,
+        include_dark: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return service.dashboard_entry_revisions(
+            entry_id=entry_id,
+            include_dark=include_dark,
+            limit=limit,
+        )
+
+    @app.get("/api/v1/dashboard/buckets", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_list_buckets(
+        include_dark: bool = False,
+        dark_only: bool = False,
+        include_archived: bool = False,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        return service.dashboard_list_buckets(
+            include_dark=include_dark,
+            dark_only=dark_only,
+            include_archived=include_archived,
+            category=category,
+        )
+
+    @app.get("/api/v1/dashboard/buckets/{doc_id:path}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_get_bucket(
+        doc_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_get_bucket(
+            doc_id=doc_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.patch("/api/v1/dashboard/docs/{doc_id:path}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_patch_doc(
+        doc_id: str,
+        payload: DashboardPatchDocRequest,
+    ) -> dict[str, Any]:
+        fields = payload.model_fields_set
+        return service.dashboard_patch_doc(
+            doc_id=doc_id,
+            title=payload.title if "title" in fields else _DASH_UNSET,
+            category=payload.category if "category" in fields else _DASH_UNSET,
+            summary_hint=payload.summary_hint if "summary_hint" in fields else _DASH_UNSET,
+            include_dark=payload.include_dark,
+        )
+
+    @app.get("/api/v1/dashboard/people", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_list_people(
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_list_people(
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.post("/api/v1/dashboard/people", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_create_person(payload: DashboardCreatePersonRequest) -> dict[str, Any]:
+        return service.dashboard_create_person(
+            name=payload.name,
+            relation=payload.relation,
+            circle=payload.circle,
+            note=payload.note,
+            triggers=payload.triggers,
+            sensitivity=payload.sensitivity,
+            peers=payload.peers,
+            include_dark=payload.include_dark,
+        )
+
+    @app.get(
+        "/api/v1/dashboard/people/{person_id}/mentions",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_person_mentions(
+        person_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        return service.dashboard_person_mentions(
+            person_id=person_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            limit=limit,
+        )
+
+    @app.patch("/api/v1/dashboard/people/{person_id}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_update_person(
+        person_id: str,
+        payload: DashboardUpdatePersonRequest,
+    ) -> dict[str, Any]:
+        fields = payload.model_fields_set
+        return service.dashboard_update_person(
+            person_id=person_id,
+            name=payload.name if "name" in fields else _DASH_UNSET,
+            relation=payload.relation if "relation" in fields else _DASH_UNSET,
+            circle=payload.circle if "circle" in fields else _DASH_UNSET,
+            note=payload.note if "note" in fields else _DASH_UNSET,
+            triggers=payload.triggers if "triggers" in fields else _DASH_UNSET,
+            peers=payload.peers if "peers" in fields else _DASH_UNSET,
+            x=payload.x if "x" in fields else _DASH_UNSET,
+            y=payload.y if "y" in fields else _DASH_UNSET,
+            include_dark=payload.include_dark,
+        )
+
+    @app.delete("/api/v1/dashboard/people/{person_id}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_delete_person(
+        person_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_delete_person(
+            person_id=person_id,
+            include_dark=include_dark,
+        )
+
+    @app.get("/api/v1/dashboard/boot", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_list_boot(
+        include_dark: bool = False,
+        dark_only: bool = False,
+        include_people: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_list_boot(
+            include_dark=include_dark,
+            dark_only=dark_only,
+            include_people=include_people,
+        )
+
+    @app.delete("/api/v1/dashboard/boot/{doc_id:path}", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_delete_boot(
+        doc_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_delete_boot(
+            doc_id=doc_id,
+            include_dark=include_dark,
+        )
+
+    @app.get("/api/v1/dashboard/recall-logs", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_recall_logs(
+        include_dark: bool = False,
+        dark_only: bool = False,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_zero: bool = True,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return service.dashboard_recall_logs(
+            include_dark=include_dark,
+            dark_only=dark_only,
+            date_from=date_from,
+            date_to=date_to,
+            include_zero=include_zero,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/v1/dashboard/search", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_search(
+        q: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        return service.dashboard_search(
+            q=q,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            limit=limit,
+        )
+
+    @app.get("/api/v1/dashboard/trash", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_list_trash(
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_list_trash(
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
+    @app.delete(
+        "/api/v1/dashboard/trash/{item_type}/{item_id:path}",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_purge_trash(
+        item_type: str,
+        item_id: str,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_purge_trash_item(
+            item_type=item_type,
+            item_id=item_id,
+            include_dark=include_dark,
+        )
+
+    @app.get("/api/v1/dashboard/queue", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_queue(include_dark: bool = False) -> dict[str, Any]:
+        return service.dashboard_queue_status(include_dark=include_dark)
+
+    @app.post("/api/v1/dashboard/queue/retry", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_queue_retry(payload: DashboardQueueRetryRequest) -> dict[str, Any]:
+        return service.dashboard_retry_queue(
+            job_id=payload.job_id,
+            entry_id=payload.entry_id,
+            include_dark=payload.include_dark,
+        )
+
+    @app.post("/api/v1/dashboard/export/markdown", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_export_markdown(payload: DashboardExportMarkdownRequest) -> Response:
+        zip_bytes = service.dashboard_export_markdown_zip(
+            include_dark=payload.include_dark,
+            include_archived=payload.include_archived,
+        )
+        fname = "rosemary-export-full.zip" if payload.include_dark else "rosemary-export-light.zip"
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/v1/dashboard/import/ob/preview", dependencies=[Depends(require_main_auth)])
+    async def api_dashboard_ob_preview(
+        request: Request,
+        filename: str | None = None,
+        split_mode: Literal["rule", "llm"] = "rule",
+    ) -> dict[str, Any]:
+        _prune_ob_previews()
+        raw_name = filename or request.headers.get("x-filename") or "upload.json"
+        cleaned_name = str(raw_name).replace("\\", "/").rsplit("/", 1)[-1].strip().lstrip(".")
+        if not cleaned_name or "\x00" in cleaned_name or ".." in cleaned_name:
+            raise ValidationError("Invalid upload filename.", code="invalid_filename")
+        ext = Path(cleaned_name).suffix.lower()
+        if ext not in _OB_ALLOWED_EXTENSIONS:
+            raise ValidationError(
+                f"Unsupported file extension {ext!r}; allowed: {sorted(_OB_ALLOWED_EXTENSIONS)}",
+                code="unsupported_extension",
+            )
+
+        body = await request.body()
+        if not body:
+            raise ValidationError("Upload body is empty.", code="empty_upload")
+        if len(body) > _OB_PREVIEW_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Upload exceeds 100MB limit")
+
+        tmpdir = Path(tempfile.mkdtemp(prefix="rosemary_ob_preview_"))
+        saved_path = tmpdir / cleaned_name
+        try:
+            saved_path.write_bytes(body)
+            report = service.dashboard_ob_preview(saved_path, split_mode=split_mode)
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+
+        preview_id = f"obp_{uuid.uuid4().hex[:16]}"
+        with ob_previews_lock:
+            ob_previews[preview_id] = {
+                "path": saved_path,
+                "tmpdir": tmpdir,
+                "filename": cleaned_name,
+                "created_at": time.monotonic(),
+            }
+        return {
+            "preview_id": preview_id,
+            "filename": cleaned_name,
+            "report": report,
+        }
+
+    @app.post("/api/v1/dashboard/import/ob/commit", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_ob_commit(payload: DashboardObCommitRequest) -> dict[str, Any]:
+        _prune_ob_previews()
+        with ob_previews_lock:
+            rec = ob_previews.pop(payload.preview_id, None)
+        if rec is None:
+            raise NotFoundError(
+                f"OB preview not found or expired: {payload.preview_id}",
+                code="preview_not_found",
+            )
+        tmpdir = rec["tmpdir"]
+        saved_path = rec["path"]
+        try:
+            return service.dashboard_ob_commit(
+                saved_path,
+                split_mode=payload.split_mode,
+                force_dark_ids=payload.force_dark_ids,
+                force_light_ids=payload.force_light_ids,
+                skip_superseded=payload.skip_superseded,
+                archive_topics=payload.archive_topics,
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # Default-off hot backup endpoint: GET /api/backup/v1/snapshot

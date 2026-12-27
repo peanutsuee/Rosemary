@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rosemary.time_utils import DEFAULT_TZ, now_iso
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     # 1. documents
@@ -273,6 +273,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TEXT NOT NULL
     )
     """,
+    # 10. topic_entry_links (v6 manual diary-to-topic bucket links)
+    """
+    CREATE TABLE IF NOT EXISTS topic_entry_links (
+        topic_doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        entry_id     TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        created_at   TEXT NOT NULL,
+        PRIMARY KEY (topic_doc_id, entry_id)
+    )
+    """,
 )
 
 INDEX_STATEMENTS: tuple[str, ...] = (
@@ -300,6 +309,8 @@ INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_conflicts_status ON conflicts(status, sensitivity)",
     "CREATE INDEX IF NOT EXISTS idx_sensitivity_links_source ON sensitivity_links(source_type, source_id)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_schedule ON jobs(status, priority, next_run_at)",
+    "CREATE INDEX IF NOT EXISTS idx_topic_entry_links_entry ON topic_entry_links(entry_id)",
+    "CREATE INDEX IF NOT EXISTS idx_topic_entry_links_topic ON topic_entry_links(topic_doc_id)",
 )
 
 
@@ -649,6 +660,29 @@ class Database:
                 "CHECK (lead_days >= 0)"
             )
 
+    @staticmethod
+    def _migrate_to_v6(conn: sqlite3.Connection) -> None:
+        """Smoothly migrate schema v5 -> v6 with zero data loss.
+
+        Adds `topic_entry_links` table for manual diary-to-topic bucket links.
+        """
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS topic_entry_links (
+                topic_doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                entry_id     TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                created_at   TEXT NOT NULL,
+                PRIMARY KEY (topic_doc_id, entry_id)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_topic_entry_links_entry ON topic_entry_links(entry_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_topic_entry_links_topic ON topic_entry_links(topic_doc_id)"
+        )
+
     def init_db(self) -> None:
         """Idempotently enable WAL once, probe FTS5, run PRAGMA user_version migrations, indexes, and default boot docs."""
         if not self._is_memory:
@@ -696,6 +730,11 @@ class Database:
                 self._migrate_to_v5(conn)
                 conn.execute("PRAGMA user_version = 5")
                 current_version = 5
+
+            if current_version < 6:
+                self._migrate_to_v6(conn)
+                conn.execute("PRAGMA user_version = 6")
+                current_version = 6
 
             for idx_stmt in INDEX_STATEMENTS:
                 conn.execute(idx_stmt)

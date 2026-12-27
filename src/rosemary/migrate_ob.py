@@ -742,6 +742,8 @@ def _plan_buckets(
     skip_superseded: bool,
     now_str: str,
     exclude_ids: Iterable[str] | None = None,
+    force_dark_ids: Iterable[str] | None = None,
+    force_light_ids: Iterable[str] | None = None,
 ) -> tuple[list[PlannedBucket], str, str]:
     if split_mode not in _VALID_SPLIT_MODES:
         raise ValidationError(
@@ -750,6 +752,8 @@ def _plan_buckets(
         )
 
     exclude_set = {str(x).strip() for x in (exclude_ids or ()) if str(x).strip()}
+    force_dark_set = {str(x).strip() for x in (force_dark_ids or ()) if str(x).strip()}
+    force_light_set = {str(x).strip() for x in (force_light_ids or ()) if str(x).strip()}
     today_str = compute_diary_date(now_str, config.user_tz, config.day_cutoff)
     summary_cutoff_str = (date.fromisoformat(today_str) - timedelta(days=OB_SUMMARY_WINDOW_DAYS)).isoformat()
     undated_fallback_ts = parse_iso(
@@ -959,6 +963,24 @@ def _plan_buckets(
             conservative_dark = True
             conservative_reasons.append("ambiguous_classification")
 
+        user_sensitivity_override: str | None = None
+        if ob_id in force_dark_set:
+            sensitivity = "dark"
+            conservative_dark = False
+            conservative_reasons = []
+            user_sensitivity_override = "dark"
+        elif ob_id in force_light_set:
+            matched_terms = scanner.scan(content)
+            if matched_terms:
+                sensitivity = "dark"
+                conservative_dark = True
+                conservative_reasons = ["explicit_wordlist_match"]
+            else:
+                sensitivity = "light"
+                conservative_dark = False
+                conservative_reasons = []
+                user_sensitivity_override = "light"
+
         suspected_sensitive_keywords: list[str] = []
         if sensitivity == "light" and not is_sealed:
             suspected_sensitive_keywords = _find_suspected_sensitive_keywords(
@@ -1030,6 +1052,8 @@ def _plan_buckets(
             "conservative_dark": conservative_dark,
             "conservative_dark_reasons": conservative_reasons,
         }
+        if user_sensitivity_override is not None:
+            provenance_meta["user_sensitivity_override"] = user_sensitivity_override
 
         plans.append(
             PlannedBucket(
@@ -1153,6 +1177,8 @@ def dry_run_ob_migration(
     skip_superseded: bool = False,
     archive_topics: bool | None = None,
     exclude_ids: Iterable[str] | None = None,
+    force_dark_ids: Iterable[str] | None = None,
+    force_light_ids: Iterable[str] | None = None,
     now: str | datetime | None = None,
 ) -> dict[str, Any]:
     """Generate a structured Dry-Run report for OB migration without touching any database."""
@@ -1169,6 +1195,8 @@ def dry_run_ob_migration(
         skip_superseded=skip_superseded,
         now_str=now_str,
         exclude_ids=exclude_ids,
+        force_dark_ids=force_dark_ids,
+        force_light_ids=force_light_ids,
     )
 
     routing_counts = {
@@ -1820,6 +1848,8 @@ def run_ob_migration(
     skip_superseded: bool = False,
     archive_topics: bool | None = None,
     exclude_ids: Iterable[str] | None = None,
+    force_dark_ids: Iterable[str] | None = None,
+    force_light_ids: Iterable[str] | None = None,
     embed_provider: EmbeddingProvider | None = None,
     embed_batch_size: int = 32,
     now: str | datetime | None = None,
@@ -1853,6 +1883,8 @@ def run_ob_migration(
         skip_superseded=skip_superseded,
         now_str=now_str,
         exclude_ids=exclude_ids,
+        force_dark_ids=force_dark_ids,
+        force_light_ids=force_light_ids,
     )
 
     imported_count = 0
