@@ -13,7 +13,6 @@ COPY src ./src
 RUN pip install --no-cache-dir . \
     && mkdir -p /data
 
-VOLUME ["/data"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
