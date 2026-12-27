@@ -854,7 +854,8 @@ def test_ops_script_prompt_env_dockerfile_and_readme_templates() -> None:
     assert "EXPOSE 8000" in docker_text
     assert "HEALTHCHECK" in docker_text
     assert "/health" in docker_text
-    assert 'VOLUME ["/data"]' in docker_text
+    assert "mkdir -p /data" in docker_text
+    assert "ROSEMARY_DB_PATH=/data/rosemary.db" in docker_text
     assert ".db" not in docker_text.replace("/data/rosemary.db", "")
 
     # README.md
@@ -870,3 +871,125 @@ def test_ops_script_prompt_env_dockerfile_and_readme_templates() -> None:
         "dark",
     ):
         assert token in readme_text
+
+
+def test_ob_plain_tar_duplicate_ob_id_disambiguation_boot_isolation_and_idempotent_rerun(
+    tmp_path: Path,
+) -> None:
+    """Duplicate ob_id within one .obplain.tar (active vs archive, pinned boot vs archive, exact dup) must not crash."""
+    import io
+    import tarfile
+
+    tar_path = tmp_path / "dup_ids.obplain.tar"
+    files = {
+        # 1. Pinned permanent bucket -> boot:profile, shares id `1564263fb043` with archive snapshot
+        "data/permanent/core_1564263fb043.md": (
+            "---\n"
+            "id: 1564263fb043\n"
+            "name: 核心设定\n"
+            "pinned: true\n"
+            "sealed: false\n"
+            "created: 2026-08-01T10:00:00+08:00\n"
+            "---\n"
+            "最新版核心个人设定内容。\n"
+        ),
+        "data/archive/core_old_1564263fb043.md": (
+            "---\n"
+            "id: 1564263fb043\n"
+            "name: 核心设定旧版\n"
+            "sealed: false\n"
+            "created: 2026-07-01T10:00:00+08:00\n"
+            "---\n"
+            "早期旧版本核心设定快照，内容不同。\n"
+        ),
+        # 2. Active dynamic bucket + archive snapshot sharing id `abc123456789` with different content
+        "data/dynamic/project_abc123456789.md": (
+            "---\n"
+            "id: abc123456789\n"
+            "name: 迁徙项目\n"
+            "domain: [编程]\n"
+            "sealed: false\n"
+            "created: 2026-10-10T10:00:00+08:00\n"
+            "---\n"
+            "最新活跃版项目进展记录。\n"
+        ),
+        "data/archive/project_old_abc123456789.md": (
+            "---\n"
+            "id: abc123456789\n"
+            "name: 迁徙项目旧版\n"
+            "sealed: false\n"
+            "created: 2026-09-10T10:00:00+08:00\n"
+            "---\n"
+            "归档目录里的早期项目草稿内容。\n"
+        ),
+        # 3. Exact duplicate content sharing id `dup999999999` across feel and archive -> second skipped
+        "data/feel/note_dup999999999.md": (
+            "---\n"
+            "id: dup999999999\n"
+            "name: 相同笔记\n"
+            "sealed: false\n"
+            "created: 2026-11-01T12:00:00+08:00\n"
+            "---\n"
+            "一模一样的重复正文内容。\n"
+        ),
+        "data/archive/note_dup999999999.md": (
+            "---\n"
+            "id: dup999999999\n"
+            "name: 相同笔记\n"
+            "sealed: false\n"
+            "created: 2026-11-01T12:00:00+08:00\n"
+            "---\n"
+            "一模一样的重复正文内容。\n"
+        ),
+    }
+
+    with tarfile.open(tar_path, "w") as tf:
+        for rel_name, text in files.items():
+            raw = text.encode("utf-8")
+            info = tarfile.TarInfo(name=rel_name)
+            info.size = len(raw)
+            tf.addfile(info, io.BytesIO(raw))
+
+    svc = _make_service(tmp_path)
+    now_str = "2026-12-27T23:00:00+08:00"
+
+    # Dry-run transparently surfaces exact duplicates skipped and differing duplicates disambiguated
+    preview = dry_run_ob_migration(tar_path, svc.config, split_mode="rule", now=now_str)
+    assert preview["dry_run"] is True
+    assert preview["routing_counts"]["skipped"] == 1
+    assert [x["ob_id"] for x in preview["anomalies"]["duplicate_ob_ids_skipped"]] == ["dup999999999"]
+    disamb_ids = {x["ob_id"] for x in preview["anomalies"]["duplicate_ob_ids_disambiguated"]}
+    assert disamb_ids == {"1564263fb043", "abc123456789"}
+
+    # First run succeeds cleanly with zero ConflictError
+    res1 = run_ob_migration(svc, tar_path, split_mode="rule", now=now_str)
+    assert res1["imported"] == 5
+    assert res1["deduplicated"] == 0
+    assert res1["skipped"] == 1
+
+    with svc.db.read_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT d.doc_type, d.slug, e.idempotency_key
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.deleted_at IS NULL
+            ORDER BY e.idempotency_key ASC
+            """
+        ).fetchall()
+    keys = [str(r["idempotency_key"]) for r in rows]
+    assert len(keys) == 5
+    assert len(set(keys)) == 5
+    # Boot entry uses isolated ob_migrate:boot:<slug>:<token> namespace
+    assert any(k.startswith("ob_migrate:boot:boot:profile:1564263fb043") for k in keys)
+    # Active dynamic topic retains bare ob_migrate:<ob_id>, while archive snapshot is deterministically disambiguated
+    assert "ob_migrate:abc123456789" in keys
+    assert any(k.startswith("ob_migrate:abc123456789:") for k in keys)
+    assert any(k.startswith("ob_migrate:1564263fb043:") for k in keys)
+    assert "ob_migrate:dup999999999" in keys
+
+    # Second run on the exact same archive is 100% idempotent with zero conflicts
+    res2 = run_ob_migration(svc, tar_path, split_mode="rule", now=now_str)
+    assert res2["imported"] == 0
+    assert res2["deduplicated"] == 5
+    assert res2["skipped"] == 1

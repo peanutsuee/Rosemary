@@ -722,7 +722,80 @@ class PlannedBucket:
     derivation_strategy: str = "rule_direct"  # 'rule_direct' | 'rule_split' | 'llm_split'
     estimated_parts: int = 1
     in_recent_35d: bool = False
+    ob_source_layer: str | None = None
+    ob_source_relpath: str | None = None
+    disambiguated_from_ob_id: str | None = None
     provenance_meta: dict[str, Any] = field(default_factory=dict)
+
+
+_OB_LAYER_PRIORITY: dict[str, int] = {
+    "permanent": 0,
+    "dynamic": 1,
+    "feel": 2,
+    "letters": 3,
+    "notes": 3,
+    "archive": 4,
+}
+
+
+def _disambiguate_duplicate_ob_ids(plans: list[PlannedBucket]) -> None:
+    """Resolve duplicate `ob_id` entries within a single OB migration batch deterministically.
+
+    - Unique `ob_id` entries keep `ob_migrate:<ob_id>` untouched.
+    - Exact duplicate content under the same `ob_id` is marked `skip` (`duplicate_in_source`).
+    - Different content sharing the same `ob_id` (e.g. active layer vs `archive/` snapshot):
+      the highest-priority layer (permanent > dynamic > feel > other > archive) keeps
+      `ob_migrate:<ob_id>`, and remaining distinct variants receive deterministic keys
+      `ob_migrate:<ob_id>:<8-hex>` based on relpath/layer/content hash so retries stay idempotent.
+    """
+    import_indices_by_ob_id: dict[str, list[int]] = {}
+    used_keys: set[str] = set()
+    for idx, plan in enumerate(plans):
+        if plan.action != "import":
+            continue
+        import_indices_by_ob_id.setdefault(plan.ob_id, []).append(idx)
+        used_keys.add(plan.idempotency_key)
+
+    for ob_id, indices in import_indices_by_ob_id.items():
+        if len(indices) <= 1:
+            continue
+
+        # Order so active layers win the primary bare key over `archive/` snapshots.
+        ordered_indices = sorted(
+            indices,
+            key=lambda i: (
+                _OB_LAYER_PRIORITY.get((plans[i].ob_source_layer or "").strip().lower(), 3),
+                i,
+            ),
+        )
+        seen_content_hashes: set[str] = set()
+        primary_kept = False
+
+        for i in ordered_indices:
+            plan = plans[i]
+            content_hash = hashlib.sha256(plan.content.encode("utf-8")).hexdigest()
+            if content_hash in seen_content_hashes:
+                plan.action = "skip"
+                plan.skip_reason = "duplicate_in_source"
+                continue
+
+            seen_content_hashes.add(content_hash)
+            if not primary_kept:
+                primary_kept = True
+                continue
+
+            seed = f"{plan.ob_source_relpath or ''}\x00{plan.ob_source_layer or ''}\x00{content_hash}"
+            suffix = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+            candidate = f"ob_migrate:{ob_id}:{suffix}"
+            seq_no = 2
+            while candidate in used_keys:
+                candidate = f"ob_migrate:{ob_id}:{suffix}_{seq_no}"
+                seq_no += 1
+            used_keys.add(candidate)
+            plan.idempotency_key = candidate
+            plan.disambiguated_from_ob_id = ob_id
+            plan.provenance_meta["idempotency_key"] = candidate
+            plan.provenance_meta["duplicate_ob_id_disambiguated"] = True
 
 
 def _extract_first(bucket: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -1037,6 +1110,11 @@ def _plan_buckets(
         raw_author = str(raw.get("author") or "mixed").strip()
         author = raw_author if raw_author in {"user_quote", "assistant", "human_edit", "mixed"} else "mixed"
 
+        raw_source_layer = raw.get("ob_source_layer")
+        ob_source_layer = str(raw_source_layer).strip() if isinstance(raw_source_layer, str) and raw_source_layer.strip() else None
+        raw_source_relpath = raw.get("ob_source_relpath")
+        ob_source_relpath = str(raw_source_relpath).strip() if isinstance(raw_source_relpath, str) and raw_source_relpath.strip() else None
+
         provenance_meta: dict[str, Any] = {
             "source": "ob_migrate",
             "ob_id": ob_id,
@@ -1052,6 +1130,10 @@ def _plan_buckets(
             "conservative_dark": conservative_dark,
             "conservative_dark_reasons": conservative_reasons,
         }
+        if ob_source_layer is not None:
+            provenance_meta["ob_source_layer"] = ob_source_layer
+        if ob_source_relpath is not None:
+            provenance_meta["ob_source_relpath"] = ob_source_relpath
         if user_sensitivity_override is not None:
             provenance_meta["user_sensitivity_override"] = user_sensitivity_override
 
@@ -1086,10 +1168,13 @@ def _plan_buckets(
                 derivation_strategy=derivation_strategy,
                 estimated_parts=estimated_parts,
                 in_recent_35d=in_recent_35d,
+                ob_source_layer=ob_source_layer,
+                ob_source_relpath=ob_source_relpath,
                 provenance_meta=provenance_meta,
             )
         )
 
+    _disambiguate_duplicate_ob_ids(plans)
     return plans, today_str, summary_cutoff_str
 
 
@@ -1222,6 +1307,8 @@ def dry_run_ob_migration(
     empty_content: list[dict[str, Any]] = []
     deleted_skipped: list[dict[str, Any]] = []
     excluded_skipped: list[dict[str, Any]] = []
+    duplicate_ob_ids_skipped: list[dict[str, Any]] = []
+    duplicate_ob_ids_disambiguated: list[dict[str, Any]] = []
 
     boot_merge_plan: dict[str, list[str]] = {}
     boot_intimate_conservative_ids: list[str] = []
@@ -1244,7 +1331,26 @@ def dry_run_ob_migration(
                 deleted_skipped.append({"ob_id": plan.ob_id, "raw_status": plan.raw_status})
             elif plan.skip_reason == "excluded":
                 excluded_skipped.append({"ob_id": plan.ob_id, "title": plan.title})
+            elif plan.skip_reason == "duplicate_in_source":
+                duplicate_ob_ids_skipped.append(
+                    {
+                        "ob_id": plan.ob_id,
+                        "title": plan.title,
+                        "ob_source_relpath": plan.ob_source_relpath,
+                    }
+                )
             continue
+
+        if plan.disambiguated_from_ob_id is not None:
+            duplicate_ob_ids_disambiguated.append(
+                {
+                    "ob_id": plan.ob_id,
+                    "idempotency_key": plan.idempotency_key,
+                    "title": plan.title,
+                    "ob_source_relpath": plan.ob_source_relpath,
+                    "target_slug": plan.target_slug,
+                }
+            )
 
         routing_counts[plan.target_type] += 1
         if plan.superseded:
@@ -1388,6 +1494,8 @@ def dry_run_ob_migration(
             "empty_content": empty_content,
             "soft_deleted_skipped": deleted_skipped,
             "excluded_by_user": excluded_skipped,
+            "duplicate_ob_ids_skipped": duplicate_ob_ids_skipped,
+            "duplicate_ob_ids_disambiguated": duplicate_ob_ids_disambiguated,
         },
         "boot_merge_plan": boot_merge_plan,
         "manual_review_highlights": {
@@ -1579,8 +1687,13 @@ def _migrate_boot_group(
     already_migrated_ids: set[str] = set()
     existing_meta: dict[str, Any] = {}
     if existing_entry is not None:
-        if existing_entry["idempotency_key"] and str(existing_entry["idempotency_key"]).startswith("ob_migrate:"):
-            already_migrated_ids.add(str(existing_entry["idempotency_key"]).removeprefix("ob_migrate:"))
+        raw_existing_idem = str(existing_entry["idempotency_key"] or "")
+        if raw_existing_idem.startswith("ob_migrate:"):
+            idem_tail = raw_existing_idem.removeprefix("ob_migrate:")
+            already_migrated_ids.add(idem_tail)
+            boot_prefix = f"boot:{boot_slug}:"
+            if idem_tail.startswith(boot_prefix):
+                already_migrated_ids.add(idem_tail.removeprefix(boot_prefix))
         if existing_entry["meta_json"]:
             try:
                 loaded_meta = json.loads(existing_entry["meta_json"])
@@ -1590,18 +1703,32 @@ def _migrate_boot_group(
                         already_migrated_ids.add(str(loaded_meta["ob_id"]))
                     for oid in loaded_meta.get("ob_ids") or []:
                         already_migrated_ids.add(str(oid))
+                    for ikey in loaded_meta.get("idempotency_keys") or []:
+                        if isinstance(ikey, str) and ikey.startswith("ob_migrate:"):
+                            already_migrated_ids.add(ikey.removeprefix("ob_migrate:"))
             except json.JSONDecodeError:
                 existing_meta = {}
 
-    new_items = [item for item in ordered if item.ob_id not in already_migrated_ids]
+    def _boot_item_token(item: PlannedBucket) -> str:
+        return item.idempotency_key.removeprefix("ob_migrate:") if item.idempotency_key.startswith("ob_migrate:") else item.ob_id
+
+    new_items = [item for item in ordered if _boot_item_token(item) not in already_migrated_ids]
     dedup_count = len(ordered) - len(new_items)
     if not new_items:
         return {"imported": 0, "deduplicated": dedup_count, "llm_jobs": 0, "rule_direct": 0, "superseded": 0}
 
     merged_blocks = [_format_boot_item_block(item) for item in new_items]
     merged_text = "\n\n".join(merged_blocks)
-    all_ob_ids = list(dict.fromkeys([*(existing_meta.get("ob_ids") or []), *[item.ob_id for item in new_items]]))
-    all_idem_keys = [f"ob_migrate:{oid}" for oid in all_ob_ids]
+    new_item_tokens = [_boot_item_token(item) for item in new_items]
+    all_ob_ids = list(dict.fromkeys([*(existing_meta.get("ob_ids") or []), *new_item_tokens]))
+    all_idem_keys = list(
+        dict.fromkeys(
+            [
+                *(existing_meta.get("idempotency_keys") or []),
+                *[item.idempotency_key for item in new_items],
+            ]
+        )
+    )
     new_meta: dict[str, Any] = {
         **existing_meta,
         "source": "ob_migrate",
@@ -1619,11 +1746,7 @@ def _migrate_boot_group(
     superseded_ts = (new_items[0].superseded_at or now_str) if superseded_all else None
 
     if existing_entry is None:
-        primary_idem_key = (
-            new_items[0].idempotency_key
-            if len(new_items) == 1
-            else f"ob_migrate:{new_items[0].ob_id}"
-        )
+        primary_idem_key = f"ob_migrate:boot:{boot_slug}:{new_item_tokens[0]}"
         segment = {
             "seg_id": "seg_1",
             "content": merged_text,
