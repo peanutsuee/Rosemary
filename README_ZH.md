@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-本地优先、白盒可控的纯 SQLite MCP 记忆库——内置严格明暗隔离、自然周无缝阶梯摘要、中文双路检索（BM25 + 向量 RRF + 跨话题联想线索 `cues`）、1.5 期陪伴与多窗协作工具、v1.1 伴侣判据闸 `/recall-hook` 自动浮现以及单容器自托管方案。
+本地优先、白盒可控的纯 SQLite MCP 记忆库——内置严格明暗隔离、自然周无缝阶梯摘要、中文双路检索（BM25 + 向量 RRF + 跨话题联想线索 `cues`）、1.5 期陪伴与多窗协作工具、v1.1 伴侣判据闸 `/recall-hook` 自动浮现、内置六环手账风格 Web Dashboard 以及单容器自托管方案。
 
 完整架构规格见 [DESIGN.md](DESIGN.md)，面向大模型的工具操作手册见 [PROMPT.md](PROMPT.md)。
 
@@ -34,8 +34,18 @@
   - **双槽位 LLM 与单容器内置后台维护线程**：支持将「小闸/分类与冲突核验」（`ROSEMARY_GATE_LLM_*`）与「摘要/切段写作」（`ROSEMARY_SUMMARY_LLM_*`）拆成独立模型槽位（留空自动回退 `ROSEMARY_LLM_*`）；`rosemary serve`（严格单进程 uvicorn，禁止 `--workers > 1`）默认开启内置后台守护线程（`ROSEMARY_EMBEDDED_WORKER=true`，`create_app()` 默认关闭以免污染单测），定时驱动 `DerivationWorker.drain()`、`seal_overdue_summaries`、`purge_expired_trash`、`purge_old_recall_logs`（30 天滚动清理）与安全超时（默认 `>= 900s` / 15 分钟）僵尸 `running` 任务回收；启动即挂 `install_log_redaction_filter` 覆盖 `uvicorn.access`/`uvicorn.error`/`rosemary.access`。
   - **暗区外部派生边界与双门冲突检测隔离**：`ROSEMARY_ALLOW_EXTERNAL_DARK_DERIVATION`（默认 `true`）控制暗区是否发往外部模型/向量服务（设为 `false` 时强制本地 `rule_split`、跳过暗区外部向量与外发小闸，并走本地规则 `full` 摘要）；后台冲突检测支持独立开关（`ROSEMARY_CONFLICT_DETECTION_ENABLED`）、可配向量门槛（`ROSEMARY_CONFLICT_MIN_SIMILARITY=0.68`）与 `same_fact` + `conflict` 双布尔门控，并在 `worker.py` 中独立 `try/except` 容错，失败绝不连坐 `derive_entry` 重试或标 `failed`；LLM JSON 解析自动剥离推理模型的 `<think>...</think>` 思考块。
   - **摘要源哈希与未完结自然周防护**：日摘要与周摘要（`light` / `full` 双轨）落库前均在 `BEGIN IMMEDIATE` 内重核 `source_hash`；**绝不对未完结的当前自然周封账**，且周封账期间任意单日触发 `stale_discarded=True` 时立即中止本周封账并重入队。
-  - **SQLite 启动、读锁与平滑迁移**：仅在 `init_db()` 执行一次 `PRAGMA journal_mode = WAL` 并探测 FTS5 可用性；只读连接 `read_conn()` 强制 `PRAGMA query_only = ON` 且不执行写类 PRAGMA；写事务统一 `BEGIN IMMEDIATE`；当前 Schema 版本为 **`PRAGMA user_version = 4`**（`v1 → v2 → v3 → v4` 全增量平滑迁移，零数据损失）。
+  - **SQLite 启动、读锁与平滑迁移**：仅在 `init_db()` 执行一次 `PRAGMA journal_mode = WAL` 并探测 FTS5 可用性；只读连接 `read_conn()` 强制 `PRAGMA query_only = ON` 且不执行写类 PRAGMA；写事务统一 `BEGIN IMMEDIATE`；当前 Schema 版本为 **`PRAGMA user_version = 6`**（`v1 → … → v6` 全增量平滑迁移，零数据损失；`v5` 新增 `reminders.lead_days`，`v6` 新增 `topic_entry_links`）。
   - **断网不失忆**：`ink` 原文落盘同事务写入直通 FTS5 索引，即使外部派生模型完全不可达，刚写入的内容也能立刻搜到。
+- **内置 Web Dashboard（`/` 与 `/dashboard`，同进程托管、零新增依赖）**：
+  - **封面鉴权与严格明暗隔离**：静态页壳（`/`、`/dashboard`、`/dashboard/assets/*`）免鉴权直出，打开为 3D 硬壳手账封面，输入 `ROSEMARY_AUTH_TOKENS` 中的 Token 解锁；全部 `/api/v1/dashboard/*` 数据接口统一走 Bearer / `?token=` 鉴权并严格执行 `include_dark` / `dark_only` 隔离（白昼模式零暗区泄露，夜色模式支持「明+暗」与「仅暗区」切换）。
+  - **6 页签 + 顶部 3 枚便签 + 全局搜索**：
+    - **Daily**：月历、封账周摘要、近 180 天 `keep_longer` 半年年表、当天详情抽屉（白盒直改 `cues`/`keep_longer`/`allow_resurface`、手动刷选切段/重切、手动挂载日记到主题桶 `topic_entry_links`）。
+    - **桶（`topic:*`）**：主题桶新建、编辑、归档，并与关联日记双向跳转。
+    - **人物**：基于 `boot:people` / `boot:intimate` 的人物关系星图（触发词零向量命中、不占开机字数）及提及日记反查。
+    - **开机底色**：查看/编辑 `boot:*` 各小节、翻阅历史修订版本、软删自定义底色。
+    - **召回**：按日期筛选 `recall_logs` 观测记录，并支持页面内直调真实 `/recall-hook` 试测。
+    - **设置**：30 天回收站浏览与两阶段 `confirm_token` 物理清除、派生队列监控与失败重试、明暗隔离 Markdown ZIP 导出、OB 老桶可视化导入预览与提交，以及字号偏好持久化与移动端自适应布局。
+  - 顶部 3 枚便签随时查看 **锚点（书签）**、**提醒（含 `lead_days` 预告）** 与 **待审（冲突记录）**，顶栏支持 ID 优先全局搜索。
 - **可控端自动浮现（v1.1 五步精挑 `POST /recall-hook` 与 CC / TG Hook 模板）**：
   - 服务端五步管线：① 确定性零向量喜好/雷区便签匹配（`boot:preferences`，暗模式额外纳入 `boot:intimate` 与暗书签）；② 短句/指代句结合 `recent_turns` 补全；③ Top-12 宽候选混合检索（融合正文与 `cues` 向量，强制排除 `boot`/软删/`superseded`/`allow_resurface=0`/近 `exclude_recent_days` 天与越权暗区，叠加 `<60` 行纯正则明确过去日期最多 1 条补充）；④ 伴侣判据小闸（`ROSEMARY_RECALL_HOOK_GATE_ENABLED=true`，`temp=0`、关思考、6 秒超时安全降级放行）；⑤ 单条截断（默认 `max_chars_per_item=120` 并附 `[节选 shown/orig字]`）+ 来源标签（`[原话/...]` 仅用于 `is_verbatim` 或非 `llm_split` 的 `user_quote`，改写段标 `[llm_split/...]`）+ 反脑补提示语，无论命中或 0 召回均轻量落 `recall_logs`（`GET /api/v1/recall-logs` 可查）。
   - [`examples/hooks/claude_code_recall_hook.py`](examples/hooks/claude_code_recall_hook.py)（默认 `seen` TTL `12h`）与 [`examples/hooks/telegram_bridge_recall_hook.py`](examples/hooks/telegram_bridge_recall_hook.py)（默认 `seen` TTL `2h`）：内置纯寒暄/纯动作/短情绪整句精确拦截（遇 `还记得`/`上次`/`那次`/`之前说过` 等关键词强制放行）、`<20` 字短指代句按 `(chat_id, mode)` 严格隔离传近 1–2 句上下文；TG Hook 在纯寒暄被常规召回拦截时按客户端本地冷却（默认 `24h`，`(chat_id, mode)` 隔离）+ 低概率（默认 `10%`）只读复用 `POST /api/v1/recall(mode="flashback", limit=1)`。
@@ -55,7 +65,8 @@ cp .env.example .env
 rosemary serve --host 0.0.0.0 --port 8000
 ```
 
-HTTP 与 MCP 接口（支持 `Authorization: Bearer <token>` 或 `?token=<token>` 鉴权）：
+HTTP、Web Dashboard 与 MCP 接口（数据接口与 MCP 支持 `Authorization: Bearer <token>` 或 `?token=<token>` 鉴权）：
+- **Web Dashboard（记忆手账）**：`http://<host>:8000/` 或 `http://<host>:8000/dashboard`（静态页免鉴权，进入后输入 `ROSEMARY_AUTH_TOKENS` 中的 Token 解锁，数据走 `/api/v1/dashboard/*`）
 - **MCP Streamable HTTP**：`http://<host>:8000/mcp`（远程反代或无粘性连接器建议开启 `ROSEMARY_MCP_STATELESS_HTTP=true`）
 - **MCP stdio**：`rosemary stdio`
 - **统一 REST API**：`POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}`、`GET /api/v1/conflicts` 及 `GET /api/v1/recall-logs`
@@ -80,7 +91,7 @@ docker run -d \
 
 | 命令 | 说明 |
 |---|---|
-| `rosemary serve [--host 0.0.0.0] [--port 8000]` | 启动单进程 FastAPI HTTP + `/mcp` + `/api/v1/*` + `/recall-hook` 服务（自动安装访问日志脱敏、清理 `.backup_tmp/` 残留，按 `ROSEMARY_MCP_STATELESS_HTTP` 配置传输并按 `ROSEMARY_EMBEDDED_WORKER` 启动内置后台维护线程） |
+| `rosemary serve [--host 0.0.0.0] [--port 8000]` | 启动单进程 FastAPI HTTP + Web Dashboard（`/` 与 `/dashboard`）+ `/mcp` + `/api/v1/*` + `/recall-hook` 服务（自动安装访问日志脱敏、清理 `.backup_tmp/` 残留，按 `ROSEMARY_MCP_STATELESS_HTTP` 配置传输并按 `ROSEMARY_EMBEDDED_WORKER` 启动内置后台维护线程） |
 | `rosemary stdio` | 通过 stdio 运行 MCP 服务 |
 | `rosemary worker [--once \| --drain] [--max-jobs 100]` | 运行异步派生与摘要工作进程 |
 | `rosemary backup --output <path.db>` | 生成经完整性校验的热备份快照（`VACUUM INTO` + `PRAGMA integrity_check`），更新 `last_backup_at` 并输出 SHA-256 |

@@ -2,7 +2,7 @@
 
 English | [简体中文](README_ZH.md)
 
-Local-first, white-box SQLite MCP memory library with strict light/dark isolation, natural-week summary ladders, Chinese hybrid search (BM25 + vector RRF + cross-topic associative `cues`), Phase 1.5 companion & multi-window collaboration tools, v1.1 companion-gated `/recall-hook` automatic surfacing, and single-container self-hosting.
+Local-first, white-box SQLite MCP memory library with strict light/dark isolation, natural-week summary ladders, Chinese hybrid search (BM25 + vector RRF + cross-topic associative `cues`), Phase 1.5 companion & multi-window collaboration tools, v1.1 companion-gated `/recall-hook` automatic surfacing, built-in binder-journal Web Dashboard, and single-container self-hosting.
 
 See [DESIGN.md](DESIGN.md) for the full architecture specification and [PROMPT.md](PROMPT.md) for the LLM operating guide.
 
@@ -34,8 +34,18 @@ See [DESIGN.md](DESIGN.md) for the full architecture specification and [PROMPT.m
   - **Dual-slot LLM & embedded single-container maintenance worker**: Optional separate LLM slots for gate/classification (`ROSEMARY_GATE_LLM_*`) and summary/chunking (`ROSEMARY_SUMMARY_LLM_*`, falling back to `ROSEMARY_LLM_*`). `rosemary serve` (strictly single-process uvicorn, never `--workers > 1`) runs an embedded daemon worker by default (`ROSEMARY_EMBEDDED_WORKER=true`, off in `create_app()` for clean tests) driving `DerivationWorker.drain()`, `seal_overdue_summaries`, `purge_expired_trash`, 30-day `purge_old_recall_logs`, and stale `running` job recovery (`>= 900s`), with mandatory log token redaction across `uvicorn.access`/`uvicorn.error`/`rosemary.access`.
   - **Dark external derivation boundary & dual-gate conflict detection**: `ROSEMARY_ALLOW_EXTERNAL_DARK_DERIVATION` (default `true`; set `false` to keep dark raw text strictly local with `rule_split`, local `full` summaries, no external dark embeddings, and no external dark hook gate). Background conflict detection uses dual-gate `same_fact` + `conflict` verification, configurable `ROSEMARY_CONFLICT_MIN_SIMILARITY=0.68`, and isolated error handling so failures never block `derive_entry`; JSON parsing strips reasoning `<think>...</think>` blocks.
   - **Summary stale-write protection (`source_hash`) & unfinished-week guard**: Both `day` and `week` summaries on both `light` and `full` tracks re-verify `source_hash` inside `BEGIN IMMEDIATE` before committing; unfinished natural weeks are never sealed, and any stale day during week rollup aborts and requeues cleanly.
-  - **SQLite startup, read locks & migrations**: Enables `WAL` and probes FTS5 once in `init_db()`, enforces `PRAGMA query_only = ON` on `read_conn()`, serializes writes via `BEGIN IMMEDIATE`, and maintains smooth zero-loss migrations up to **`PRAGMA user_version = 4`**.
+  - **SQLite startup, read locks & migrations**: Enables `WAL` and probes FTS5 once in `init_db()`, enforces `PRAGMA query_only = ON` on `read_conn()`, serializes writes via `BEGIN IMMEDIATE`, and maintains smooth zero-loss migrations up to **`PRAGMA user_version = 6`** (`v5`: `reminders.lead_days`; `v6`: `topic_entry_links`).
   - **Offline resilience**: `ink` persists raw text and indexes FTS5 in the same transaction so recent memories are immediately searchable even if external derivation models are unreachable.
+- **Built-in Web Dashboard (`/` & `/dashboard`, single-process hosted, zero extra dependencies)**:
+  - **Auth & strict light/dark isolation**: The static HTML shell (`/`, `/dashboard`, `/dashboard/assets/*`) is served without auth and opens with a 3D hardcover lock screen requiring a token from `ROSEMARY_AUTH_TOKENS`; all `/api/v1/dashboard/*` endpoints enforce Bearer / `?token=` auth and strict `include_dark` / `dark_only` isolation (Day mode has zero dark leakage; Night mode supports Light+Dark and Dark-only views).
+  - **6 journal tabs + 3 top stickies + global search**:
+    - *Daily*: Monthly calendar, sealed weekly summaries, 180-day `keep_longer` chronicle, day detail drawer with white-box editing (`cues`, `keep_longer`, `allow_resurface`), manual brush slicing / forced reslice, and manual diary-to-topic bucket linking (`topic_entry_links`).
+    - *Buckets (`topic:*`)*: Create/edit/archive topic buckets and jump bidirectionally to linked diary days.
+    - *People*: Interactive relationship constellation backed by `boot:people` / `boot:intimate` (zero-vector trigger words, no boot token overhead) plus diary mention lookups.
+    - *Boot*: Inspect/edit `boot:*` sections, browse revision history, and soft-delete custom boot notes.
+    - *Recall*: Date-filtered `recall_logs` viewer and live `/recall-hook` tester.
+    - *Settings*: 30-day trash viewer with two-stage `confirm_token` physical purge, derivation queue monitor & retry, light/dark isolated Markdown ZIP export, visual OB legacy archive preview/commit, and persisted font-size / responsive mobile layout.
+  - Top sticky popovers surface active **Bookmarks** (anchors), **Reminders** (with `lead_days`), and **Pending Conflicts**, alongside ID-prioritized global search.
 - **Controlled auto-surfacing (v1.1 5-step `POST /recall-hook` & CC / TG hook templates)**:
   - Server pipeline: (1) deterministic zero-vector preference/taboo notes (`boot:preferences`, plus dark notes in `dark` mode); (2) short/coreferential query completion via `recent_turns`; (3) Top-12 broad hybrid retrieval (content + `cues`, strictly excluding `boot`/deleted/`superseded`/`allow_resurface=0`/recent days/unauthorized dark, plus pure-regex explicit past-date supplement <=1 item); (4) companion LLM gate (`ROSEMARY_RECALL_HOOK_GATE_ENABLED=true`, `temp=0`, 6s timeout with safe fallback); (5) per-item truncation (`max_chars_per_item=120`) with explicit `[节选 shown/orig字]` markers, provenance tags (`[原话/...]` strictly for `is_verbatim` or non-`llm_split` `user_quote`, `[llm_split/...]` for rewritten parts), anti-paraphrase notice, and non-blocking `recall_logs` recording (`GET /api/v1/recall-logs`).
   - Ready-to-use templates in [`examples/hooks/claude_code_recall_hook.py`](examples/hooks/claude_code_recall_hook.py) and [`examples/hooks/telegram_bridge_recall_hook.py`](examples/hooks/telegram_bridge_recall_hook.py).
@@ -55,7 +65,8 @@ cp .env.example .env
 rosemary serve --host 0.0.0.0 --port 8000
 ```
 
-HTTP & MCP endpoints (protected by `Authorization: Bearer <token>` or `?token=<token>`):
+HTTP, Web Dashboard & MCP endpoints (API/MCP protected by `Authorization: Bearer <token>` or `?token=<token>`):
+- **Web Dashboard**: `http://<host>:8000/` or `http://<host>:8000/dashboard` (static shell is public; unlock with a token from `ROSEMARY_AUTH_TOKENS` to access `/api/v1/dashboard/*`)
 - **MCP Streamable HTTP**: `http://<host>:8000/mcp` (set `ROSEMARY_MCP_STATELESS_HTTP=true` behind remote proxies or non-sticky MCP connectors)
 - **MCP stdio**: `rosemary stdio`
 - **Unified REST API**: `POST /api/v1/{wake,ink,leaf,recall,mend,bookmark,remind,postcard}`, `GET /api/v1/conflicts`, & `GET /api/v1/recall-logs`
@@ -80,7 +91,7 @@ docker run -d \
 
 | Command | Description |
 |---|---|
-| `rosemary serve [--host 0.0.0.0] [--port 8000]` | Start single-process FastAPI HTTP + `/mcp` + `/api/v1/*` + `/recall-hook` server (log redaction, `.backup_tmp/` cleanup, `ROSEMARY_MCP_STATELESS_HTTP`, embedded maintenance worker) |
+| `rosemary serve [--host 0.0.0.0] [--port 8000]` | Start single-process FastAPI HTTP + Web Dashboard (`/` & `/dashboard`) + `/mcp` + `/api/v1/*` + `/recall-hook` server (log redaction, `.backup_tmp/` cleanup, `ROSEMARY_MCP_STATELESS_HTTP`, embedded maintenance worker) |
 | `rosemary stdio` | Run MCP server over stdio |
 | `rosemary worker [--once \| --drain] [--max-jobs 100]` | Run async derivation & summary worker |
 | `rosemary backup --output <path.db>` | Create verified hot SQLite snapshot (`VACUUM INTO` + `PRAGMA integrity_check`), update `last_backup_at`, print SHA-256 |
