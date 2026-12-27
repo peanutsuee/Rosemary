@@ -3522,6 +3522,29 @@ def dashboard_retry_queue(
     return {"ok": True, "retried_count": retried}
 
 
+def dashboard_rebuild_recent_summaries(
+    service: RosemaryService,
+    *,
+    days: int = 35,
+    include_dark: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1 or days > 365:
+        raise ValidationError(
+            "days must be an integer between 1 and 365",
+            code="invalid_days",
+        )
+    from rosemary.summaries import mark_recent_summaries_for_rebuild
+
+    tracks: tuple[str, ...] = ("light", "full") if include_dark else ("light",)
+    res = mark_recent_summaries_for_rebuild(
+        service.db,
+        config=service.config,
+        days=days,
+        tracks=tracks,
+    )
+    return {"ok": True, **res}
+
+
 # ---------------------------------------------------------------------------
 # 13c. Settings — Markdown Export ZIP & OB Preview/Commit
 # ---------------------------------------------------------------------------

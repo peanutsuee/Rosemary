@@ -9042,6 +9042,18 @@ class RosemaryService:
             include_dark=include_dark,
         )
 
+    def dashboard_rebuild_recent_summaries(
+        self,
+        *,
+        days: int = 35,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_rebuild_recent_summaries(
+            self,
+            days=days,
+            include_dark=include_dark,
+        )
+
     def dashboard_export_markdown_zip(
         self,
         *,

@@ -174,6 +174,40 @@ def _truncate_clean(text: str, max_chars: int) -> str:
     return cleaned[: max_chars - 1].rstrip() + "…"
 
 
+def _truncate_sentence_clean(text: str, max_chars: int) -> str:
+    """Truncate text cleanly at sentence/clause boundaries before falling back to ellipsis."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 1:
+        return cleaned[:max_chars]
+
+    window = cleaned[:max_chars]
+    min_sent_pos = int(max_chars * 0.55)
+    last_sent = -1
+    for ch in ("。", "！", "？", "!", "?"):
+        pos = window.rfind(ch)
+        if pos > last_sent:
+            last_sent = pos
+    if last_sent >= min_sent_pos:
+        return window[: last_sent + 1].rstrip()
+
+    min_clause_pos = int(max_chars * 0.65)
+    last_clause = -1
+    for ch in ("；", "，", ";", ","):
+        pos = window.rfind(ch)
+        if pos > last_clause:
+            last_clause = pos
+    if last_clause >= min_clause_pos:
+        prefix = window[:last_clause].rstrip()
+        if prefix and len(prefix) + 1 <= max_chars:
+            return prefix + "。"
+        if prefix:
+            return prefix
+
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
 def normalize_cues(
     raw_cues: Any,
     *,
@@ -201,26 +235,60 @@ def normalize_cues(
     return cleaned
 
 
-def _one_sentence(text: str, max_chars: int = 120) -> str:
+def _one_sentence(text: str, max_chars: int = 80) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
     if not cleaned:
         return ""
     parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
     first = parts[0] if parts else cleaned
-    return _truncate_clean(first, max_chars)
+    return _truncate_sentence_clean(first, max_chars)
 
 
-def _merge_key_points(existing: Sequence[str], keep_longer_items: Sequence[str]) -> list[str]:
-    merged: list[str] = []
-    seen: set[str] = set()
-    for raw in [*keep_longer_items, *existing]:
+def _merge_key_points(
+    existing: Sequence[str],
+    keep_longer_items: Sequence[str],
+    *,
+    max_total_with_ordinary: int = 5,
+    ordinary_max_chars: int = 40,
+    anchor_max_chars: int = 80,
+) -> list[str]:
+    anchors: list[str] = []
+    seen_anchors: set[str] = set()
+    for raw in keep_longer_items:
         if not isinstance(raw, str):
             continue
-        point = _one_sentence(raw)
-        if point and point not in seen:
-            seen.add(point)
-            merged.append(point)
-    return merged
+        point = _one_sentence(raw, anchor_max_chars)
+        key = point.casefold()
+        if point and key not in seen_anchors:
+            seen_anchors.add(key)
+            anchors.append(point)
+
+    remaining_slots = max(0, max_total_with_ordinary - len(anchors))
+    if remaining_slots == 0:
+        return anchors
+
+    ordinary: list[str] = []
+    seen_ordinary: set[str] = set()
+    for raw in existing:
+        if not isinstance(raw, str):
+            continue
+        point = _one_sentence(raw, ordinary_max_chars)
+        if not point:
+            continue
+        key = point.casefold()
+        if key in seen_anchors or key in seen_ordinary:
+            continue
+        if any(
+            (len(point) >= 6 and point in anchor) or (len(anchor) >= 6 and anchor in point)
+            for anchor in anchors
+        ):
+            continue
+        seen_ordinary.add(key)
+        ordinary.append(point)
+        if len(ordinary) >= remaining_slots:
+            break
+
+    return [*anchors, *ordinary]
 
 
 def rule_split_segment(
@@ -370,11 +438,11 @@ class RuleBasedLLMProvider:
 
         anchor_prefix = f"【重点】{'；'.join(key_points)}。" if key_points else ""
         fine_raw = f"{anchor_prefix}{body}".strip() if anchor_prefix else body
-        coarse_raw = f"{anchor_prefix}{_one_sentence(body, 140)}".strip() if anchor_prefix else body
+        coarse_raw = f"{anchor_prefix}{_one_sentence(body, 110)}".strip() if anchor_prefix else body
 
         return {
-            "fine_text": _truncate_clean(fine_raw, 500),
-            "coarse_text": _truncate_clean(coarse_raw, 180),
+            "fine_text": _truncate_sentence_clean(fine_raw, 320),
+            "coarse_text": _truncate_sentence_clean(coarse_raw, 140),
             "key_points": key_points,
         }
 
@@ -432,8 +500,8 @@ class RuleBasedLLMProvider:
         )
 
         return {
-            "fine_text": _truncate_clean(fine_raw, 500),
-            "coarse_text": _truncate_clean(coarse_raw, 180),
+            "fine_text": _truncate_sentence_clean(fine_raw, 320),
+            "coarse_text": _truncate_sentence_clean(coarse_raw, 140),
             "key_points": key_points,
         }
 
@@ -462,7 +530,7 @@ class RuleBasedLLMProvider:
         coarse_raw = f"{anchor_prefix}{joined}".strip() if anchor_prefix and anchor_prefix not in joined else joined
 
         return {
-            "coarse_text": _truncate_clean(coarse_raw, 500),
+            "coarse_text": _truncate_sentence_clean(coarse_raw, 350),
             "key_points": key_points,
         }
 
@@ -845,10 +913,13 @@ class OpenAICompatibleLLMProvider:
     ) -> dict[str, Any]:
         system_prompt = (
             "你是 Rosemary 日记摘要生成器（只读派生，不改变密级）。"
-            "请根据单日日记生成细日摘要（fine_text，<=500字）、粗日摘要（coarse_text，<=180字）"
-            "和关键锚点清单（key_points，每条<=1句，必须完整保住所有 keep_longer_items 核心信息）。"
-            "并在细日摘要（fine_text）末尾用极简一句话保留当天的「收尾心境/未完话头」，"
-            "方便次日自然接续，整体仍<=500字。"
+            "直接沿用原文里的人名或称呼（如婷、澄等），保持与原文一致的视角，"
+            "不要改写成“用户/AI/助手”，也不要擅自切换人称。"
+            "请根据单日日记生成："
+            "1) 细日摘要（fine_text）：精炼提炼当天核心脉络，建议 180–260 字，严禁超过 320 字，必须以完整句收尾；"
+            "末尾用极简一句话保留当天的「收尾心境/未完话头」（格式如「收尾心境：...」），方便次日自然接续，整体仍<=320字；"
+            "2) 粗日摘要（coarse_text）：精简为 80–120 字，严禁超过 140 字，完整句收尾；"
+            "3) 关键锚点清单（key_points）：仅提炼 3–5 条核心要点，每条<=30字（必须完整保住所有 keep_longer_items 核心信息）。"
             '只输出 JSON：{"fine_text": "...", "coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(
@@ -875,8 +946,12 @@ class OpenAICompatibleLLMProvider:
         diary_date: str,
     ) -> dict[str, Any]:
         system_prompt = (
-            "你是 Rosemary 超长单日摘要的 Map 阶段生成器。请提炼当前分段的细摘要、粗摘要与 key_points，"
-            "必须完整保留所有 keep_longer_items。"
+            "你是 Rosemary 超长单日摘要的 Map 阶段生成器。"
+            "直接沿用原文里的人名或称呼（如婷、澄等），保持与原文一致的视角，"
+            "不要改写成“用户/AI/助手”，也不要擅自切换人称。"
+            "请简明提炼当前分段的细摘要（fine_text，<=260字，完整句收尾）、"
+            "粗摘要（coarse_text，<=120字，完整句收尾）与 key_points"
+            "（普通要点 3–5 条、每条<=30字，必须完整保留所有 keep_longer_items）。"
             '只输出 JSON：{"fine_text": "...", "coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(
@@ -903,10 +978,14 @@ class OpenAICompatibleLLMProvider:
         diary_date: str,
     ) -> dict[str, Any]:
         system_prompt = (
-            "你是 Rosemary 超长单日摘要的 Reduce 阶段合并器。请合并各分段摘要为最终单日摘要："
-            "fine_text（<=500字）、coarse_text（<=180字）、key_points（每条<=1句，必保所有 keep_longer_items）。"
-            "并在细日摘要（fine_text）末尾用极简一句话保留当天的「收尾心境/未完话头」，"
-            "方便次日自然接续，整体仍<=500字。"
+            "你是 Rosemary 超长单日摘要的 Reduce 阶段合并器。"
+            "直接沿用原文里的人名或称呼（如婷、澄等），保持与原文一致的视角，"
+            "不要改写成“用户/AI/助手”，也不要擅自切换人称。"
+            "请合并各分段摘要为最终单日摘要："
+            "fine_text 精炼提炼核心脉络（建议 180–260 字，严禁超过 320 字，完整句收尾；"
+            "末尾用极简一句话保留当天的「收尾心境/未完话头」，格式如「收尾心境：...」，方便次日自然接续，整体仍<=320字）、"
+            "coarse_text（精简为 80–120 字，严禁超过 140 字，完整句收尾）、"
+            "key_points（仅提炼 3–5 条核心要点，每条<=30字，必须完整保住所有 keep_longer_items）。"
             '只输出 JSON：{"fine_text": "...", "coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(
@@ -934,8 +1013,12 @@ class OpenAICompatibleLLMProvider:
         track: str,
     ) -> dict[str, Any]:
         system_prompt = (
-            "你是 Rosemary 自然周摘要生成器。严格只基于输入的每日已封账粗摘要与 key_points 浓缩本周："
-            "输出 coarse_text（<=500字）和 key_points（每条<=1句，必须保留全部 keep_longer_items）。"
+            "你是 Rosemary 自然周摘要生成器。"
+            "直接沿用原文里的人名或称呼（如婷、澄等），保持与原文一致的视角，"
+            "不要改写成“用户/AI/助手”，也不要擅自切换人称。"
+            "严格基于输入的每日已封账粗摘要与 key_points 提炼本周主线，不要写成逐日流水账："
+            "输出 coarse_text（建议 200–300 字，严禁超过 350 字，完整句收尾）和 "
+            "key_points（仅提炼 3–5 条本周核心脉络，每条<=30字，必须保留全部 keep_longer_items）。"
             '只输出 JSON：{"coarse_text": "...", "key_points": ["..."]}。'
         )
         user_prompt = json.dumps(

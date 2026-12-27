@@ -251,6 +251,7 @@ def _cmd_seal_summaries(args: argparse.Namespace) -> int:
         config=service.config,
         llm_provider=service.summary_llm_provider,
         now=args.now,
+        force_days=args.force_days,
     )
     _print_json(result)
     return 0
@@ -410,6 +411,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seal overdue past day and natural-week summaries.",
     )
     p_seal.add_argument("--now", default=None, help="Optional ISO8601 timestamp override.")
+    p_seal.add_argument(
+        "--force-days",
+        type=int,
+        default=None,
+        help="Force regenerate & reseal day/week summaries for the past N days (e.g. 35).",
+    )
     p_seal.set_defaults(handler=_cmd_seal_summaries)
 
     return parser

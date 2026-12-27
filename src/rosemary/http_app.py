@@ -320,6 +320,11 @@ class DashboardQueueRetryRequest(BaseModel):
     include_dark: bool = False
 
 
+class DashboardRebuildSummariesRequest(BaseModel):
+    days: int = Field(default=35, ge=1, le=365)
+    include_dark: bool = False
+
+
 class DashboardExportMarkdownRequest(BaseModel):
     include_dark: bool = False
     include_archived: bool = True
@@ -1646,6 +1651,18 @@ def create_app(
         return service.dashboard_retry_queue(
             job_id=payload.job_id,
             entry_id=payload.entry_id,
+            include_dark=payload.include_dark,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/summaries/rebuild",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_rebuild_summaries(
+        payload: DashboardRebuildSummariesRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_rebuild_recent_summaries(
+            days=payload.days,
             include_dark=payload.include_dark,
         )
 

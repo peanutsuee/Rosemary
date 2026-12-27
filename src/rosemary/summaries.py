@@ -18,15 +18,22 @@ from rosemary.errors import ValidationError
 from rosemary.providers import LLMProvider, RuleBasedLLMProvider
 from rosemary.time_utils import DEFAULT_DAY_CUTOFF, compute_diary_date, iso_week_key, monday_of, now_iso
 
-FINE_TEXT_MAX_CHARS = 500
-COARSE_DAY_MAX_CHARS = 180
-COARSE_WEEK_MAX_CHARS = 500
+FINE_TEXT_MAX_CHARS = 320
+COARSE_DAY_MAX_CHARS = 140
+COARSE_WEEK_MAX_CHARS = 350
+MAX_SUMMARY_KEY_POINTS = 5
+SUMMARY_KEY_POINT_MAX_CHARS = 40
+KEEP_LONGER_KEY_POINT_MAX_CHARS = 80
 MAP_REDUCE_CHAR_THRESHOLD = 10_000
 MAP_REDUCE_CHUNK_CHARS = 4_000
 
 _VALID_TRACKS = frozenset({"light", "full"})
 _ISO_WEEK_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
 _SENTENCE_END_RE = re.compile(r"(?<=[。！？!?；;\n])")
+_CLOSING_MOOD_LINE_RE = re.compile(r"^(?:收尾心境|未完话头|收尾状态|心境收尾)\s*[：:]")
+_CLOSING_MOOD_TAIL_RE = re.compile(
+    r"(?:(?:\n|[ \t]+)|(?<=[。！？!?]))((?:收尾心境|未完话头|收尾状态|心境收尾)\s*[：:]\s*[^\n]+)$"
+)
 
 
 @dataclass(frozen=True)
@@ -128,21 +135,82 @@ def compute_wake_windows(current_business_date: date | str) -> WakeWindows:
     )
 
 
+def _truncate_at_boundary(text: str, max_chars: int) -> str:
+    """Truncate text cleanly at sentence/clause boundaries before falling back to ellipsis."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return text[:max_chars]
+
+    window = text[:max_chars]
+    min_sent_pos = int(max_chars * 0.55)
+    last_sent = -1
+    for ch in ("。", "！", "？", "!", "?"):
+        pos = window.rfind(ch)
+        if pos > last_sent:
+            last_sent = pos
+    if last_sent >= min_sent_pos:
+        return window[: last_sent + 1].rstrip()
+
+    min_clause_pos = int(max_chars * 0.65)
+    last_clause = -1
+    for ch in ("；", "，", ";", ","):
+        pos = window.rfind(ch)
+        if pos > last_clause:
+            last_clause = pos
+    if last_clause >= min_clause_pos:
+        prefix = window[:last_clause].rstrip()
+        if prefix and len(prefix) + 1 <= max_chars:
+            return prefix + "。"
+        if prefix:
+            return prefix
+
+    return text[: max_chars - 1].rstrip() + "…"
+
+
 def _cap_text(text: str | None, max_chars: int) -> str | None:
     if text is None:
         return None
-    cleaned = re.sub(r"\s+", " ", str(text)).strip()
+    raw_lines = [re.sub(r"[ \t\r\f\v]+", " ", line).strip() for line in str(text).splitlines()]
+    non_empty = [line for line in raw_lines if line]
+    if not non_empty:
+        return None
+
+    parts_joined: list[str] = []
+    for idx, line in enumerate(non_empty):
+        if idx > 0 and _CLOSING_MOOD_LINE_RE.match(line):
+            parts_joined.append("\n" + line)
+        elif idx > 0:
+            parts_joined.append(" " + line)
+        else:
+            parts_joined.append(line)
+    cleaned = "".join(parts_joined).strip()
     if not cleaned:
         return None
     if len(cleaned) <= max_chars:
         return cleaned
     if max_chars <= 1:
         return cleaned[:max_chars]
-    return cleaned[: max_chars - 1].rstrip() + "…"
+
+    # Prefer keeping a trailing closing-mood cue intact when truncating the main body is feasible.
+    mood_match = _CLOSING_MOOD_TAIL_RE.search(cleaned)
+    if mood_match is not None:
+        tail = mood_match.group(1).strip()
+        body = cleaned[: mood_match.start()].rstrip()
+        raw_sep = cleaned[mood_match.start() : mood_match.start(1)]
+        sep = "\n" if "\n" in raw_sep else (" " if raw_sep else "")
+        budget = max_chars - len(sep) - len(tail)
+        if body and len(tail) <= int(max_chars * 0.4) and budget >= max(20, int(max_chars * 0.45)):
+            trimmed_body = _truncate_at_boundary(body, budget)
+            combined = f"{trimmed_body}{sep}{tail}"
+            if len(combined) <= max_chars:
+                return combined
+
+    return _truncate_at_boundary(cleaned, max_chars)
 
 
-def _normalize_key_point(text: str, max_chars: int = 120) -> str:
-    cleaned = re.sub(r"\s+", " ", text).strip()
+def _normalize_key_point(text: str, max_chars: int = SUMMARY_KEY_POINT_MAX_CHARS) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text)).strip()
     if not cleaned:
         return ""
     pieces = [p.strip() for p in _SENTENCE_END_RE.split(cleaned) if p.strip()]
@@ -154,29 +222,47 @@ def _preserve_keep_longer_points(
     generated_points: Sequence[Any],
     keep_longer_items: Sequence[str],
 ) -> list[str]:
-    """Guarantee every keep_longer anchor survives in key_points (each <= 1 sentence)."""
-    normalized_generated = [
-        _normalize_key_point(str(p)) for p in generated_points if isinstance(p, str) and p.strip()
-    ]
-    result: list[str] = []
-    seen: set[str] = set()
-
-    for kp in normalized_generated:
-        if kp and kp not in seen:
-            seen.add(kp)
-            result.append(kp)
-
+    """Preserve 100% of keep_longer anchors and cap ordinary AI points to MAX_SUMMARY_KEY_POINTS."""
+    anchors: list[str] = []
+    seen_anchors: set[str] = set()
     for raw_anchor in keep_longer_items:
-        anchor = _normalize_key_point(raw_anchor)
+        if not isinstance(raw_anchor, str) or not raw_anchor.strip():
+            continue
+        anchor = _normalize_key_point(raw_anchor, max_chars=KEEP_LONGER_KEY_POINT_MAX_CHARS)
         if not anchor:
             continue
-        # Check if already clearly preserved in existing key_points.
-        already_covered = any(anchor in existing or existing in anchor for existing in result)
-        if not already_covered and anchor not in seen:
-            seen.add(anchor)
-            result.append(anchor)
+        key = anchor.casefold()
+        if key not in seen_anchors:
+            seen_anchors.add(key)
+            anchors.append(anchor)
 
-    return result
+    remaining_ordinary = max(0, MAX_SUMMARY_KEY_POINTS - len(anchors))
+    if remaining_ordinary == 0:
+        return anchors
+
+    ordinary: list[str] = []
+    seen_ordinary: set[str] = set()
+    for raw_point in generated_points:
+        if not isinstance(raw_point, str) or not raw_point.strip():
+            continue
+        kp = _normalize_key_point(raw_point, max_chars=SUMMARY_KEY_POINT_MAX_CHARS)
+        if not kp:
+            continue
+        key = kp.casefold()
+        if key in seen_anchors or key in seen_ordinary:
+            continue
+        already_covered = any(
+            (len(kp) >= 6 and kp in anchor) or (len(anchor) >= 6 and anchor in kp)
+            for anchor in anchors
+        )
+        if already_covered:
+            continue
+        seen_ordinary.add(key)
+        ordinary.append(kp)
+        if len(ordinary) >= remaining_ordinary:
+            break
+
+    return [*anchors, *ordinary]
 
 
 def _hash_payload(payload: Any) -> str:
@@ -494,8 +580,8 @@ def generate_day_summary(
     """Generate and persist a single-day summary on an independent track ('light' or 'full').
 
     - Automatically triggers Map-Reduce when total raw text > 10,000 chars.
-    - Enforces length caps: fine_text <= 500, coarse_text <= 180.
-    - Preserves all keep_longer=1 anchors in key_points.
+    - Enforces length caps: fine_text <= 320, coarse_text <= 140.
+    - Preserves all keep_longer=1 anchors in key_points (ordinary AI points capped at 5).
     - Re-verifies `source_hash` inside BEGIN IMMEDIATE before committing; discards stale
       computations, wipes to dirty, and re-enqueues `refresh_summary` on any mismatch.
     - Respects `allow_external_dark_derivation`: forces local `RuleBasedLLMProvider` on `full`
@@ -858,6 +944,210 @@ def generate_week_summary(
     return result
 
 
+def mark_recent_summaries_for_rebuild(
+    db: Database,
+    *,
+    config: RosemaryConfig,
+    days: int = 35,
+    tracks: tuple[str, ...] = ("light", "full"),
+    now: str | datetime | None = None,
+) -> dict[str, Any]:
+    """Mark past-N-days day/week summaries dirty and enqueue async refresh_summary jobs for DerivationWorker."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValidationError(f"days must be an integer >= 1, got {days!r}", code="invalid_days")
+
+    ordered_tracks = list(dict.fromkeys(tracks))
+    if not ordered_tracks:
+        raise ValidationError("tracks must be non-empty", code="invalid_track")
+    for track in ordered_tracks:
+        if track not in _VALID_TRACKS:
+            raise ValidationError(f"Invalid track {track!r}; expected 'light' or 'full'", code="invalid_track")
+
+    if now is not None and now != "":
+        from rosemary.time_utils import to_user_tz
+
+        ts = to_user_tz(now, config.user_tz).isoformat(timespec="seconds")
+    else:
+        ts = now_iso(config.user_tz)
+
+    today_str = compute_diary_date(ts, config.user_tz, config.day_cutoff)
+    today_date = date.fromisoformat(today_str)
+    cutoff_date_obj = today_date - timedelta(days=int(days))
+    cutoff_date = cutoff_date_obj.isoformat()
+
+    marked_days_count = 0
+    marked_weeks_count = 0
+    enqueued_jobs_count = 0
+
+    def _enqueue_refresh_if_idle(
+        conn: sqlite3.Connection,
+        *,
+        granularity: str,
+        period_key: str,
+        track: str,
+        priority: int,
+    ) -> bool:
+        dedup_key = f"refresh_summary:{granularity}:{period_key}:{track}"
+        existing = conn.execute(
+            "SELECT status FROM jobs WHERE dedup_key = ?",
+            (dedup_key,),
+        ).fetchone()
+        if existing is not None and existing["status"] in ("pending", "running"):
+            return False
+
+        payload_json = json.dumps(
+            {
+                "granularity": granularity,
+                "period_key": period_key,
+                "track": track,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        job_id = f"job_{uuid.uuid4().hex[:16]}"
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, job_type, dedup_key, payload_json, priority,
+                status, attempts, max_attempts, next_run_at, last_error,
+                created_at, updated_at
+            )
+            VALUES (?, 'refresh_summary', ?, ?, ?, 'pending', 0, 3, ?, NULL, ?, ?)
+            ON CONFLICT(dedup_key) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                priority     = excluded.priority,
+                status       = 'pending',
+                attempts     = 0,
+                last_error   = NULL,
+                next_run_at  = excluded.next_run_at,
+                updated_at   = excluded.updated_at
+            """,
+            (job_id, dedup_key, payload_json, priority, ts, ts, ts),
+        )
+        return True
+
+    with db.write_tx() as conn:
+        for track in ordered_tracks:
+            sens_clause = "AND p.sensitivity = 'light'" if track == "light" else ""
+            active_part_days = {
+                str(r["diary_date"])
+                for r in conn.execute(
+                    f"""
+                    SELECT DISTINCT d.diary_date
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    JOIN documents d ON d.id = e.doc_id
+                    WHERE d.doc_type = 'diary'
+                      AND d.diary_date IS NOT NULL
+                      AND d.diary_date >= ?
+                      AND d.diary_date < ?
+                      AND d.deleted_at IS NULL
+                      AND e.deleted_at IS NULL
+                      AND p.deleted_at IS NULL
+                      {sens_clause}
+                    """,
+                    (cutoff_date, today_str),
+                ).fetchall()
+            }
+            existing_day_rows = {
+                str(r["period_key"])
+                for r in conn.execute(
+                    """
+                    SELECT period_key
+                    FROM summaries
+                    WHERE granularity = 'day'
+                      AND track = ?
+                      AND period_key >= ?
+                      AND period_key < ?
+                    """,
+                    (track, cutoff_date, today_str),
+                ).fetchall()
+            }
+            target_days = sorted(active_part_days | existing_day_rows)
+
+            for day_str in target_days:
+                conn.execute(
+                    """
+                    INSERT INTO summaries (
+                        granularity, period_key, track, fine_text, coarse_text,
+                        key_points_json, status, source_hash, entry_count, updated_at
+                    )
+                    VALUES ('day', ?, ?, NULL, NULL, NULL, 'dirty', NULL, 0, ?)
+                    ON CONFLICT(granularity, period_key, track) DO UPDATE SET
+                        status     = 'dirty',
+                        updated_at = excluded.updated_at
+                    """,
+                    (day_str, track, ts),
+                )
+                marked_days_count += 1
+                if _enqueue_refresh_if_idle(
+                    conn,
+                    granularity="day",
+                    period_key=day_str,
+                    track=track,
+                    priority=5,
+                ):
+                    enqueued_jobs_count += 1
+
+            target_weeks_set: set[str] = set()
+            for day_str in target_days:
+                wk = iso_week_key(day_str)
+                wk_days = iso_week_dates(wk)
+                if wk_days[-1] < today_date and wk_days[-1] >= cutoff_date_obj:
+                    target_weeks_set.add(wk)
+
+            existing_week_rows = conn.execute(
+                """
+                SELECT period_key
+                FROM summaries
+                WHERE granularity = 'week'
+                  AND track = ?
+                """,
+                (track,),
+            ).fetchall()
+            for r in existing_week_rows:
+                wk = str(r["period_key"])
+                try:
+                    wk_days = iso_week_dates(wk)
+                except ValidationError:
+                    continue
+                if cutoff_date_obj <= wk_days[-1] < today_date:
+                    target_weeks_set.add(wk)
+
+            for wk in sorted(target_weeks_set):
+                conn.execute(
+                    """
+                    INSERT INTO summaries (
+                        granularity, period_key, track, fine_text, coarse_text,
+                        key_points_json, status, source_hash, entry_count, updated_at
+                    )
+                    VALUES ('week', ?, ?, NULL, NULL, NULL, 'dirty', NULL, 0, ?)
+                    ON CONFLICT(granularity, period_key, track) DO UPDATE SET
+                        status     = 'dirty',
+                        updated_at = excluded.updated_at
+                    """,
+                    (wk, track, ts),
+                )
+                marked_weeks_count += 1
+                if _enqueue_refresh_if_idle(
+                    conn,
+                    granularity="week",
+                    period_key=wk,
+                    track=track,
+                    priority=6,
+                ):
+                    enqueued_jobs_count += 1
+
+    return {
+        "days": int(days),
+        "tracks": ordered_tracks,
+        "cutoff_date": cutoff_date,
+        "marked_days": marked_days_count,
+        "marked_weeks": marked_weeks_count,
+        "enqueued_jobs": enqueued_jobs_count,
+    }
+
+
 def seal_overdue_summaries(
     db: Database,
     *,
@@ -866,8 +1156,20 @@ def seal_overdue_summaries(
     now: str | datetime | None = None,
     tracks: tuple[str, ...] = ("light", "full"),
     include_dirty: bool = True,
+    force_days: int | None = None,
 ) -> dict[str, Any]:
-    """Seal all overdue past diary days (< D) in the wake window (plus dirty/draft days) and past weeks."""
+    """Seal all overdue past diary days (< D) in the wake window (plus dirty/draft days) and past weeks.
+
+    When `force_days` is provided (>= 1), regenerates and reseals all past diary days in
+    `[today - force_days, today)` and their completed past weeks even if already sealed.
+    """
+    if force_days is not None:
+        if isinstance(force_days, bool) or not isinstance(force_days, int) or force_days < 1:
+            raise ValidationError(
+                f"force_days must be an integer >= 1, got {force_days!r}",
+                code="invalid_force_days",
+            )
+
     if now is not None and now != "":
         from rosemary.time_utils import to_user_tz
 
@@ -878,7 +1180,14 @@ def seal_overdue_summaries(
     today_str = compute_diary_date(ts, config.user_tz, config.day_cutoff)
     today_date = date.fromisoformat(today_str)
     windows = compute_wake_windows(today_date)
-    window_start_str = windows.weeks[0].start_date.isoformat()
+    if force_days is not None:
+        force_cutoff_date: date | None = today_date - timedelta(days=int(force_days))
+        force_cutoff_str: str | None = force_cutoff_date.isoformat()
+        window_start_str = min(windows.weeks[0].start_date, force_cutoff_date).isoformat()
+    else:
+        force_cutoff_date = None
+        force_cutoff_str = None
+        window_start_str = windows.weeks[0].start_date.isoformat()
 
     sealed_days: list[tuple[str, str]] = []
     sealed_weeks: list[tuple[str, str]] = []
@@ -921,14 +1230,18 @@ def seal_overdue_summaries(
             if gran == "day" and tr == track and pkey < today_str:
                 if st == "draft" or (include_dirty and st == "dirty"):
                     candidate_days.add(pkey)
+                elif force_cutoff_str is not None and pkey >= force_cutoff_str:
+                    candidate_days.add(pkey)
 
         days_updated_for_weeks: set[str] = set()
         for day_str in sorted(candidate_days):
             cur_status = existing_status.get(("day", day_str, track))
-            if cur_status == "sealed":
-                continue
-            if cur_status == "dirty" and not include_dirty:
-                continue
+            is_forced_day = force_cutoff_str is not None and force_cutoff_str <= day_str < today_str
+            if not is_forced_day:
+                if cur_status == "sealed":
+                    continue
+                if cur_status == "dirty" and not include_dirty:
+                    continue
             day_res = generate_day_summary(
                 db,
                 diary_date=day_str,
@@ -944,7 +1257,7 @@ def seal_overdue_summaries(
                 days_updated_for_weeks.add(iso_week_key(day_str))
                 existing_status[("day", day_str, track)] = "sealed"
 
-        # Seal the 3 completed past natural weeks in the wake window (plus any dirty past weeks)
+        # Seal the 3 completed past natural weeks in the wake window (plus any dirty/forced past weeks)
         target_weeks: list[str] = [w.week_key for w in windows.weeks]
         for wk in sorted(days_updated_for_weeks):
             wk_days = iso_week_dates(wk)
@@ -953,15 +1266,22 @@ def seal_overdue_summaries(
         for (gran, pkey, tr), st in list(existing_status.items()):
             if gran == "week" and tr == track and pkey not in target_weeks:
                 wk_days = iso_week_dates(pkey)
-                if wk_days[-1] < today_date and (st == "draft" or (include_dirty and st == "dirty")):
+                if wk_days[-1] < today_date and (
+                    st == "draft"
+                    or (include_dirty and st == "dirty")
+                    or (force_cutoff_date is not None and wk_days[-1] >= force_cutoff_date)
+                ):
                     target_weeks.append(pkey)
 
         for wk in sorted(set(target_weeks)):
             cur_status = existing_status.get(("week", wk, track))
-            if cur_status == "sealed" and wk not in days_updated_for_weeks:
-                continue
-            if cur_status == "dirty" and not include_dirty:
-                continue
+            wk_days = iso_week_dates(wk)
+            is_forced_week = force_cutoff_date is not None and force_cutoff_date <= wk_days[-1] < today_date
+            if not is_forced_week:
+                if cur_status == "sealed" and wk not in days_updated_for_weeks:
+                    continue
+                if cur_status == "dirty" and not include_dirty:
+                    continue
             week_res = generate_week_summary(
                 db,
                 week_key=wk,

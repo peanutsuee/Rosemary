@@ -224,6 +224,21 @@ class TokenRedactionFilter(logging.Filter):
         )
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.name == "uvicorn.access"
+            and isinstance(record.args, tuple)
+            and len(record.args) > 0
+        ):
+            record.args = tuple(
+                redact_text(arg, extra_secrets=self._extra_secrets)
+                if isinstance(arg, str)
+                else arg
+                for arg in record.args
+            )
+            if isinstance(record.msg, str):
+                record.msg = redact_text(record.msg, extra_secrets=self._extra_secrets)
+            return True
+
         try:
             rendered = record.getMessage()
         except Exception:
@@ -368,4 +383,4 @@ class AccessLogRedactionMiddleware:
             elapsed_ms = (time.monotonic() - start_time) * 1000.0
             line = f'{client_ip} "{method} {target}" {status_code} {elapsed_ms:.1f}ms{auth_summary}'
             safe_line = redact_text(line, extra_secrets=self._extra_secrets)
-            self.logger.info(safe_line)
+            self.logger.info("%s", safe_line)

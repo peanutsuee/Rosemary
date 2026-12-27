@@ -1960,6 +1960,23 @@
   .closing-mood span.tag { font-size: 11px; color: var(--accent); font-weight: 600; white-space: nowrap; }
   .key-anchors { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
   .key-anchor-pill { font-size: 11.5px; padding: 3px 8px; border-radius: 6px; background: rgba(199, 146, 46, 0.14); color: var(--star); font-weight: 500; }
+  .summary-point-pill {
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--paper-soft);
+    border: 1px solid var(--paper-border);
+    color: var(--ink-soft);
+    font-weight: 400;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .summary-point-pill .sp-mark {
+    color: var(--ink-muted);
+    font-size: 10px;
+    line-height: 1;
+  }
 
   .prose-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .prose-title { font-size: 12.5px; font-weight: 600; color: var(--ink-muted); }
@@ -2400,7 +2417,7 @@
     .summary-box { padding: 9px 11px; border-radius: 0 10px 10px 0; }
     .summary-text { line-height: 1.66; }
     .closing-mood { margin-top: 6px; padding-top: 6px; }
-    .key-anchor-pill { font-size: var(--fs-meta); padding: 2px 7px; }
+    .key-anchor-pill, .summary-point-pill { font-size: var(--fs-meta); padding: 2px 7px; }
     .prose-title { font-size: var(--fs-meta); }
     .prose-flow, .brush-canvas { line-height: 1.88; }
     .brush-banner { padding: 8px 10px; font-size: var(--fs-meta); }
@@ -2769,6 +2786,7 @@ const state = {
   obCommitting: false,
   obPreview: null,            // { preview_id, filename, report, darkMap: {} }
   exportingZip: false,
+  rebuildingSummaries: false,
   expandedTrashIds: new Set(),
 };
 
@@ -3912,7 +3930,7 @@ window.openWeek = (mondayKey, calKey, side, rowIdx) => {
       <div class="summary-box">
         <div class="summary-label"><span>周摘要（已封账）</span></div>
         <div class="summary-text" style="white-space:pre-wrap;">${escapeHtml(weekText)}</div>
-        ${kps.length ? `<div class="key-anchors">${kps.map(a => `<span class="key-anchor-pill">★ ${escapeHtml(a)}</span>`).join("")}</div>` : ""}
+        ${kps.length ? `<div class="key-anchors">${kps.map(a => `<span class="summary-point-pill"><span class="sp-mark">◇</span> ${escapeHtml(a)}</span>`).join("")}</div>` : ""}
       </div>
       <div style="font-size:12.5px;color:var(--ink-muted);">点上方高亮这一周里任意一天，可直接切去查看那天的日摘要和荧光笔切片。</div>
     `;
@@ -4203,7 +4221,7 @@ function renderDayDrawer(dateStr) {
         ` : ""}
         ${(sumKeyPoints.length || starredParts.length) ? `
           <div class="key-anchors">
-            ${sumKeyPoints.map(kp => `<span class="key-anchor-pill">★ ${escapeHtml(kp)}</span>`).join("")}
+            ${sumKeyPoints.map(kp => `<span class="summary-point-pill"><span class="sp-mark">◇</span> ${escapeHtml(kp)}</span>`).join("")}
             ${!sumKeyPoints.length ? starredParts.map(sp => `<span class="key-anchor-pill">★ ${escapeHtml(sp.text.slice(0, 26))}${sp.text.length > 26 ? "…" : ""}</span>`).join("") : ""}
           </div>
         ` : ""}
@@ -6384,9 +6402,12 @@ function renderSettingsPagesSync() {
           </div>
 
           <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--paper-border);">
-            <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;">
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span>后台队列</span>
-              <span style="font-size:11.5px;color:var(--ink-muted);">排队 ${Number(queue.pending || 0)} · 运行 ${Number(queue.running || 0)} · 已就绪 ${Number(queue.ready_entries || 0)}</span>
+              <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="font-size:11.5px;font-weight:400;color:var(--ink-muted);">排队 ${Number(queue.pending || 0)} · 运行 ${Number(queue.running || 0)} · 已就绪 ${Number(queue.ready_entries || 0)}</span>
+                <button class="act-btn" type="button" ${state.rebuildingSummaries ? "disabled" : ""} onclick="rebuildRecentSummaries(35)">${state.rebuildingSummaries ? "入队中…" : "重算近 35 天摘要"}</button>
+              </span>
             </div>
             ${queue.failed_jobs && queue.failed_jobs.length ? `
               ${queue.failed_jobs.map(j => `
@@ -6563,6 +6584,34 @@ window.retryQueueJob = async jobId => {
     showToast(`已重新入队 ${Number(res?.retried_count || 0)} 项任务`);
   } catch (e) {
     showToast("重试失败：" + e.message);
+  }
+};
+
+window.rebuildRecentSummaries = async (days = 35) => {
+  const trackLabel = isDarkMode() ? "明+暗" : "明区";
+  const confirmed = window.confirm(
+    `将把近 ${days} 天的日摘要与周摘要（${trackLabel}）标记为待按最新摘要规则重算，并加入后台队列逐步生成。\n\n原有日记正文和荧光笔切片不受影响，确定立即入队吗？`
+  );
+  if (!confirmed) return;
+  state.rebuildingSummaries = true;
+  renderSettingsPagesSync();
+  try {
+    const res = await apiFetch("/api/v1/dashboard/summaries/rebuild", {
+      method: "POST",
+      body: { days, include_dark: isDarkMode() },
+    });
+    cache.calendars = {};
+    cache.days = {};
+    await loadSettingsData(true);
+    const md = Number(res?.marked_days || 0);
+    const mw = Number(res?.marked_weeks || 0);
+    const jobs = Number(res?.enqueued_jobs || 0);
+    showToast(`已标记重算：${md} 天日摘要、${mw} 周摘要，新入队 ${jobs} 项任务`);
+  } catch (e) {
+    if (e.status !== 401) showToast("重算摘要入队失败：" + e.message);
+  } finally {
+    state.rebuildingSummaries = false;
+    if (state.tab === "settings") renderSettingsPagesSync();
   }
 };
 
