@@ -1882,9 +1882,10 @@ def _parse_person_from_line(
 def _compute_deterministic_coords(idx: int, total: int, person_id: str) -> tuple[float, float]:
     n = max(total, 1)
     angle = (2.0 * math.pi * idx / n) - (math.pi / 2.0)
-    # Slight deterministic radius jitter based on id hash
+    # Slight deterministic radius jitter based on id hash; keep >= 32 so center-to-node
+    # relation pills stay well clear of the center node avatar ring on desktop & mobile.
     h = int(hashlib.sha256(person_id.encode("utf-8")).hexdigest()[:4], 16)
-    radius = 22.0 + (h % 13)  # 22..34 -> stays comfortably inside [15..85]
+    radius = 32.0 + (h % 4)  # 32..35 -> stays comfortably inside [15..85]
     x = round(max(15.0, min(85.0, 50.0 + radius * math.cos(angle))), 1)
     y = round(max(15.0, min(85.0, 50.0 + radius * math.sin(angle))), 1)
     return x, y

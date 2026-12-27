@@ -2062,6 +2062,9 @@
     border: 1px solid var(--paper-border);
     color: var(--ink-muted);
     white-space: nowrap;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     pointer-events: none;
     z-index: 3;
   }
@@ -5289,6 +5292,51 @@ function renderPersonDetailHtml(p) {
   `;
 }
 
+function resolvePeopleNodeLayout(shown, centerX = 50, centerY = 50) {
+  const minRx = 28;
+  const minRy = 32;
+  const posMap = new Map();
+  shown.forEach((p, idx) => {
+    const rawX = Number.isFinite(p.x) ? p.x : centerX;
+    const rawY = Number.isFinite(p.y) ? p.y : (centerY - minRy);
+    let dx = rawX - centerX;
+    let dy = rawY - centerY;
+    const norm = Math.hypot(dx / minRx, dy / minRy);
+    if (norm < 1e-3) {
+      const angle = (2 * Math.PI * idx / Math.max(shown.length, 1)) - (Math.PI / 2);
+      dx = minRx * Math.cos(angle);
+      dy = minRy * Math.sin(angle);
+    } else if (norm < 1) {
+      dx /= norm;
+      dy /= norm;
+    }
+    const px = Math.round(Math.max(14, Math.min(86, centerX + dx)) * 10) / 10;
+    const py = Math.round(Math.max(14, Math.min(86, centerY + dy)) * 10) / 10;
+    posMap.set(p.id, { x: px, y: py });
+  });
+  return posMap;
+}
+
+function computeRelationPillPos(centerX, centerY, px, py) {
+  const dx = px - centerX;
+  const dy = py - centerY;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-3) return { x: centerX, y: centerY };
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const rCenterX = 8.0;
+  const rCenterY = uy < 0 ? 12.8 : 11.0;
+  const rPersonX = 7.0;
+  const rPersonY = uy < 0 ? 9.2 : 10.0;
+  const rCenter = Math.hypot(ux * rCenterX, uy * rCenterY);
+  const rPerson = Math.hypot(ux * rPersonX, uy * rPersonY);
+  const t = Math.max(0.5, Math.min(0.62, 0.5 + (rCenter - rPerson) / (2 * dist)));
+  return {
+    x: Math.round((centerX + dx * t) * 10) / 10,
+    y: Math.round((centerY + dy * t) * 10) / 10,
+  };
+}
+
 function renderPeoplePagesSync() {
   const vis = (cache.people && cache.people.people) || [];
   const circles = [...new Set(vis.map(p => p.circle).filter(Boolean))];
@@ -5298,22 +5346,24 @@ function renderPeoplePagesSync() {
   const cur = shown.find(p => p.id === state.selectedPersonId) || null;
 
   const centerX = 50, centerY = 50;
+  const nodePos = resolvePeopleNodeLayout(shown, centerX, centerY);
   let edgesSvg = "";
   let edgePillsHtml = "";
   shown.forEach(p => {
     const active = cur && cur.id === p.id;
-    const px = Number.isFinite(p.x) ? p.x : 50;
-    const py = Number.isFinite(p.y) ? p.y : 25;
+    const pos = nodePos.get(p.id) || { x: 50, y: 18 };
+    const px = pos.x, py = pos.y;
     edgesSvg += `<line class="graph-edge ${active ? 'active-edge' : ''}" x1="${centerX}" y1="${centerY}" x2="${px}" y2="${py}" />`;
     if (p.relation) {
-      const mx = (centerX + px) / 2, my = (centerY + py) / 2;
-      edgePillsHtml += `<span class="graph-edge-pill ${active ? 'active-edge-pill' : ''}" style="left:${mx}%;top:${my}%;">${escapeHtml(p.relation)}</span>`;
+      const pill = computeRelationPillPos(centerX, centerY, px, py);
+      edgePillsHtml += `<span class="graph-edge-pill ${active ? 'active-edge-pill' : ''}" style="left:${pill.x}%;top:${pill.y}%;">${escapeHtml(p.relation)}</span>`;
     }
     (p.peers || []).forEach(pr => {
       if (p.id < pr.to) {
         const tgt = shown.find(x => x.id === pr.to);
         if (tgt) {
-          edgesSvg += `<line class="graph-edge peer-edge" x1="${px}" y1="${py}" x2="${Number.isFinite(tgt.x) ? tgt.x : 50}" y2="${Number.isFinite(tgt.y) ? tgt.y : 75}" />`;
+          const tgtPos = nodePos.get(tgt.id) || { x: 50, y: 82 };
+          edgesSvg += `<line class="graph-edge peer-edge" x1="${px}" y1="${py}" x2="${tgtPos.x}" y2="${tgtPos.y}" />`;
         }
       }
     });
@@ -5359,8 +5409,8 @@ function renderPeoplePagesSync() {
       </div>
       ${shown.map(p => {
         const c = getPersonColors(p);
-        const px = Number.isFinite(p.x) ? p.x : 50;
-        const py = Number.isFinite(p.y) ? p.y : 25;
+        const pos = nodePos.get(p.id) || { x: 50, y: 18 };
+        const px = pos.x, py = pos.y;
         return `
           <button class="graph-node ${cur && cur.id === p.id ? 'selected' : ''}" type="button" draggable="false" style="left:${px}%;top:${py}%;" onclick="selectPerson(${jsArg(p.id)}, true)">
             <div class="node-avatar" style="background:${c.bg};color:${c.fg};">${escapeHtml((p.name || "?").slice(0, 1))}</div>
