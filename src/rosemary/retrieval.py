@@ -66,6 +66,9 @@ _PROSE_KV_KEY_SUFFIXES: tuple[str, ...] = (
 
 RRF_K = 60
 DEFAULT_MIN_VECTOR_SIMILARITY = 0.45
+DEFAULT_LINKED_DIRECTORY_MAX_CHARS = 300
+_LINKED_DIRECTORY_PREFIX = "关联主题目录[可调leaf展开]: "
+_SQL_IN_CHUNK_SIZE = 400
 
 # Cache light boot custom-dict sync per (tokenizer, db_file) keyed by latest boot watermark.
 _LIGHT_BOOT_CACHE: WeakKeyDictionary[
@@ -406,6 +409,403 @@ def _collect_all_lexical_ids(
     return matched
 
 
+def _clean_single_line(text: Any) -> str:
+    if text is None:
+        return ""
+    return " ".join(str(text).split()).strip()
+
+
+def _truncate_inline(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return "…"
+    return text[: max_len - 1].rstrip() + "…"
+
+
+def _iter_chunks(items: Sequence[str], size: int = _SQL_IN_CHUNK_SIZE) -> Iterable[Sequence[str]]:
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
+
+
+def _format_entry_ref(entry_id: str, entry_date: str | None) -> str:
+    clean_eid = _clean_single_line(entry_id)
+    clean_date = _clean_single_line(entry_date)
+    if clean_date:
+        return f"{clean_date} {clean_eid}"
+    return clean_eid
+
+
+def _format_single_topic_chunk(
+    *,
+    slug: str | None,
+    title: str | None,
+    summary_hint: str | None,
+    entry_refs: Sequence[str],
+    budget: int,
+    allow_truncate_label: bool,
+) -> str | None:
+    if budget <= 0:
+        return None
+    clean_slug = _truncate_inline(_clean_single_line(slug), 48)
+    clean_title = _truncate_inline(_clean_single_line(title), 32)
+    clean_hint = _truncate_inline(_clean_single_line(summary_hint), 20)
+
+    if clean_slug and clean_title and clean_title != clean_slug:
+        base_label = f"{clean_slug}「{clean_title}」"
+    else:
+        base_label = clean_slug or clean_title
+    if not base_label:
+        return None
+
+    if len(base_label) > budget:
+        if allow_truncate_label:
+            return _truncate_inline(base_label, budget)
+        return None
+
+    if not entry_refs:
+        if clean_hint:
+            with_hint = f"{base_label}·{clean_hint}"
+            if len(with_hint) <= budget:
+                return with_hint
+        return base_label
+
+    head = base_label
+    total_entries = len(entry_refs)
+    if clean_hint:
+        cand_head = f"{base_label}·{clean_hint}"
+        min_probe = (
+            f"{cand_head}({entry_refs[0]})"
+            if total_entries == 1
+            else f"{cand_head}({entry_refs[0]}…等共{total_entries}条)"
+        )
+        if len(min_probe) <= budget:
+            head = cand_head
+
+    full = f"{head}({', '.join(entry_refs)})"
+    if len(full) <= budget:
+        return full
+
+    tail = f"…等共{total_entries}条"
+    inner_budget = budget - len(head) - 2 - len(tail)
+    picked: list[str] = []
+    used_inner = 0
+    for ref in entry_refs:
+        add_len = len(ref) + (2 if picked else 0)
+        if used_inner + add_len <= inner_budget:
+            picked.append(ref)
+            used_inner += add_len
+        else:
+            break
+
+    if picked:
+        return f"{head}({', '.join(picked)}{tail})"
+
+    count_only = f"{head}(共{total_entries}条)"
+    if len(count_only) <= budget:
+        return count_only
+    return head
+
+
+def _format_topic_directory(
+    topic_items: Sequence[tuple[str | None, str | None, str | None, Sequence[str]]],
+    *,
+    max_chars: int = DEFAULT_LINKED_DIRECTORY_MAX_CHARS,
+) -> str:
+    if not topic_items or max_chars <= 0:
+        return ""
+
+    prefix = _LINKED_DIRECTORY_PREFIX
+    if max_chars <= len(prefix):
+        first_slug, first_title, _, _ = topic_items[0]
+        raw = f"{prefix}{_clean_single_line(first_slug) or _clean_single_line(first_title)}"
+        return _truncate_inline(raw, max_chars)
+
+    body_budget = max_chars - len(prefix)
+    total_topics = len(topic_items)
+    more_suffix = f"…等共{total_topics}个主题"
+    parts: list[str] = []
+    used = 0
+
+    for idx, (slug, title, summary_hint, entry_refs) in enumerate(topic_items):
+        sep_len = 2 if parts else 0
+        is_last = idx == total_topics - 1
+        reserve = 0 if is_last else len(more_suffix)
+        avail_for_rest = body_budget - used - sep_len - reserve
+        if avail_for_rest <= 0:
+            if parts:
+                break
+            avail_for_rest = body_budget
+
+        if is_last:
+            topic_budget = avail_for_rest
+        else:
+            remaining_count = total_topics - idx
+            topic_budget = max(64, avail_for_rest // min(remaining_count, 3))
+            topic_budget = min(topic_budget, avail_for_rest)
+
+        chunk = _format_single_topic_chunk(
+            slug=slug,
+            title=title,
+            summary_hint=summary_hint,
+            entry_refs=entry_refs,
+            budget=topic_budget,
+            allow_truncate_label=(len(parts) == 0),
+        )
+        if chunk is None:
+            break
+        parts.append(chunk)
+        used += sep_len + len(chunk)
+
+    if not parts:
+        first_slug, first_title, _, _ = topic_items[0]
+        fallback = _clean_single_line(first_slug) or _clean_single_line(first_title)
+        return _truncate_inline(f"{prefix}{fallback}", max_chars)
+
+    body = "; ".join(parts)
+    if len(parts) < total_topics:
+        if len(body) + len(more_suffix) <= body_budget:
+            body = body + more_suffix
+        elif body_budget > len(more_suffix):
+            body = body[: body_budget - len(more_suffix)].rstrip(" ;,，") + more_suffix
+        else:
+            body = _truncate_inline(body, body_budget)
+
+    result = _clean_single_line(f"{prefix}{body}")
+    if len(result) > max_chars:
+        result = _truncate_inline(result, max_chars)
+    return result
+
+
+def build_linked_topic_directories(
+    conn: sqlite3.Connection,
+    hits: Sequence[dict[str, Any]],
+    *,
+    include_dark: bool,
+    max_chars: int = DEFAULT_LINKED_DIRECTORY_MAX_CHARS,
+) -> dict[str, str]:
+    """Batch-build compact (<= max_chars) progressive-disclosure directories for linked hits.
+
+    Bidirectionally resolves `topic_entry_links` with strict light/dark & soft-delete isolation:
+    - Case A (diary / non-topic hit): lists visible linked topics and their visible sibling entries.
+    - Case B (topic hit): lists visible linked diary/entries under that topic.
+    Keyed by `part_id` (falling back to `entry_id` if absent); unlinked or fully hidden hits are omitted.
+    """
+    if not hits or max_chars <= 0:
+        return {}
+
+    diary_entry_ids: list[str] = []
+    seen_diary_eids: set[str] = set()
+    topic_doc_ids: list[str] = []
+    seen_topic_dids: set[str] = set()
+
+    for hit in hits:
+        doc_type = str(hit.get("doc_type") or "")
+        if doc_type == "topic":
+            did = str(hit.get("doc_id") or "").strip()
+            if did and did not in seen_topic_dids:
+                seen_topic_dids.add(did)
+                topic_doc_ids.append(did)
+        else:
+            eid = str(hit.get("entry_id") or "").strip()
+            if eid and eid not in seen_diary_eids:
+                seen_diary_eids.add(eid)
+                diary_entry_ids.append(eid)
+
+    if not diary_entry_ids and not topic_doc_ids:
+        return {}
+
+    topic_sens_clause = (
+        ""
+        if include_dark
+        else "AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+    )
+    td_sens_clause = (
+        ""
+        if include_dark
+        else "AND (td.fixed_sensitivity IS NULL OR td.fixed_sensitivity = 'light')"
+    )
+    entry_vis_clause = (
+        ""
+        if include_dark
+        else (
+            "AND (dd.fixed_sensitivity IS NULL OR dd.fixed_sensitivity = 'light') "
+            "AND EXISTS ("
+            "SELECT 1 FROM parts lp "
+            "WHERE lp.entry_id = e.id AND lp.deleted_at IS NULL AND lp.sensitivity = 'light'"
+            ")"
+        )
+    )
+
+    # Batch Query 1: For non-topic hits, resolve visible non-deleted linked topics.
+    topics_by_source_entry: dict[str, list[dict[str, str | None]]] = {}
+    topic_meta_by_id: dict[str, dict[str, str | None]] = {}
+    needed_topic_ids: list[str] = []
+    seen_needed_topics: set[str] = set()
+
+    if diary_entry_ids:
+        for chunk in _iter_chunks(diary_entry_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    l.entry_id AS source_entry_id,
+                    d.id AS topic_doc_id,
+                    d.slug AS topic_slug,
+                    d.title AS topic_title,
+                    d.summary_hint AS topic_summary_hint
+                FROM topic_entry_links l
+                JOIN documents d ON d.id = l.topic_doc_id
+                WHERE l.entry_id IN ({placeholders})
+                  AND d.doc_type = 'topic'
+                  AND d.deleted_at IS NULL
+                  {topic_sens_clause}
+                ORDER BY l.created_at ASC, d.slug ASC, d.id ASC
+                """,
+                list(chunk),
+            ).fetchall()
+            for r in rows:
+                src_eid = str(r["source_entry_id"])
+                tdid = str(r["topic_doc_id"])
+                meta = {
+                    "topic_doc_id": tdid,
+                    "slug": r["topic_slug"],
+                    "title": r["topic_title"],
+                    "summary_hint": r["topic_summary_hint"],
+                }
+                topics_by_source_entry.setdefault(src_eid, []).append(meta)
+                topic_meta_by_id[tdid] = meta
+                if tdid not in seen_needed_topics:
+                    seen_needed_topics.add(tdid)
+                    needed_topic_ids.append(tdid)
+
+    for tdid in topic_doc_ids:
+        if tdid not in seen_needed_topics:
+            seen_needed_topics.add(tdid)
+            needed_topic_ids.append(tdid)
+
+    if not needed_topic_ids:
+        return {}
+
+    # Batch Query 2: For all discovered topics + topic hits, resolve visible linked entries.
+    entries_by_topic: dict[str, list[tuple[str, str | None]]] = {}
+    for chunk in _iter_chunks(needed_topic_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT
+                l.topic_doc_id,
+                td.slug AS topic_slug,
+                td.title AS topic_title,
+                td.summary_hint AS topic_summary_hint,
+                e.id AS entry_id,
+                COALESCE(dd.diary_date, substr(e.occurred_start, 1, 10)) AS entry_date
+            FROM topic_entry_links l
+            JOIN documents td ON td.id = l.topic_doc_id
+            JOIN entries e ON e.id = l.entry_id
+            JOIN documents dd ON dd.id = e.doc_id
+            WHERE l.topic_doc_id IN ({placeholders})
+              AND td.doc_type = 'topic'
+              AND td.deleted_at IS NULL
+              {td_sens_clause}
+              AND e.deleted_at IS NULL
+              AND dd.deleted_at IS NULL
+              {entry_vis_clause}
+            ORDER BY
+                COALESCE(dd.diary_date, substr(e.occurred_start, 1, 10)) DESC,
+                e.occurred_start DESC,
+                e.id ASC
+            """,
+            list(chunk),
+        ).fetchall()
+        for r in rows:
+            tdid = str(r["topic_doc_id"])
+            if tdid not in topic_meta_by_id:
+                topic_meta_by_id[tdid] = {
+                    "topic_doc_id": tdid,
+                    "slug": r["topic_slug"],
+                    "title": r["topic_title"],
+                    "summary_hint": r["topic_summary_hint"],
+                }
+            entries_by_topic.setdefault(tdid, []).append((str(r["entry_id"]), r["entry_date"]))
+
+    directories: dict[str, str] = {}
+    for hit in hits:
+        key = str(hit.get("part_id") or hit.get("entry_id") or "").strip()
+        if not key:
+            continue
+        doc_type = str(hit.get("doc_type") or "")
+        if doc_type == "topic":
+            tdid = str(hit.get("doc_id") or "").strip()
+            linked_entries = entries_by_topic.get(tdid)
+            if not linked_entries:
+                continue
+            meta = topic_meta_by_id.get(tdid) or {
+                "slug": hit.get("doc_slug"),
+                "title": hit.get("doc_title"),
+                "summary_hint": None,
+            }
+            refs = [_format_entry_ref(eid, edate) for eid, edate in linked_entries]
+            directory = _format_topic_directory(
+                [(meta.get("slug"), meta.get("title"), meta.get("summary_hint"), refs)],
+                max_chars=max_chars,
+            )
+            if directory:
+                directories[key] = directory
+        else:
+            eid = str(hit.get("entry_id") or "").strip()
+            linked_topics = topics_by_source_entry.get(eid)
+            if not linked_topics:
+                continue
+            topic_items: list[tuple[str | None, str | None, str | None, list[str]]] = []
+            for tmeta in linked_topics:
+                tdid = str(tmeta.get("topic_doc_id") or "")
+                sibling_refs = [
+                    _format_entry_ref(sib_eid, sib_date)
+                    for sib_eid, sib_date in entries_by_topic.get(tdid, [])
+                    if sib_eid != eid
+                ]
+                topic_items.append(
+                    (
+                        tmeta.get("slug"),
+                        tmeta.get("title"),
+                        tmeta.get("summary_hint"),
+                        sibling_refs,
+                    )
+                )
+            directory = _format_topic_directory(topic_items, max_chars=max_chars)
+            if directory:
+                directories[key] = directory
+
+    return directories
+
+
+def _attach_linked_directories(
+    conn: sqlite3.Connection,
+    results: list[dict[str, Any]],
+    *,
+    include_dark: bool,
+    max_chars: int = DEFAULT_LINKED_DIRECTORY_MAX_CHARS,
+) -> None:
+    if not results:
+        return
+    linked_dirs = build_linked_topic_directories(
+        conn,
+        results,
+        include_dark=include_dark,
+        max_chars=max_chars,
+    )
+    if not linked_dirs:
+        return
+    for hit in results:
+        key = str(hit.get("part_id") or hit.get("entry_id") or "").strip()
+        directory = linked_dirs.get(key)
+        if directory:
+            hit["linked_directory"] = directory
+
+
 def _finalize_recall_hits(
     conn: sqlite3.Connection,
     *,
@@ -486,6 +886,7 @@ def _finalize_recall_hits(
                 context_after=after,
             )
         )
+    _attach_linked_directories(conn, results, include_dark=include_dark)
     return results, len(fused)
 
 
@@ -673,6 +1074,7 @@ def recall_parts(
                         context_after=after,
                     )
                 )
+            _attach_linked_directories(conn, fb_results, include_dark=include_dark)
 
         return {
             "mode": "flashback",
@@ -787,6 +1189,7 @@ def recall_parts(
                         context_after=after,
                     )
                 )
+            _attach_linked_directories(conn, results, include_dark=include_dark)
             return {
                 "mode": mode,
                 "query": query,

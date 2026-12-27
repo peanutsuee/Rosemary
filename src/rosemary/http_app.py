@@ -38,6 +38,10 @@ from rosemary.dashboard_service import UNSET as _DASH_UNSET
 from rosemary.date_hints import extract_explicit_past_date
 from rosemary.errors import NotFoundError, RosemaryError, ValidationError
 from rosemary.mcp_server import create_mcp_server, create_mcp_streamable_http_app
+from rosemary.retrieval import (
+    DEFAULT_LINKED_DIRECTORY_MAX_CHARS,
+    build_linked_topic_directories,
+)
 from rosemary.service import RosemaryService
 from rosemary.summaries import seal_overdue_summaries
 from rosemary.time_utils import compute_diary_date, now_iso
@@ -396,6 +400,12 @@ def _format_recall_hook_context(
                 f"{idx}. [{occurred_display}] ({doc_slug} / {entry_id}) {provenance_tag} "
                 f"{content}{trunc_suffix} [archived: {created_at}]"
             )
+            raw_linked_dir = hit.get("linked_directory")
+            if isinstance(raw_linked_dir, str) and raw_linked_dir.strip():
+                clean_dir = " ".join(raw_linked_dir.split()).strip()
+                if len(clean_dir) > DEFAULT_LINKED_DIRECTORY_MAX_CHARS:
+                    clean_dir = clean_dir[: DEFAULT_LINKED_DIRECTORY_MAX_CHARS - 1].rstrip() + "…"
+                lines.append(f"   ↳ {clean_dir}")
         sections.append("\n".join(lines))
 
     return "\n\n".join(sections)
@@ -455,28 +465,37 @@ def _fetch_date_hint_supplement(
             params,
         ).fetchone()
 
-    if row is None:
-        return None
-    return {
-        "part_id": row["part_id"],
-        "entry_id": row["entry_id"],
-        "doc_id": row["doc_id"],
-        "doc_slug": row["doc_slug"],
-        "doc_type": row["doc_type"],
-        "doc_title": row["doc_title"],
-        "diary_date": row["diary_date"],
-        "source": row["source"],
-        "is_verbatim": bool(row["is_verbatim"]),
-        "author": row["author"],
-        "content": row["content"],
-        "sensitivity": row["sensitivity"],
-        "occurred_start": row["occurred_start"],
-        "recorded_tz": row["recorded_tz"],
-        "occurred_display": f"{row['occurred_start']} ({row['recorded_tz']})",
-        "created_at": row["created_at"],
-        "score": 0.0,
-        "matched_via": ["date_hint"],
-    }
+        if row is None:
+            return None
+        hit: dict[str, Any] = {
+            "part_id": row["part_id"],
+            "entry_id": row["entry_id"],
+            "doc_id": row["doc_id"],
+            "doc_slug": row["doc_slug"],
+            "doc_type": row["doc_type"],
+            "doc_title": row["doc_title"],
+            "diary_date": row["diary_date"],
+            "source": row["source"],
+            "is_verbatim": bool(row["is_verbatim"]),
+            "author": row["author"],
+            "content": row["content"],
+            "sensitivity": row["sensitivity"],
+            "occurred_start": row["occurred_start"],
+            "recorded_tz": row["recorded_tz"],
+            "occurred_display": f"{row['occurred_start']} ({row['recorded_tz']})",
+            "created_at": row["created_at"],
+            "score": 0.0,
+            "matched_via": ["date_hint"],
+        }
+        linked_dirs = build_linked_topic_directories(
+            conn,
+            [hit],
+            include_dark=include_dark,
+        )
+        directory = linked_dirs.get(str(hit["part_id"]))
+        if directory:
+            hit["linked_directory"] = directory
+        return hit
 
 
 def _run_embedded_worker_loop(
@@ -919,28 +938,29 @@ def create_app(
             if pid in seen_part_ids:
                 continue
             seen_part_ids.add(pid)
-            main_candidates.append(
-                {
-                    "part_id": pid,
-                    "entry_id": item["entry_id"],
-                    "doc_id": item["doc_id"],
-                    "doc_slug": item["doc_slug"],
-                    "doc_type": item["doc_type"],
-                    "doc_title": item["doc_title"],
-                    "diary_date": item["diary_date"],
-                    "source": item.get("source"),
-                    "is_verbatim": bool(item.get("is_verbatim", False)),
-                    "author": item.get("author"),
-                    "content": item["content"],
-                    "sensitivity": item["sensitivity"],
-                    "occurred_start": item["occurred_start"],
-                    "recorded_tz": item["recorded_tz"],
-                    "occurred_display": item["occurred_display"],
-                    "created_at": item["created_at"],
-                    "score": item["score"],
-                    "matched_via": item["matched_via"],
-                }
-            )
+            candidate: dict[str, Any] = {
+                "part_id": pid,
+                "entry_id": item["entry_id"],
+                "doc_id": item["doc_id"],
+                "doc_slug": item["doc_slug"],
+                "doc_type": item["doc_type"],
+                "doc_title": item["doc_title"],
+                "diary_date": item["diary_date"],
+                "source": item.get("source"),
+                "is_verbatim": bool(item.get("is_verbatim", False)),
+                "author": item.get("author"),
+                "content": item["content"],
+                "sensitivity": item["sensitivity"],
+                "occurred_start": item["occurred_start"],
+                "recorded_tz": item["recorded_tz"],
+                "occurred_display": item["occurred_display"],
+                "created_at": item["created_at"],
+                "score": item["score"],
+                "matched_via": item["matched_via"],
+            }
+            if item.get("linked_directory"):
+                candidate["linked_directory"] = item["linked_directory"]
+            main_candidates.append(candidate)
 
         # Pure-regex explicit past-date supplement (<= 1 extra snippet, allow_resurface=1)
         hint_date = extract_explicit_past_date(

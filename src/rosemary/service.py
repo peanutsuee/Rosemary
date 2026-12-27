@@ -5361,6 +5361,8 @@ class RosemaryService:
 
             topics: list[dict[str, Any]] = []
             dark_topics: list[dict[str, Any]] = []
+            chronicle: list[dict[str, Any]] = []
+            chronicle_total = 0
             week_summaries: list[dict[str, Any]] = []
             coarse_day_summaries: list[dict[str, Any]] = []
             fine_day_summaries: list[dict[str, Any]] = []
@@ -5375,6 +5377,11 @@ class RosemaryService:
                 if mode == "night":
                     dark_topics = self._wake_load_active_dark_topics(conn)
                     topics = list(dark_topics)
+                chronicle, chronicle_total = self._wake_load_chronicle(
+                    conn,
+                    today_date=today_date,
+                    include_dark=include_dark,
+                )
                 week_summaries = self._wake_load_week_summaries(conn, windows=windows, track=track)
                 coarse_day_summaries, coarse_dirty_days = self._wake_load_day_summaries(
                     conn,
@@ -5478,6 +5485,8 @@ class RosemaryService:
             alert_messages.append(backup_info["warning"])
 
         active_weeks = list(week_summaries)
+        active_chronicle = list(chronicle)
+        chronicle_omitted_count = max(0, chronicle_total - len(chronicle))
         active_coarse = list(coarse_day_summaries)
         active_postcards = list(postcards)
         truncated: list[str] = []
@@ -5491,6 +5500,8 @@ class RosemaryService:
                 boot_docs=boot_docs,
                 topics=topics,
                 dark_topics=dark_topics,
+                chronicle=active_chronicle,
+                chronicle_omitted_count=chronicle_omitted_count,
                 week_summaries=active_weeks,
                 coarse_day_summaries=active_coarse,
                 fine_day_summaries=fine_day_summaries,
@@ -5517,11 +5528,13 @@ class RosemaryService:
         static_text, dynamic_text, rendered_text = _render()
 
         if token_budget is not None and _estimate_tokens(rendered_text) > token_budget:
-            # Strict deterministic DESIGN.md pruning order:
-            # oldest week -> next oldest week -> ... -> oldest coarse day -> ... -> older postcards
+            # Strict deterministic pruning order:
+            # oldest week -> ... -> oldest chronicle item -> ... -> oldest coarse day -> ... -> older postcards
             pruning_queue: deque[tuple[str, str]] = deque()
             for item in active_weeks:
                 pruning_queue.append(("week", item["prune_id"]))
+            for item in active_chronicle:
+                pruning_queue.append(("chronicle", item["prune_id"]))
             for item in active_coarse:
                 pruning_queue.append(("coarse", item["prune_id"]))
             for item in active_postcards:
@@ -5531,6 +5544,8 @@ class RosemaryService:
                 kind, prune_id = pruning_queue.popleft()
                 if kind == "week":
                     active_weeks = [w for w in active_weeks if w["prune_id"] != prune_id]
+                elif kind == "chronicle":
+                    active_chronicle = [ch for ch in active_chronicle if ch["prune_id"] != prune_id]
                 elif kind == "coarse":
                     active_coarse = [c for c in active_coarse if c["prune_id"] != prune_id]
                 elif kind == "postcard":
@@ -5581,6 +5596,8 @@ class RosemaryService:
             "boot_docs": boot_docs,
             "topics": topics,
             "dark_topics": dark_topics,
+            "chronicle": active_chronicle,
+            "chronicle_total": chronicle_total,
             "week_summaries": active_weeks,
             "coarse_day_summaries": active_coarse,
             "fine_day_summaries": fine_day_summaries,
@@ -5727,6 +5744,107 @@ class RosemaryService:
             }
             for doc in rows
         ]
+
+    @staticmethod
+    def _wake_load_chronicle(
+        conn: sqlite3.Connection,
+        *,
+        today_date: date,
+        include_dark: bool,
+        days: int = 180,
+        limit: int = 20,
+    ) -> tuple[list[dict[str, Any]], int]:
+        eff_days = max(int(days), 1)
+        eff_limit = max(int(limit), 1)
+        today_str = today_date.isoformat()
+        cutoff_date = (today_date - timedelta(days=eff_days)).isoformat()
+        sens_clause = (
+            ""
+            if include_dark
+            else (
+                "AND p.sensitivity = 'light' "
+                "AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+            )
+        )
+        base_where = f"""
+            FROM parts p
+            JOIN entries e ON e.id = p.entry_id
+            JOIN documents d ON d.id = e.doc_id
+            WHERE p.deleted_at IS NULL
+              AND e.deleted_at IS NULL
+              AND d.deleted_at IS NULL
+              AND p.superseded_at IS NULL
+              AND p.keep_longer = 1
+              AND d.doc_type = 'diary'
+              AND COALESCE(d.diary_date, substr(e.occurred_start, 1, 10)) >= ?
+              AND COALESCE(d.diary_date, substr(e.occurred_start, 1, 10)) < ?
+              {sens_clause}
+        """
+        total_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS cnt {base_where}",
+                (cutoff_date, today_str),
+            ).fetchone()["cnt"]
+        )
+        if total_count <= 0:
+            return [], 0
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                p.id AS part_id,
+                p.entry_id,
+                p.doc_id,
+                p.part_index,
+                p.content,
+                p.sensitivity,
+                d.slug AS doc_slug,
+                d.doc_type,
+                e.occurred_start,
+                COALESCE(d.diary_date, substr(e.occurred_start, 1, 10)) AS biz_date
+            {base_where}
+            ORDER BY biz_date DESC, e.occurred_start DESC, p.part_index ASC
+            LIMIT ?
+            """,
+            (cutoff_date, today_str, eff_limit),
+        ).fetchall()
+
+        ordered_rows = sorted(
+            rows,
+            key=lambda r: (
+                str(r["biz_date"]),
+                str(r["occurred_start"]),
+                int(r["part_index"]),
+                str(r["part_id"]),
+            ),
+        )
+
+        items: list[dict[str, Any]] = []
+        for r in ordered_rows:
+            cleaned = " ".join(str(r["content"] or "").split()).strip()
+            if len(cleaned) > 60:
+                text = cleaned[:59].rstrip() + "…"
+            else:
+                text = cleaned
+            part_id = str(r["part_id"])
+            date_display = " ".join(str(r["biz_date"] or "").split()).strip()
+            doc_slug = " ".join(str(r["doc_slug"] or "").split()).strip()
+            entry_id = " ".join(str(r["entry_id"] or "").split()).strip()
+            items.append(
+                {
+                    "prune_id": f"chronicle:{part_id}",
+                    "part_id": part_id,
+                    "entry_id": entry_id,
+                    "doc_id": str(r["doc_id"]),
+                    "doc_slug": doc_slug,
+                    "doc_type": str(r["doc_type"]),
+                    "date_display": date_display,
+                    "occurred_start": str(r["occurred_start"]),
+                    "sensitivity": str(r["sensitivity"]),
+                    "text": text,
+                }
+            )
+        return items, total_count
 
     @staticmethod
     def _wake_load_week_summaries(
@@ -6223,6 +6341,8 @@ class RosemaryService:
         boot_docs: list[dict[str, Any]],
         topics: list[dict[str, Any]],
         dark_topics: list[dict[str, Any]],
+        chronicle: list[dict[str, Any]] | None = None,
+        chronicle_omitted_count: int = 0,
         week_summaries: list[dict[str, Any]],
         coarse_day_summaries: list[dict[str, Any]],
         fine_day_summaries: list[dict[str, Any]],
@@ -6252,6 +6372,18 @@ class RosemaryService:
                 for t in dark_topics
             ]
             blocks.append("## 活跃暗区主题本\n" + "\n".join(dt_lines))
+
+        # 1.5 Recent 180-day keep_longer thin chronicle (ascending, strictly 1 line per item)
+        if chronicle:
+            ch_lines: list[str] = []
+            for item in chronicle:
+                line = f"- {item['date_display']} ({item['doc_slug']} / {item['entry_id']}): {item['text']}"
+                ch_lines.append(line.replace("\r", " ").replace("\n", " "))
+            if chronicle_omitted_count > 0:
+                ch_lines.append(
+                    f"> 近半年另有 {chronicle_omitted_count} 条重点记录未展开，如需更早脉络可调 recall(only_key=True) 或 leaf 查阅。"
+                )
+            blocks.append("## 近半年重点年表\n" + "\n".join(ch_lines))
 
         if week_summaries or coarse_day_summaries or fine_day_summaries:
             blocks.append(
