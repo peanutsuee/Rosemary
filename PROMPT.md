@@ -33,6 +33,9 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 3. **日期范围过滤口径与改时区不回溯**：
    - `recall` 的 `date_from` / `date_to` 参数对 **`diary` 明确按业务日 `diary_date` 过滤**；无 `diary_date` 的 `topic` / `boot` 自动回退按 `occurred_start` 的日期前缀过滤。
    - 每条记录永久锁定写入时的 `recorded_tz` 与 `diary_date`，用户日后切换时区只影响新写入记忆与新的切天计算，绝不追溯改写过去。
+4. **日记归档人称统一（强制规则）**：
+   - AI 调用 `ink` 写入日记（`diary`）时，**一律以 AI 自己为第一人称「我」、称呼对方的名字或既定称呼**（参照 `boot:profile`，不要写成“用户/AI”）。
+   - **严禁切第三人称旁白**，**更严禁串台写成对方的第一人称**，避免后续 `wake` 读取与日/周摘要视角混乱（用户本人在 Web Dashboard 手动补写时按用户习惯即可）。
 
 ---
 
@@ -74,10 +77,12 @@ Rosemary 采用**自然日滚动日记 (`diary`) + 长期专题/项目本 (`topi
 ### 零向量确定性触发便签（`boot:preferences` 与 `boot:people`）
 - **定位与隔离**：`boot:preferences`（喜好与雷区便签）和 `boot:people`（重要人物便签）均为可选明区专属 `boot` 文档，默认 `boot_profiles=[]`（**不占 `wake` 开机静态前缀与 token 预算**），仅由 `/recall-hook` 在 Step 1 做零向量确定性触发；暗区触发便签复用 `boot:intimate`（仅在 `mode="dark"` 生效）。
 - **维护方式**：首次建档可用 `ink(target_type="boot", target_id="boot:preferences"|"boot:people", ...)`，后续增删改统一使用 `mend(action="patch_entry")` 做局部精准替换。
-- **单行固定格式**：
-  - `- [类别] 说明 | 触发词: 词1, 词2`
+- **人物主动建档时机**：聊天或归档日记时，遇到以后还会常提的新重要人物（或老朋友身边新出现的关联对象，如朋友的伴侣/AI 恋人等），顺手补进 `boot:people`（私密人物进 `boot:intimate`）；一次性路人不加，保持人物星图清爽。
+- **单行固定格式**（与 Web Dashboard 人物星图双向同步）：
   - `boot:preferences` 示例：`- [忌口] 不吃香菜和折耳根 | 触发词: 香菜, 折耳根, 火锅`
-  - `boot:people` 示例：`- [家人] 妹妹小雨在杭州做建筑设计，养了一只橘猫 | 触发词: 小雨, 妹妹`
+  - `boot:people` 与用户直连：`- [朋友] 轩（朋友）：聊得来的好朋友 | 触发词: 轩, 小轩`
+  - `boot:people` 不直连用户（多跳关联，省略直连括号，用 `[关联: 对象名·关系]`；星图只连对应人物、不直连「我」）：`- [朋友] 轩的AI：温柔话多 [关联: 轩·AI恋人] | 触发词: 轩的AI`
+  - `boot:people` 多对多 / 三角互连（既连用户又连其他人）：`- [朋友] 小美（闺蜜）：和大家都很熟 [关联: 澄·认识, 轩·老同学] | 触发词: 小美`
 - **匹配保护**：纯 ASCII 短触发词（如 `cat`、`db`、`tea`）启用**词边界匹配（word-boundary）**，避免误命中不相关英文单词的子串（如 `cat` 不会误触发 `category`）。
 
 ---

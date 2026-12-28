@@ -65,6 +65,9 @@ _PERSON_DESC_WITH_REL_RE = re.compile(
 _PERSON_DESC_NO_REL_RE = re.compile(
     r"^(?P<name>[^：:]+?)(?:\s*[：:]\s*(?P<note>.*))?$"
 )
+_PERSON_PEER_SUFFIX_RE = re.compile(r"\s*\[关联\s*[：:]\s*(?P<peers>[^\]]*)\]\s*$")
+_PERSON_PEER_SPLIT_RE = re.compile(r"[,，、;；]+")
+_PERSON_PEER_PAREN_RE = re.compile(r"^(?P<name>[^（()）]+?)\s*[（(](?P<label>[^）)]+)[）)]\s*$")
 
 
 def _compact(text: str | None, max_chars: int = 120) -> str:
@@ -1785,6 +1788,59 @@ def _stable_person_id(source_slug: str, name: str, used: set[str]) -> str:
     return f"{base}_{suffix}"
 
 
+def _normalize_person_peers(
+    peers: list[dict[str, Any]] | None,
+    *,
+    self_id: str | None = None,
+    allowed_target_ids: set[str] | None = None,
+) -> list[dict[str, str]]:
+    if not isinstance(peers, list):
+        return []
+    result: list[dict[str, str]] = []
+    index_by_to: dict[str, int] = {}
+    for item in peers:
+        if not isinstance(item, dict):
+            continue
+        to_id = str(item.get("to") or "").strip()
+        if not to_id:
+            continue
+        if self_id and to_id == self_id:
+            continue
+        if allowed_target_ids is not None and to_id not in allowed_target_ids:
+            continue
+        raw_label = str(item.get("label") or "")
+        label = " ".join(raw_label.replace("[", "").replace("]", "").replace("|", "").split()).strip()[:32]
+        if to_id in index_by_to:
+            prev_idx = index_by_to[to_id]
+            if not result[prev_idx]["label"] and label:
+                result[prev_idx]["label"] = label
+            continue
+        index_by_to[to_id] = len(result)
+        result.append({"to": to_id, "label": label})
+    return result
+
+
+def _format_peer_suffix(
+    peers: list[dict[str, Any]] | None,
+    id_to_name: dict[str, str] | None,
+) -> str:
+    if not peers or not id_to_name:
+        return ""
+    parts: list[str] = []
+    for pr in peers:
+        if not isinstance(pr, dict):
+            continue
+        to_id = str(pr.get("to") or "").strip()
+        target_name = str(id_to_name.get(to_id) or "").strip()
+        if not target_name:
+            continue
+        label = str(pr.get("label") or "").strip()
+        parts.append(f"{target_name}·{label}" if label else target_name)
+    if not parts:
+        return ""
+    return f" [关联: {', '.join(parts)}]"
+
+
 def _format_person_line(
     *,
     circle: str,
@@ -1792,11 +1848,14 @@ def _format_person_line(
     relation: str,
     note: str,
     triggers: list[str],
+    peers: list[dict[str, Any]] | None = None,
+    id_to_name: dict[str, str] | None = None,
 ) -> str:
     rel_part = f"（{relation}）" if relation else ""
     note_part = f"：{note}" if note else ""
+    peer_part = _format_peer_suffix(peers, id_to_name)
     trig_part = ", ".join(triggers)
-    return f"- [{circle}] {name}{rel_part}{note_part} | 触发词: {trig_part}"
+    return f"- [{circle}] {name}{rel_part}{note_part}{peer_part} | 触发词: {trig_part}"
 
 
 def _normalize_person_triggers(triggers: list[str] | None, fallback_name: str) -> list[str]:
@@ -1818,6 +1877,39 @@ def _normalize_person_triggers(triggers: list[str] | None, fallback_name: str) -
     return result
 
 
+def _parse_inline_peer_specs(raw_peers: str) -> list[dict[str, str]]:
+    specs: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for token in _PERSON_PEER_SPLIT_RE.split(raw_peers or ""):
+        item = token.strip()
+        if not item:
+            continue
+        target_name = ""
+        label = ""
+        if "·" in item:
+            left, right = item.split("·", 1)
+            target_name, label = left.strip(), right.strip()
+        else:
+            m_paren = _PERSON_PEER_PAREN_RE.match(item)
+            if m_paren is not None:
+                target_name = m_paren.group("name").strip()
+                label = m_paren.group("label").strip()
+            elif ":" in item or "：" in item:
+                sep = "：" if "：" in item else ":"
+                left, right = item.split(sep, 1)
+                target_name, label = left.strip(), right.strip()
+            else:
+                target_name = item
+        if not target_name:
+            continue
+        folded = target_name.casefold()
+        if folded in seen_names:
+            continue
+        seen_names.add(folded)
+        specs.append({"name": target_name, "label": label[:32]})
+    return specs
+
+
 def _parse_person_from_line(
     line: str,
     *,
@@ -1833,6 +1925,11 @@ def _parse_person_from_line(
 
     cat_raw = (m.group(1) or m.group(2) or "").strip()
     desc = m.group(3).strip().rstrip("|｜").strip()
+    inline_peers: list[dict[str, str]] = []
+    m_peers = _PERSON_PEER_SUFFIX_RE.search(desc)
+    if m_peers is not None:
+        inline_peers = _parse_inline_peer_specs(m_peers.group("peers") or "")
+        desc = desc[: m_peers.start()].strip()
     triggers_raw = m.group(4).strip()
     if not desc or not triggers_raw:
         return None
@@ -1866,7 +1963,7 @@ def _parse_person_from_line(
         return None
 
     if is_intimate:
-        if not (has_rel_syntax or cat_raw == "人物" or name in known_meta_names):
+        if not (has_rel_syntax or cat_raw == "人物" or name in known_meta_names or bool(inline_peers)):
             return None
 
     circle = cat_raw or ("人物" if is_intimate else "朋友")
@@ -1876,6 +1973,7 @@ def _parse_person_from_line(
         "circle": circle,
         "note": note,
         "triggers": triggers,
+        "inline_peers": inline_peers,
     }
 
 
@@ -1978,7 +2076,8 @@ def _load_people_records(
                         "triggers": parsed["triggers"],
                         "sensitivity": sens,
                         "source_slug": slug,
-                        "peers": peers,
+                        "peers": list(peers),
+                        "_inline_peers": list(parsed.get("inline_peers") or []),
                         "x": float(saved_x) if isinstance(saved_x, (int, float)) else None,
                         "y": float(saved_y) if isinstance(saved_y, (int, float)) else None,
                         "_entry_id": str(row["entry_id"]),
@@ -1987,6 +2086,32 @@ def _load_people_records(
                         "_line_idx": line_idx,
                     }
                 )
+
+    # Resolve inline `[关联: 名字·关系]` specs written directly via MCP ink/mend
+    # while preserving strict light/dark isolation (light records only resolve light targets).
+    light_name_to_id: dict[str, str] = {}
+    all_name_to_id: dict[str, str] = {}
+    for rec in records:
+        folded_name = str(rec["name"]).strip().casefold()
+        if not folded_name:
+            continue
+        if folded_name not in all_name_to_id:
+            all_name_to_id[folded_name] = rec["id"]
+        if rec["sensitivity"] == "light" and folded_name not in light_name_to_id:
+            light_name_to_id[folded_name] = rec["id"]
+
+    for rec in records:
+        inline_specs = rec.get("_inline_peers") or []
+        if not inline_specs:
+            continue
+        name_map = light_name_to_id if rec["sensitivity"] == "light" else all_name_to_id
+        merged_peers: list[dict[str, Any]] = list(rec["peers"])
+        for spec in inline_specs:
+            target_id = name_map.get(str(spec.get("name") or "").strip().casefold())
+            if not target_id or target_id == rec["id"]:
+                continue
+            merged_peers.append({"to": target_id, "label": str(spec.get("label") or "").strip()})
+        rec["peers"] = _normalize_person_peers(merged_peers, self_id=rec["id"])
 
     total = len(records)
     for idx, rec in enumerate(records):
@@ -2023,8 +2148,24 @@ def dashboard_list_people(
     dark_only: bool = False,
 ) -> dict[str, Any]:
     with service.db.read_conn() as conn:
-        records = _load_people_records(conn, include_dark=include_dark, dark_only=dark_only)
-    people = [_public_person(r) for r in records]
+        all_visible_records = _load_people_records(conn, include_dark=include_dark, dark_only=False)
+        records = (
+            [r for r in all_visible_records if r["sensitivity"] == "dark"]
+            if dark_only
+            else all_visible_records
+        )
+    allowed_light_ids = {r["id"] for r in all_visible_records if r["sensitivity"] == "light"}
+    allowed_all_ids = {r["id"] for r in all_visible_records}
+    people: list[dict[str, Any]] = []
+    for r in records:
+        pub = _public_person(r)
+        allowed = allowed_light_ids if pub["sensitivity"] == "light" else allowed_all_ids
+        pub["peers"] = _normalize_person_peers(
+            pub["peers"],
+            self_id=pub["id"],
+            allowed_target_ids=allowed,
+        )
+        people.append(pub)
     circles = sorted({p["circle"] for p in people if p["circle"]})
     return {"people": people, "circles": circles}
 
@@ -2057,16 +2198,8 @@ def dashboard_create_person(
     default_circle = "人物" if sensitivity == "dark" else "朋友"
     clean_circle = (circle.strip() if isinstance(circle, str) and circle.strip() else default_circle)
     norm_triggers = _normalize_person_triggers(triggers, clean_name)
-    norm_peers = list(peers) if isinstance(peers, list) else []
 
     target_slug = "boot:intimate" if sensitivity == "dark" else "boot:people"
-    line = _format_person_line(
-        circle=clean_circle,
-        name=clean_name,
-        relation=clean_rel,
-        note=clean_note,
-        triggers=norm_triggers,
-    )
 
     with service.db.read_conn() as conn:
         existing_row = conn.execute(
@@ -2084,9 +2217,30 @@ def dashboard_create_person(
             (target_slug,),
         ).fetchone()
         existing_records = _load_people_records(conn, include_dark=True, dark_only=(sensitivity == "dark"))
+        peer_scope_records = _load_people_records(
+            conn,
+            include_dark=(sensitivity == "dark"),
+            dark_only=False,
+        )
 
     used_ids = {r["id"] for r in existing_records}
     person_id = _stable_person_id(target_slug, clean_name, used_ids)
+    allowed_peer_ids = {r["id"] for r in peer_scope_records}
+    id_to_name = {r["id"]: r["name"] for r in peer_scope_records}
+    norm_peers = _normalize_person_peers(
+        peers,
+        self_id=person_id,
+        allowed_target_ids=allowed_peer_ids,
+    )
+    line = _format_person_line(
+        circle=clean_circle,
+        name=clean_name,
+        relation=clean_rel,
+        note=clean_note,
+        triggers=norm_triggers,
+        peers=norm_peers,
+        id_to_name=id_to_name,
+    )
     dx, dy = _compute_deterministic_coords(len(existing_records), len(existing_records) + 1, person_id)
     person_meta_entry = {
         "name": clean_name,
@@ -2196,7 +2350,19 @@ def dashboard_update_person(
         if triggers is UNSET
         else _normalize_person_triggers(triggers, new_name)
     )
-    new_peers = list(target["peers"]) if peers is UNSET else (list(peers) if isinstance(peers, list) else [])
+    allowed_peer_records = (
+        [r for r in records if r["sensitivity"] == "light"]
+        if target["sensitivity"] == "light"
+        else records
+    )
+    allowed_peer_ids = {r["id"] for r in allowed_peer_records}
+    id_to_name = {r["id"]: r["name"] for r in allowed_peer_records}
+    raw_peers = target["peers"] if peers is UNSET else peers
+    new_peers = _normalize_person_peers(
+        raw_peers if isinstance(raw_peers, list) else [],
+        self_id=person_id,
+        allowed_target_ids=allowed_peer_ids,
+    )
     new_x = target["x"] if x is UNSET or x is None else float(x)
     new_y = target["y"] if y is UNSET or y is None else float(y)
 
@@ -2206,6 +2372,8 @@ def dashboard_update_person(
         relation=new_rel,
         note=new_note,
         triggers=new_triggers,
+        peers=new_peers,
+        id_to_name=id_to_name,
     )
 
     segments = _parse_json_list(entry_row["raw_segments_json"])
@@ -2308,8 +2476,82 @@ def dashboard_delete_person(
             (json.dumps(meta, ensure_ascii=False), now_str, entry_row["id"]),
         )
 
+    # Clean up dangling peer references pointing to the deleted person
+    light_touched = target["sensitivity"] == "light"
+    with service.db.read_conn() as conn:
+        remaining_records = _load_people_records(conn, include_dark=include_dark, dark_only=False)
+    affected_by_entry: dict[str, list[dict[str, Any]]] = {}
+    for rec in remaining_records:
+        if any(isinstance(pr, dict) and str(pr.get("to") or "").strip() == person_id for pr in rec["peers"]):
+            affected_by_entry.setdefault(rec["_entry_id"], []).append(rec)
+
+    if affected_by_entry:
+        light_id_to_name = {r["id"]: r["name"] for r in remaining_records if r["sensitivity"] == "light"}
+        all_id_to_name = {r["id"]: r["name"] for r in remaining_records}
+        for aff_entry_id, aff_recs in affected_by_entry.items():
+            with service.db.read_conn() as conn:
+                aff_row = conn.execute(
+                    "SELECT id, version, raw_segments_json, meta_json FROM entries WHERE id = ?",
+                    (aff_entry_id,),
+                ).fetchone()
+            if aff_row is None:
+                continue
+            aff_segments = _parse_json_list(aff_row["raw_segments_json"])
+            aff_meta = _parse_json_dict(aff_row["meta_json"])
+            aff_pm = aff_meta.get("people_meta") if isinstance(aff_meta.get("people_meta"), dict) else {}
+            aff_is_dark = any(r["sensitivity"] == "dark" for r in aff_recs)
+            if not aff_is_dark:
+                light_touched = True
+
+            for rec in aff_recs:
+                allowed_map = light_id_to_name if rec["sensitivity"] == "light" else all_id_to_name
+                cleaned_peers = _normalize_person_peers(
+                    [pr for pr in rec["peers"] if isinstance(pr, dict) and str(pr.get("to") or "").strip() != person_id],
+                    self_id=rec["id"],
+                    allowed_target_ids=set(allowed_map.keys()),
+                )
+                s_idx = rec["_seg_idx"]
+                l_idx = rec["_line_idx"]
+                if 0 <= s_idx < len(aff_segments):
+                    s_lines = str(aff_segments[s_idx].get("content") or "").splitlines()
+                    if 0 <= l_idx < len(s_lines):
+                        s_lines[l_idx] = _format_person_line(
+                            circle=rec["circle"],
+                            name=rec["name"],
+                            relation=rec["relation"],
+                            note=rec["note"],
+                            triggers=rec["triggers"],
+                            peers=cleaned_peers,
+                            id_to_name=allowed_map,
+                        )
+                        aff_segments[s_idx] = {**aff_segments[s_idx], "content": "\n".join(s_lines)}
+                pmeta_item = aff_pm.get(rec["id"]) if isinstance(aff_pm.get(rec["id"]), dict) else {}
+                aff_pm[rec["id"]] = {
+                    **pmeta_item,
+                    "name": rec["name"],
+                    "peers": cleaned_peers,
+                    "x": rec["x"],
+                    "y": rec["y"],
+                }
+
+            service.mend(
+                action="edit_entry",
+                entry_id=str(aff_row["id"]),
+                expected_version=int(aff_row["version"]),
+                segments=aff_segments,
+                include_dark=aff_is_dark,
+                reason="dashboard_people_peer_cleanup",
+            )
+            aff_meta["people_meta"] = aff_pm
+            _, now_str = service._resolve_now(None)
+            with service.db.write_tx() as conn:
+                conn.execute(
+                    "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(aff_meta, ensure_ascii=False), now_str, aff_row["id"]),
+                )
+
     clear_preference_notes_cache()
-    if target["sensitivity"] == "light":
+    if light_touched:
         service.sync_light_boot_tokenizer()
 
     return {"ok": True, "deleted_id": person_id}

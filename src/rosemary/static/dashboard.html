@@ -2065,9 +2065,10 @@
     height: 100%;
     pointer-events: none;
   }
-  .graph-edge { stroke: var(--paper-border); stroke-width: 0.45; vector-effect: non-scaling-stroke; }
-  .graph-edge.active-edge { stroke: var(--accent); stroke-width: 1.8; vector-effect: non-scaling-stroke; }
-  .graph-edge.peer-edge { stroke-dasharray: 4 4; stroke: var(--ink-muted); stroke-width: 1.2; opacity: 0.55; vector-effect: non-scaling-stroke; }
+  .graph-edge { stroke: var(--ink-muted); stroke-width: 1.15; opacity: 0.35; vector-effect: non-scaling-stroke; fill: none; }
+  .graph-edge.active-edge { stroke: var(--accent); stroke-width: 1.9; opacity: 1; vector-effect: non-scaling-stroke; }
+  .graph-edge.peer-edge { stroke-dasharray: 4 3.5; stroke: var(--ink-muted); stroke-width: 1.35; opacity: 0.62; vector-effect: non-scaling-stroke; fill: none; }
+  .graph-edge.peer-edge.active-edge { stroke: var(--accent); stroke-width: 1.9; opacity: 0.96; }
   .graph-edge-pill {
     position: absolute;
     transform: translate(-50%, -50%);
@@ -2085,11 +2086,62 @@
     pointer-events: none;
     z-index: 3;
   }
+  .graph-edge-pill.peer-edge-pill {
+    border-style: dashed;
+    background: var(--paper-soft);
+  }
   .graph-edge-pill.active-edge-pill {
+    border-style: solid;
     border-color: var(--accent);
+    background: var(--paper);
     color: var(--accent);
     font-weight: 600;
   }
+  .graph-node.secondary-node .node-avatar {
+    width: 40px;
+    height: 40px;
+    font-size: 14px;
+  }
+  .peer-editor {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--paper);
+    border: 1px dashed var(--paper-border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .peer-editor-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .peer-draft-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .peer-draft-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    background: var(--paper-soft);
+    border: 1px solid var(--paper-border);
+    color: var(--ink-soft);
+  }
+  .peer-draft-chip button {
+    font-size: 11px;
+    color: var(--ink-muted);
+    line-height: 1;
+    cursor: pointer;
+  }
+  .peer-draft-chip button:hover { color: var(--accent); }
   .graph-node {
     position: absolute;
     transform: translate(-50%, -50%);
@@ -2430,8 +2482,9 @@
     .bucket-list { gap: 8px; }
     .bucket-card { padding: 10px 12px; gap: 5px; border-radius: 11px; }
     .bucket-summary { line-height: 1.5; }
-    .graph-stage { height: 310px; }
+    .graph-stage { height: 325px; }
     .node-avatar { width: 38px; height: 38px; font-size: 14px; }
+    .graph-node.secondary-node .node-avatar { width: 34px; height: 34px; font-size: 13px; }
     .graph-node.center-node .node-avatar { width: 48px; height: 48px; font-size: 17px; }
     .node-name { font-size: 11px; padding: 1px 6px; }
     .person-profile-card { padding: 12px; gap: 9px; border-radius: 12px; }
@@ -2747,6 +2800,8 @@ const state = {
   personEditing: false,
   peopleFilter: "all",
   personNewOpen: false,
+  personNewPeers: [],
+  personEditPeers: [],
   expandedBootIds: new Set(),
   bootInitialized: false,
   bootEditingId: null,
@@ -5237,11 +5292,190 @@ async function loadPersonMentions(personId, force = false) {
   }
 }
 
+function collectVisiblePeerEdges(shown) {
+  const byId = new Map(shown.map(p => [p.id, p]));
+  const edgeMap = new Map();
+  shown.forEach(p => {
+    (p.peers || []).forEach(pr => {
+      if (!pr || !pr.to || pr.to === p.id || !byId.has(pr.to)) return;
+      const a = p.id < pr.to ? p.id : pr.to;
+      const b = p.id < pr.to ? pr.to : p.id;
+      const key = `${a}|${b}`;
+      const label = String(pr.label || "").trim();
+      const existing = edgeMap.get(key);
+      if (!existing) {
+        edgeMap.set(key, { key, a, b, label });
+      } else if (!existing.label && label) {
+        existing.label = label;
+      } else if (existing.label && label && existing.label !== label && !existing.label.includes(label)) {
+        existing.label = `${existing.label} / ${label}`;
+      }
+    });
+  });
+  return [...edgeMap.values()];
+}
+
+function getPersonBidirectionalPeers(p, allPeople) {
+  const byId = new Map(allPeople.map(x => [x.id, x]));
+  const map = new Map();
+  (p.peers || []).forEach(pr => {
+    if (!pr || !pr.to || pr.to === p.id) return;
+    const tgt = byId.get(pr.to);
+    if (!tgt) return;
+    map.set(tgt.id, { target: tgt, label: String(pr.label || "").trim(), direct: true });
+  });
+  allPeople.forEach(other => {
+    if (other.id === p.id) return;
+    (other.peers || []).forEach(pr => {
+      if (!pr || pr.to !== p.id) return;
+      const label = String(pr.label || "").trim();
+      const existing = map.get(other.id);
+      if (!existing) {
+        map.set(other.id, { target: other, label, direct: false });
+      } else if (!existing.label && label) {
+        existing.label = label;
+      }
+    });
+  });
+  return [...map.values()];
+}
+
+function getPeerCandidatesForMode(mode, selfPerson = null) {
+  const allPeople = (cache.people && cache.people.people) || [];
+  let allowDarkTarget = false;
+  if (mode === "edit" && selfPerson) {
+    allowDarkTarget = selfPerson.sensitivity === "dark";
+  } else {
+    const chk = document.getElementById("npDark");
+    allowDarkTarget = Boolean(isDarkMode() && (chk ? chk.checked : isDarkOnly()));
+  }
+  return allPeople.filter(x => {
+    if (selfPerson && x.id === selfPerson.id) return false;
+    if (!allowDarkTarget && x.sensitivity === "dark") return false;
+    return true;
+  });
+}
+
+function renderPeerDraftChipsHtml(mode) {
+  const list = mode === "edit" ? state.personEditPeers : state.personNewPeers;
+  const allPeople = (cache.people && cache.people.people) || [];
+  if (!list.length) {
+    return `<span style="font-size:11px;color:var(--ink-muted);">暂未添加人物间连线</span>`;
+  }
+  return list.map((pr, idx) => {
+    const target = allPeople.find(x => x.id === pr.to);
+    const labelName = target ? target.name : pr.to;
+    const darkBadge = target && target.sensitivity === "dark" ? "🌙 " : "";
+    return `
+      <span class="peer-draft-chip">
+        <span>${darkBadge}${escapeHtml(labelName)}${pr.label ? ` · ${escapeHtml(pr.label)}` : ""}</span>
+        <button type="button" title="移除此连线" onclick="removeDraftPeer('${mode}', ${idx})">✕</button>
+      </span>
+    `;
+  }).join("");
+}
+
+function renderPeerEditorHtml(mode, selfPerson = null) {
+  const prefix = mode === "edit" ? "ep" : "np";
+  const candidates = getPeerCandidatesForMode(mode, selfPerson);
+  const allPeople = (cache.people && cache.people.people) || [];
+  const incomingOnly = (mode === "edit" && selfPerson)
+    ? getPersonBidirectionalPeers(selfPerson, allPeople).filter(item => !item.direct)
+    : [];
+  return `
+    <div class="peer-editor">
+      <div style="font-size:11.5px;color:var(--ink-muted);">
+        人物间连线（可多选；若留空「和你的关系」，星图里只连这里的人物、不直连「我」）
+      </div>
+      ${candidates.length ? `
+        <div class="peer-editor-row">
+          <select id="${prefix}PeerTo" class="field-input" style="flex:1;min-width:110px;">
+            <option value="">选择关联人物…</option>
+            ${candidates.map(c => `<option value="${escapeAttr(c.id)}">${c.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(c.name)}${c.relation ? `（${escapeHtml(c.relation)}）` : ""}</option>`).join("")}
+          </select>
+          <input id="${prefix}PeerLabel" class="field-input" style="flex:1;min-width:100px;" placeholder="关系（如：AI 恋人 / 认识）" onkeydown="if(event.key==='Enter'){event.preventDefault();addDraftPeer('${mode}');}" />
+          <button class="act-btn" type="button" onclick="addDraftPeer('${mode}')">+ 连线</button>
+        </div>
+      ` : `<div style="font-size:11px;color:var(--ink-muted);">暂无可关联的其他人物，先添加第一位后就能互相连线了</div>`}
+      <div id="${prefix}PeersList" class="peer-draft-chips">${renderPeerDraftChipsHtml(mode)}</div>
+      ${incomingOnly.length ? `
+        <div style="font-size:11px;color:var(--ink-muted);display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+          <span>对方已连向 TA：</span>
+          ${incomingOnly.map(item => `<span class="peer-draft-chip" style="opacity:0.8;">${escapeHtml(item.target.name)}${item.label ? ` · ${escapeHtml(item.label)}` : ""}</span>`).join("")}
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
+window.addDraftPeer = mode => {
+  const prefix = mode === "edit" ? "ep" : "np";
+  const sel = document.getElementById(`${prefix}PeerTo`);
+  const inp = document.getElementById(`${prefix}PeerLabel`);
+  const to = (sel?.value || "").trim();
+  if (!to) { showToast("先选一个要连线的人物"); return; }
+  const label = (inp?.value || "").trim().slice(0, 32);
+  const list = mode === "edit" ? state.personEditPeers : state.personNewPeers;
+  const idx = list.findIndex(x => x.to === to);
+  if (idx >= 0) {
+    list[idx] = { to, label };
+  } else {
+    list.push({ to, label });
+  }
+  if (sel) sel.value = "";
+  if (inp) inp.value = "";
+  const container = document.getElementById(`${prefix}PeersList`);
+  if (container) container.innerHTML = renderPeerDraftChipsHtml(mode);
+};
+
+window.removeDraftPeer = (mode, idx) => {
+  const prefix = mode === "edit" ? "ep" : "np";
+  const list = mode === "edit" ? state.personEditPeers : state.personNewPeers;
+  if (idx >= 0 && idx < list.length) list.splice(idx, 1);
+  const container = document.getElementById(`${prefix}PeersList`);
+  if (container) container.innerHTML = renderPeerDraftChipsHtml(mode);
+};
+
+window.refreshNewPeerOptions = () => {
+  const sel = document.getElementById("npPeerTo");
+  const candidates = getPeerCandidatesForMode("new", null);
+  const allowedIds = new Set(candidates.map(c => c.id));
+  state.personNewPeers = state.personNewPeers.filter(x => allowedIds.has(x.to));
+  if (sel) {
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">选择关联人物…</option>` + candidates.map(
+      c => `<option value="${escapeAttr(c.id)}">${c.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(c.name)}${c.relation ? `（${escapeHtml(c.relation)}）` : ""}</option>`
+    ).join("");
+    if (allowedIds.has(prev)) sel.value = prev;
+  }
+  const container = document.getElementById("npPeersList");
+  if (container) container.innerHTML = renderPeerDraftChipsHtml("new");
+};
+
+window.toggleNewPersonForm = () => {
+  state.personNewOpen = !state.personNewOpen;
+  state.personNewPeers = [];
+  renderPeoplePagesSync();
+};
+
+window.startEditPerson = personId => {
+  const allPeople = (cache.people && cache.people.people) || [];
+  const p = allPeople.find(x => x.id === personId);
+  if (!p) return;
+  state.personEditing = true;
+  state.personEditPeers = (p.peers || []).map(pr => ({
+    to: String(pr.to || "").trim(),
+    label: String(pr.label || "").trim(),
+  })).filter(pr => pr.to);
+  renderPeoplePagesSync();
+};
+
 function renderPersonDetailHtml(p) {
   if (!p) return `<div style="color:var(--ink-muted);padding:24px 0;text-align:center;">点星图里的任意人物节点查看与编辑档案</div>`;
   const colors = getPersonColors(p);
   const mentions = cache.personMentions[p.id];
   const allPeople = (cache.people && cache.people.people) || [];
+  const bidirPeers = getPersonBidirectionalPeers(p, allPeople);
 
   if (state.personEditing) {
     return `
@@ -5249,18 +5483,23 @@ function renderPersonDetailHtml(p) {
         <div style="font-family:var(--font-serif);font-size:16px;font-weight:700;">修改人物档案</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           <div class="field-row" style="margin:0;"><label>姓名 / 称呼</label><input id="epName" class="field-input" value="${escapeAttr(p.name)}" /></div>
-          <div class="field-row" style="margin:0;"><label>和你的关系</label><input id="epRel" class="field-input" value="${escapeAttr(p.relation || "")}" /></div>
+          <div class="field-row" style="margin:0;"><label>和你的关系（选填）</label><input id="epRel" class="field-input" placeholder="留空则不直连「我」" value="${escapeAttr(p.relation || "")}" /></div>
           <div class="field-row" style="margin:0;"><label>所在圈子</label><input id="epCircle" class="field-input" value="${escapeAttr(p.circle || "")}" /></div>
           <div class="field-row" style="margin:0;"><label>触发词（逗号分隔）</label><input id="epTriggers" class="field-input" value="${escapeAttr((p.triggers || []).join(", "))}" /></div>
         </div>
         <div class="field-row" style="margin:0;"><label>近况与备注</label><textarea id="epNote" class="edit-textarea" style="min-height:84px;font-size:13.5px;">${escapeHtml(p.note || "")}</textarea></div>
+        ${renderPeerEditorHtml("edit", p)}
         <div style="display:flex;gap:8px;justify-content:flex-end;">
           <button class="act-btn primary" type="button" onclick="savePersonEdit(${jsArg(p.id)})">保存修改</button>
-          <button class="act-btn" type="button" onclick="state.personEditing=false;renderPeoplePagesSync();">取消</button>
+          <button class="act-btn" type="button" onclick="state.personEditing=false;state.personEditPeers=[];renderPeoplePagesSync();">取消</button>
         </div>
       </div>
     `;
   }
+
+  const peerSubtitle = !p.relation && bidirPeers.length
+    ? bidirPeers.slice(0, 2).map(x => `${x.target.name}${x.label ? `·${x.label}` : ""}`).join(" / ")
+    : "";
 
   return `
     <div class="person-profile-card">
@@ -5270,13 +5509,15 @@ function renderPersonDetailHtml(p) {
           <div>
             <div style="font-family:var(--font-serif);font-size:17px;font-weight:700;">
               ${p.sensitivity === 'dark' ? '🌙 ' : ''}${escapeHtml(p.name)}
-              ${p.relation ? `<span style="font-size:12.5px;font-weight:400;color:var(--ink-muted);">· ${escapeHtml(p.relation)}</span>` : ""}
+              ${p.relation
+                ? `<span style="font-size:12.5px;font-weight:400;color:var(--ink-muted);">· ${escapeHtml(p.relation)}</span>`
+                : (peerSubtitle ? `<span style="font-size:12.5px;font-weight:400;color:var(--ink-muted);">· 关联 ${escapeHtml(peerSubtitle)}</span>` : "")}
             </div>
             <div style="font-size:11.5px;color:var(--ink-muted);">不占开机字数 · 圈子：${escapeHtml(p.circle || "朋友")} · <button class="id-icon-btn" style="height:20px;font-size:10.5px;" type="button" onclick="copyId(${jsArg(p.id)})" title="复制人物 ID：${escapeAttr(p.id)}">#</button></div>
           </div>
         </div>
         <div style="display:flex;gap:6px;">
-          <button class="act-btn" type="button" onclick="state.personEditing=true;renderPeoplePagesSync();">修改</button>
+          <button class="act-btn" type="button" onclick="startEditPerson(${jsArg(p.id)})">修改</button>
           <button class="act-btn danger" type="button" onclick="deletePerson(${jsArg(p.id)})">移除</button>
         </div>
       </div>
@@ -5289,13 +5530,12 @@ function renderPersonDetailHtml(p) {
         <input class="cue-input" placeholder="+ 加外号回车" onkeydown="if(event.key==='Enter'){addPersonTrigger(${jsArg(p.id)}, this.value);}" />
       </div>
 
-      ${p.peers && p.peers.length ? `
+      ${bidirPeers.length ? `
         <div style="font-size:12px;color:var(--ink-muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
           <span>人物间连线：</span>
-          ${p.peers.map(pr => {
-            const target = allPeople.find(x => x.id === pr.to);
-            return target ? `<button class="fb-btn" type="button" onclick="selectPerson(${jsArg(target.id)})">${escapeHtml(target.name)}${pr.label ? `（${escapeHtml(pr.label)}）` : ""}</button>` : "";
-          }).join("")}
+          ${bidirPeers.map(item => `
+            <button class="fb-btn" type="button" onclick="selectPerson(${jsArg(item.target.id)})">${item.target.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(item.target.name)}${item.label ? `（${escapeHtml(item.label)}）` : ""}</button>
+          `).join("")}
         </div>
       ` : ""}
     </div>
@@ -5319,29 +5559,200 @@ function renderPersonDetailHtml(p) {
   `;
 }
 
-function resolvePeopleNodeLayout(shown, centerX = 50, centerY = 50) {
-  const minRx = 28;
-  const minRy = 32;
+function pointToSegDist(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1e-6) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function resolvePeopleNodeLayout(shown, peerEdges, centerX = 50, centerY = 50) {
   const posMap = new Map();
-  shown.forEach((p, idx) => {
+  const adj = new Map();
+  shown.forEach(p => adj.set(p.id, []));
+  peerEdges.forEach(e => {
+    if (adj.has(e.a)) adj.get(e.a).push(e.b);
+    if (adj.has(e.b)) adj.get(e.b).push(e.a);
+  });
+
+  const primarySet = new Set();
+  const secondarySet = new Set();
+  shown.forEach(p => {
+    const hasRel = Boolean(String(p.relation || "").trim());
+    const hasPeers = (adj.get(p.id)?.length || 0) > 0;
+    if (hasRel || !hasPeers) {
+      primarySet.add(p.id);
+    } else {
+      secondarySet.add(p.id);
+    }
+  });
+
+  // BFS from primary nodes to discover hop depth and anchor parents for secondary nodes
+  const depth = new Map();
+  const parents = new Map();
+  const queue = [];
+  shown.forEach(p => {
+    if (primarySet.has(p.id)) {
+      depth.set(p.id, 1);
+      queue.push(p.id);
+    }
+  });
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    const du = depth.get(u);
+    (adj.get(u) || []).forEach(v => {
+      if (!depth.has(v)) {
+        depth.set(v, du + 1);
+        parents.set(v, [u]);
+        queue.push(v);
+      } else if (depth.get(v) === du + 1) {
+        const list = parents.get(v) || [];
+        if (!list.includes(u)) list.push(u);
+        parents.set(v, list);
+      }
+    });
+  }
+  // Isolated component with no direct-relation node -> promote first unvisited node as primary anchor
+  shown.forEach(p => {
+    if (!depth.has(p.id)) {
+      primarySet.add(p.id);
+      secondarySet.delete(p.id);
+      depth.set(p.id, 1);
+      const q2 = [p.id];
+      let h2 = 0;
+      while (h2 < q2.length) {
+        const u = q2[h2++];
+        const du = depth.get(u);
+        (adj.get(u) || []).forEach(v => {
+          if (!depth.has(v)) {
+            depth.set(v, du + 1);
+            parents.set(v, [u]);
+            q2.push(v);
+          }
+        });
+      }
+    }
+  });
+
+  const primaryList = shown.filter(p => primarySet.has(p.id));
+  const secondaryList = shown
+    .filter(p => secondarySet.has(p.id))
+    .sort((a, b) => (depth.get(a.id) || 2) - (depth.get(b.id) || 2));
+
+  // Count how many secondary children each primary node anchors
+  const childCount = new Map();
+  secondaryList.forEach(p => {
+    (parents.get(p.id) || []).forEach(pid => {
+      childCount.set(pid, (childCount.get(pid) || 0) + 1);
+    });
+  });
+
+  // Case A: single primary node & no secondaries -> preserve exact spacious top placement
+  if (primaryList.length === 1 && secondaryList.length === 0) {
+    const p = primaryList[0];
+    const minRx = 28, minRy = 32;
     const rawX = Number.isFinite(p.x) ? p.x : centerX;
     const rawY = Number.isFinite(p.y) ? p.y : (centerY - minRy);
     let dx = rawX - centerX;
     let dy = rawY - centerY;
     const norm = Math.hypot(dx / minRx, dy / minRy);
     if (norm < 1e-3) {
-      const angle = (2 * Math.PI * idx / Math.max(shown.length, 1)) - (Math.PI / 2);
-      dx = minRx * Math.cos(angle);
-      dy = minRy * Math.sin(angle);
+      dx = 0; dy = -minRy;
     } else if (norm < 1) {
-      dx /= norm;
-      dy /= norm;
+      dx /= norm; dy /= norm;
     }
-    const px = Math.round(Math.max(14, Math.min(86, centerX + dx)) * 10) / 10;
-    const py = Math.round(Math.max(14, Math.min(86, centerY + dy)) * 10) / 10;
+    posMap.set(p.id, {
+      x: Math.round(Math.max(14, Math.min(86, centerX + dx)) * 10) / 10,
+      y: Math.round(Math.max(14, Math.min(84, centerY + dy)) * 10) / 10,
+    });
+    return { posMap, primarySet, secondarySet };
+  }
+
+  // Place primary nodes evenly around center
+  const hasSecondary = secondaryList.length > 0;
+  const k = Math.max(primaryList.length, 1);
+  // Start angle chosen so nodes sit comfortably across corners/sides without colliding with top/bottom edges
+  const startAngle = k === 1
+    ? -Math.PI * 0.72
+    : (k === 2 ? -Math.PI * 0.82 : (k === 3 ? -Math.PI * 0.78 : -Math.PI * 0.75));
+  primaryList.forEach((p, idx) => {
+    const angle = startAngle + (2 * Math.PI * idx) / k;
+    const hasKids = (childCount.get(p.id) || 0) > 0;
+    const rx = hasSecondary ? (hasKids ? 29 : 34) : 33;
+    const ry = hasSecondary ? (hasKids ? 29 : 34) : 34;
+    const px = Math.round(Math.max(13, Math.min(87, centerX + rx * Math.cos(angle))) * 10) / 10;
+    const py = Math.round(Math.max(13, Math.min(83, centerY + ry * Math.sin(angle))) * 10) / 10;
     posMap.set(p.id, { x: px, y: py });
   });
-  return posMap;
+
+  // Place secondary (multi-hop satellite) nodes around their parent anchor(s) via candidate scoring
+  const placedPoints = [{ x: centerX, y: centerY }, ...primaryList.map(p => posMap.get(p.id))];
+  const usedAnglesByParent = new Map();
+
+  secondaryList.forEach(p => {
+    const pIds = (parents.get(p.id) || []).filter(pid => posMap.has(pid));
+    const anchorPts = pIds.length ? pIds.map(pid => posMap.get(pid)) : [{ x: centerX, y: centerY }];
+    const ax = anchorPts.reduce((s, pt) => s + pt.x, 0) / anchorPts.length;
+    const ay = anchorPts.reduce((s, pt) => s + pt.y, 0) / anchorPts.length;
+    const outAngle = Math.atan2(ay - centerY, ax - centerX);
+    const parentKey = pIds[0] || "__center";
+    const siblingIdx = usedAnglesByParent.get(parentKey) || 0;
+    usedAnglesByParent.set(parentKey, siblingIdx + 1);
+
+    let best = null;
+    let bestScore = -Infinity;
+    const radii = [28, 31, 25, 34];
+    for (const r of radii) {
+      for (let step = 0; step < 36; step++) {
+        const theta = outAngle + (step * Math.PI * 2) / 36;
+        const cx = ax + r * Math.cos(theta);
+        const cy = ay + r * Math.sin(theta);
+        if (cx < 11 || cx > 89 || cy < 12 || cy > 85) continue;
+
+        const distCenter = Math.hypot(cx - centerX, cy - centerY);
+        let minNodeDist = Infinity;
+        for (const pt of placedPoints) {
+          const d = Math.hypot(cx - pt.x, cy - pt.y);
+          if (d < minNodeDist) minNodeDist = d;
+        }
+        // Check if segment from primary anchor to candidate cuts across center "我"
+        let segClearCenter = Infinity;
+        for (const apt of anchorPts) {
+          const dSeg = pointToSegDist(centerX, centerY, apt.x, apt.y, cx, cy);
+          if (dSeg < segClearCenter) segClearCenter = dSeg;
+        }
+
+        let score = 0;
+        score += Math.min(minNodeDist, 32) * 3.0;
+        if (minNodeDist < 20) score -= (20 - minNodeDist) * 14;
+        if (distCenter < 26) score -= (26 - distCenter) * 12;
+        if (segClearCenter < 13) score -= (13 - segClearCenter) * 16;
+        // Prefer outward fan from anchor away from center
+        const angleDiff = Math.abs(Math.atan2(Math.sin(theta - outAngle), Math.cos(theta - outAngle)));
+        score -= angleDiff * 4.5;
+        // Gentle preference for radii around 25-28
+        score -= Math.abs(r - 26) * 0.6;
+        // Soft edge margin bonus
+        const edgeMargin = Math.min(cx - 10, 90 - cx, cy - 12, 85 - cy);
+        score += Math.min(edgeMargin, 8) * 0.9;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 };
+        }
+      }
+    }
+    const chosen = best || {
+      x: Math.round(Math.max(12, Math.min(88, ax + 24 * Math.cos(outAngle + siblingIdx * 0.65))) * 10) / 10,
+      y: Math.round(Math.max(13, Math.min(84, ay + 24 * Math.sin(outAngle + siblingIdx * 0.65))) * 10) / 10,
+    };
+    posMap.set(p.id, chosen);
+    placedPoints.push(chosen);
+  });
+
+  return { posMap, primarySet, secondarySet };
 }
 
 function computeRelationPillPos(centerX, centerY, px, py) {
@@ -5364,6 +5775,40 @@ function computeRelationPillPos(centerX, centerY, px, py) {
   };
 }
 
+function computePeerEdgeGeometry(posA, posB, centerX, centerY, isActive) {
+  const cls = `graph-edge peer-edge ${isActive ? "active-edge" : ""}`;
+  const midX = (posA.x + posB.x) / 2;
+  const midY = (posA.y + posB.y) / 2;
+  const centerDist = pointToSegDist(centerX, centerY, posA.x, posA.y, posB.x, posB.y);
+  // If straight line between two peers cuts right through center "我", gently bow it outward
+  if (centerDist < 12) {
+    const dx = posB.x - posA.x;
+    const dy = posB.y - posA.y;
+    const len = Math.hypot(dx, dy) || 1;
+    let nx = -dy / len;
+    let ny = dx / len;
+    // Pick the normal pointing away from center (or upward if symmetric)
+    const test1 = Math.hypot(midX + nx * 16 - centerX, midY + ny * 16 - centerY);
+    const test2 = Math.hypot(midX - nx * 16 - centerX, midY - ny * 16 - centerY);
+    if (test2 > test1) { nx = -nx; ny = -ny; }
+    const bow = Math.min(26, Math.max(16, len * 0.35));
+    const ctrlX = Math.max(8, Math.min(92, midX + nx * bow));
+    const ctrlY = Math.max(10, Math.min(90, midY + ny * bow));
+    const pillX = Math.round((0.25 * posA.x + 0.5 * ctrlX + 0.25 * posB.x) * 10) / 10;
+    const pillY = Math.round((0.25 * posA.y + 0.5 * ctrlY + 0.25 * posB.y) * 10) / 10;
+    return {
+      svg: `<path class="${cls}" d="M ${posA.x} ${posA.y} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${posB.x} ${posB.y}" />`,
+      pillX,
+      pillY,
+    };
+  }
+  return {
+    svg: `<line class="${cls}" x1="${posA.x}" y1="${posA.y}" x2="${posB.x}" y2="${posB.y}" />`,
+    pillX: Math.round(midX * 10) / 10,
+    pillY: Math.round(midY * 10) / 10,
+  };
+}
+
 function renderPeoplePagesSync() {
   const vis = (cache.people && cache.people.people) || [];
   const circles = [...new Set(vis.map(p => p.circle).filter(Boolean))];
@@ -5373,10 +5818,14 @@ function renderPeoplePagesSync() {
   const cur = shown.find(p => p.id === state.selectedPersonId) || null;
 
   const centerX = 50, centerY = 50;
-  const nodePos = resolvePeopleNodeLayout(shown, centerX, centerY);
+  const peerEdges = collectVisiblePeerEdges(shown);
+  const { posMap: nodePos, primarySet, secondarySet } = resolvePeopleNodeLayout(shown, peerEdges, centerX, centerY);
   let edgesSvg = "";
   let edgePillsHtml = "";
+
+  // 1. Direct edges to center "我" (ONLY for primary nodes, never for secondary satellites)
   shown.forEach(p => {
+    if (!primarySet.has(p.id)) return;
     const active = cur && cur.id === p.id;
     const pos = nodePos.get(p.id) || { x: 50, y: 18 };
     const px = pos.x, py = pos.y;
@@ -5385,33 +5834,38 @@ function renderPeoplePagesSync() {
       const pill = computeRelationPillPos(centerX, centerY, px, py);
       edgePillsHtml += `<span class="graph-edge-pill ${active ? 'active-edge-pill' : ''}" style="left:${pill.x}%;top:${pill.y}%;">${escapeHtml(p.relation)}</span>`;
     }
-    (p.peers || []).forEach(pr => {
-      if (p.id < pr.to) {
-        const tgt = shown.find(x => x.id === pr.to);
-        if (tgt) {
-          const tgtPos = nodePos.get(tgt.id) || { x: 50, y: 82 };
-          edgesSvg += `<line class="graph-edge peer-edge" x1="${px}" y1="${py}" x2="${tgtPos.x}" y2="${tgtPos.y}" />`;
-        }
-      }
-    });
+  });
+
+  // 2. Peer-to-peer edges (bidirectional, deduplicated, labeled, highlighted on either endpoint)
+  peerEdges.forEach(e => {
+    const posA = nodePos.get(e.a);
+    const posB = nodePos.get(e.b);
+    if (!posA || !posB) return;
+    const isActive = Boolean(cur && (cur.id === e.a || cur.id === e.b));
+    const geom = computePeerEdgeGeometry(posA, posB, centerX, centerY, isActive);
+    edgesSvg += geom.svg;
+    if (e.label) {
+      edgePillsHtml += `<span class="graph-edge-pill peer-edge-pill ${isActive ? 'active-edge-pill' : ''}" style="left:${geom.pillX}%;top:${geom.pillY}%;">${escapeHtml(e.label)}</span>`;
+    }
   });
 
   const newFormHtml = state.personNewOpen ? `
     <div class="setting-card" style="margin-bottom:10px;padding:12px;">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <input id="npName" class="field-input" placeholder="姓名/称呼（如：阿明）" />
-        <input id="npRel" class="field-input" placeholder="关系（如：研究生室友）" />
+        <input id="npName" class="field-input" placeholder="姓名/称呼（如：轩的AI）" />
+        <input id="npRel" class="field-input" placeholder="和你的关系（选填，留空不连我）" />
         <input id="npCircle" class="field-input" placeholder="圈子（朋友/家人/同事）" value="朋友" />
         <input id="npTriggers" class="field-input" placeholder="触发词（逗号分隔）" />
       </div>
       <input id="npNote" class="field-input" style="width:100%;margin-top:8px;" placeholder="一句话备注近况或特点…" />
+      ${renderPeerEditorHtml("new", null)}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;flex-wrap:wrap;gap:6px;">
         <label style="font-size:12px;display:flex;gap:5px;align-items:center;">
-          <input id="npDark" type="checkbox" ${!isDarkMode() ? "disabled" : (isDarkOnly() ? "checked" : "")} /> 设为暗区人物（存 boot:intimate）
+          <input id="npDark" type="checkbox" onchange="refreshNewPeerOptions()" ${!isDarkMode() ? "disabled" : (isDarkOnly() ? "checked" : "")} /> 设为暗区人物（存 boot:intimate）
         </label>
         <div style="display:flex;gap:6px;">
           <button class="act-btn primary" type="button" onclick="createPerson()">添加并同步</button>
-          <button class="act-btn" type="button" onclick="state.personNewOpen=false;renderPeoplePagesSync();">取消</button>
+          <button class="act-btn" type="button" onclick="state.personNewOpen=false;state.personNewPeers=[];renderPeoplePagesSync();">取消</button>
         </div>
       </div>
     </div>
@@ -5419,8 +5873,8 @@ function renderPeoplePagesSync() {
 
   const leftHtml = `
     <div class="page-heading" style="margin-bottom:12px;">
-      <span>人物关系<button class="info-hint" type="button" data-tip="人物不占开机字数，只在聊天提到 TA 的名字或外号时自动想起">?</button></span>
-      <button class="act-btn primary" type="button" onclick="state.personNewOpen=!state.personNewOpen;renderPeoplePagesSync();">+ 添加人物</button>
+      <span>人物关系<button class="info-hint" type="button" data-tip="支持多跳关系与人物间互相连线；人物不占开机字数，只在聊天提到名字或外号时自动想起">?</button></span>
+      <button class="act-btn primary" type="button" onclick="toggleNewPersonForm()">+ 添加人物</button>
     </div>
     ${newFormHtml}
     <div class="filter-pills">
@@ -5438,8 +5892,9 @@ function renderPeoplePagesSync() {
         const c = getPersonColors(p);
         const pos = nodePos.get(p.id) || { x: 50, y: 18 };
         const px = pos.x, py = pos.y;
+        const isSec = secondarySet.has(p.id);
         return `
-          <button class="graph-node ${cur && cur.id === p.id ? 'selected' : ''}" type="button" draggable="false" style="left:${px}%;top:${py}%;" onclick="selectPerson(${jsArg(p.id)}, true)">
+          <button class="graph-node ${isSec ? 'secondary-node' : ''} ${cur && cur.id === p.id ? 'selected' : ''}" type="button" draggable="false" style="left:${px}%;top:${py}%;" onclick="selectPerson(${jsArg(p.id)}, true)">
             <div class="node-avatar" style="background:${c.bg};color:${c.fg};">${escapeHtml((p.name || "?").slice(0, 1))}</div>
             <span class="node-name">${p.sensitivity === 'dark' ? '🌙 ' : ''}${escapeHtml(p.name)}</span>
           </button>
@@ -5462,6 +5917,7 @@ function renderPeoplePagesSync() {
 window.selectPerson = async (id, scrollMobile = false) => {
   state.selectedPersonId = id;
   state.personEditing = false;
+  state.personEditPeers = [];
   renderPeoplePagesSync();
   if (scrollMobile && isCompactView()) {
     requestAnimationFrame(() => {
@@ -5475,6 +5931,19 @@ window.selectPerson = async (id, scrollMobile = false) => {
   await loadPersonMentions(id);
 };
 
+function collectPeersForSubmit(mode) {
+  const prefix = mode === "edit" ? "ep" : "np";
+  const base = (mode === "edit" ? state.personEditPeers : state.personNewPeers).map(x => ({ ...x }));
+  const pendingTo = (document.getElementById(`${prefix}PeerTo`)?.value || "").trim();
+  if (pendingTo) {
+    const pendingLabel = (document.getElementById(`${prefix}PeerLabel`)?.value || "").trim().slice(0, 32);
+    const idx = base.findIndex(x => x.to === pendingTo);
+    if (idx >= 0) base[idx] = { to: pendingTo, label: pendingLabel };
+    else base.push({ to: pendingTo, label: pendingLabel });
+  }
+  return base;
+}
+
 window.createPerson = async () => {
   const name = (document.getElementById("npName")?.value || "").trim();
   if (!name) { showToast("先填一下称呼吧"); return; }
@@ -5484,6 +5953,7 @@ window.createPerson = async () => {
   const triggers = trRaw ? trRaw.split(/[,，、]+/).map(s => s.trim()).filter(Boolean) : [name];
   const note = (document.getElementById("npNote")?.value || "").trim();
   const isDark = Boolean(isDarkMode() && (document.getElementById("npDark")?.checked || isDarkOnly()));
+  const peers = collectPeersForSubmit("new");
 
   try {
     const created = await apiFetch("/api/v1/dashboard/people", {
@@ -5494,12 +5964,14 @@ window.createPerson = async () => {
         circle: isDark ? (circle || "人物") : circle,
         note,
         triggers,
+        peers,
         sensitivity: isDark ? "dark" : "light",
         include_dark: isDarkMode(),
       },
     });
     state.selectedPersonId = created.id;
     state.personNewOpen = false;
+    state.personNewPeers = [];
     cache.people = null;
     await loadPeople(true);
     showToast(`已添加「${name}」并同步至 ${isDark ? "boot:intimate" : "boot:people"}`);
@@ -5516,13 +5988,15 @@ window.savePersonEdit = async id => {
   const tr = (document.getElementById("epTriggers")?.value || "").trim();
   const triggers = tr ? tr.split(/[,，、]+/).map(s => s.trim()).filter(Boolean) : [name];
   const note = (document.getElementById("epNote")?.value || "").trim();
+  const peers = collectPeersForSubmit("edit");
 
   try {
     await apiFetch(`/api/v1/dashboard/people/${encodeURIComponent(id)}`, {
       method: "PATCH",
-      body: { name, relation, circle, note, triggers, include_dark: isDarkMode() },
+      body: { name, relation, circle, note, triggers, peers, include_dark: isDarkMode() },
     });
     state.personEditing = false;
+    state.personEditPeers = [];
     cache.people = null;
     delete cache.personMentions[id];
     await loadPeople(true);
