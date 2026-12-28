@@ -618,3 +618,69 @@ def test_seal_overdue_summaries_force_days_and_cli(tmp_path: Path, capsys: pytes
     assert ["2026-12-10", "light"] in cli_out["sealed_days"]
     assert ["2026-W50", "light"] in cli_out["sealed_weeks"]
     assert ["2026-10-15", "light"] not in cli_out["sealed_days"]
+
+
+def test_week_summary_caps_key_points_and_requeues_bloated_recent_weeks(tmp_path: Path) -> None:
+    """Weekly summaries must NOT dump all 7 days' ordinary key_points (>5); bloated recent weeks self-heal on startup."""
+    svc = _make_service(tmp_path, db_name="week_kp_cap.db")
+    # Seed 6 days in 2026-W50 (2026-12-07..12-12), each with 5 ordinary daily key_points (30 total)
+    llm_verbose = _TaggedLLMProvider(
+        "WK",
+        extra_key_points=[f"每日要点_{i}" for i in range(1, 6)],
+    )
+    for day_offset in range(6):
+        day_str = f"2026-12-{7 + day_offset:02d}"
+        svc.ink(
+            "diary",
+            [{"content": f"{day_str} 普通日记内容记录。", "sensitivity": "light"}],
+            occurred_start=f"{day_str}T14:00:00+08:00",
+            enqueue_summary=False,
+            enqueue_derive=False,
+        )
+        day_res = generate_day_summary(
+            svc.db,
+            diary_date=day_str,
+            track="light",
+            llm_provider=llm_verbose,
+            now_str="2026-12-20T10:00:00+08:00",
+            status="sealed",
+        )
+        assert len(day_res["key_points"]) == MAX_SUMMARY_KEY_POINTS
+
+    wk_res = generate_week_summary(
+        svc.db,
+        week_key="2026-W50",
+        track="light",
+        llm_provider=llm_verbose,
+        now_str="2026-12-20T10:00:00+08:00",
+        current_business_date="2026-12-29",
+        auto_seal_days=False,
+    )
+    assert wk_res["status"] == "sealed"
+    assert len(wk_res["key_points"]) <= MAX_SUMMARY_KEY_POINTS
+
+    # Simulate legacy bloated week summary (25 key_points) and verify startup self-healing requeues ONLY it
+    bloated_kps = [f"旧版膨胀要点_{i}" for i in range(1, 26)]
+    with svc.db.write_tx() as conn:
+        conn.execute(
+            "UPDATE summaries SET key_points_json = ? WHERE granularity='week' AND period_key='2026-W50' AND track='light'",
+            (json.dumps(bloated_kps, ensure_ascii=False),),
+        )
+
+    worker = DerivationWorker(svc, llm_provider=llm_verbose)
+    rq = worker.requeue_bloated_recent_week_summaries(older_than_days=35, now="2026-12-29T02:00:00+08:00")
+    assert rq["requeued_weeks"] == 1
+
+    worker.drain(now="2026-12-29T02:01:00+08:00")
+    with svc.db.read_conn() as conn:
+        fixed = conn.execute(
+            "SELECT status, key_points_json FROM summaries WHERE granularity='week' AND period_key='2026-W50' AND track='light'"
+        ).fetchone()
+    assert fixed is not None
+    assert fixed["status"] == "sealed"
+    assert len(json.loads(fixed["key_points_json"])) <= MAX_SUMMARY_KEY_POINTS
+
+    # Subsequent startup run is a no-op
+    rq2 = worker.requeue_bloated_recent_week_summaries(older_than_days=35, now="2026-12-29T02:02:00+08:00")
+    assert rq2["requeued_weeks"] == 0
+

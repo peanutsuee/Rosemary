@@ -7044,7 +7044,7 @@ window.openWakePreviewDrawer = async (modeArg = null) => {
     });
     if (ver !== cache.scopeVersion) return;
     const text = String(res?.rendered_text || "");
-    const truncated = Boolean(res?.truncated);
+    const truncated = Array.isArray(res?.truncated) ? res.truncated.length > 0 : Boolean(res?.truncated);
     state.wakePreviewText = text;
     renderHeader(text.length, truncated);
     document.getElementById("drawerBody").innerHTML = `

@@ -24,6 +24,7 @@ from rosemary.providers import (
 from rosemary.reindex import reindex_missing_embeddings
 from rosemary.retrieval import load_light_boot_custom_terms
 from rosemary.summaries import (
+    MAX_SUMMARY_KEY_POINTS,
     _fetch_day_summary_source,
     generate_day_summary,
     generate_week_summary,
@@ -993,6 +994,57 @@ class DerivationWorker:
             "removed_jobs": removed_jobs,
             "promoted_backfill": promoted_backfill,
         }
+
+    def requeue_bloated_recent_week_summaries(
+        self,
+        *,
+        older_than_days: int = 35,
+        now: str | datetime | None = None,
+    ) -> dict[str, int]:
+        """Requeue sealed recent weekly summaries whose key_points exceeded MAX_SUMMARY_KEY_POINTS."""
+        _, now_str = self.service._resolve_now(now)
+        today_str = compute_diary_date(now_str, self.service.config.user_tz, self.service.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
+        cutoff_date = today_date - timedelta(days=max(int(older_than_days), 1))
+
+        requeued_weeks = 0
+        with self.service.db.write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, period_key, track, key_points_json
+                FROM summaries
+                WHERE granularity = 'week'
+                  AND status = 'sealed'
+                  AND key_points_json IS NOT NULL
+                """
+            ).fetchall()
+            for r in rows:
+                wk = str(r["period_key"])
+                tr = str(r["track"])
+                try:
+                    wk_days = iso_week_dates(wk)
+                    kps = json.loads(r["key_points_json"])
+                except Exception:
+                    continue
+                if not isinstance(kps, list) or len(kps) <= MAX_SUMMARY_KEY_POINTS:
+                    continue
+                if wk_days[-1] < cutoff_date or wk_days[-1] >= today_date:
+                    continue
+                conn.execute(
+                    "UPDATE summaries SET status = 'dirty', updated_at = ? WHERE id = ?",
+                    (now_str, r["id"]),
+                )
+                self.service._enqueue_job(
+                    conn,
+                    job_type="refresh_summary",
+                    dedup_key=f"refresh_summary:week:{wk}:{tr}",
+                    payload={"granularity": "week", "period_key": wk, "track": tr},
+                    priority=1,
+                    now_str=now_str,
+                )
+                requeued_weeks += 1
+
+        return {"requeued_weeks": requeued_weeks}
 
 
 def recover_stale_running_jobs(

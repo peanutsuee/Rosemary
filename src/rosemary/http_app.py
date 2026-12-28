@@ -558,6 +558,11 @@ def _run_embedded_worker_loop(
     except Exception:
         _APP_LOGGER.warning("Embedded worker startup stale summary job pruning failed", exc_info=True)
 
+    try:
+        worker.requeue_bloated_recent_week_summaries()
+    except Exception:
+        _APP_LOGGER.warning("Embedded worker startup bloated week summary requeue failed", exc_info=True)
+
     # Trigger initial maintenance pass on first cycle, then every maintenance_interval seconds.
     last_maintenance = time.monotonic() - maintenance_interval
 

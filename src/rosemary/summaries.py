@@ -891,12 +891,13 @@ def generate_week_summary(
 
     raw_week = provider.summarize_week(
         daily_coarses,
-        keep_longer_items=all_keep_points,
+        keep_longer_items=[],
         week_key=week_key,
         track=track,
     )
     coarse_text = _cap_text(raw_week.get("coarse_text"), COARSE_WEEK_MAX_CHARS)
-    key_points = _preserve_keep_longer_points(raw_week.get("key_points") or [], all_keep_points)
+    week_kp_candidates = raw_week.get("key_points") or all_keep_points
+    key_points = _preserve_keep_longer_points(week_kp_candidates, [])
 
     with db.write_tx() as conn:
         _, _, current_entry_count, current_source_hash = _fetch_week_summary_source(
