@@ -443,3 +443,111 @@ def test_openai_compatible_provider_truncates_long_error_body_snippet() -> None:
             llm_provider.split_segment("hello")
         llm_msg = str(llm_exc_info.value)
         assert "Model does not exist" in llm_msg
+
+
+def test_old_soft_delete_no_empty_summary_flood_and_backfill_priority_promotion(
+    tmp_path: Path,
+) -> None:
+    """Soft-deleting >35d diary entries without existing summaries must not flood refresh_summary jobs,
+    and startup pruning must drop legacy old empty dirty summary jobs & promote backfill_embeddings to priority 0."""
+    embed = RecordingEmbedProvider(model_name="qwen3-embedding-8b")
+    svc = _make_service(tmp_path)
+    svc.embed_provider = embed
+    now_str = "2026-12-28T20:00:00+08:00"
+
+    # 1. Seed two entries on an old date (> 35d ago, e.g. July) with NO summaries
+    old1 = svc.ink(
+        "diary",
+        [{"content": "七月普通会话记录", "sensitivity": "light"}],
+        occurred_start="2026-07-13T10:00:00+08:00",
+        server_received_at="2026-07-13T10:05:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    old2 = svc.ink(
+        "diary",
+        [{"content": "七月重复OB信件", "sensitivity": "light"}],
+        occurred_start="2026-07-13T10:00:00+08:00",
+        server_received_at="2026-07-13T10:06:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    _ = old1
+
+    # Soft-deleting the >35d duplicate letter must NOT create empty dirty summaries or refresh_summary jobs
+    svc.mend(
+        action="soft_delete",
+        entry_id=old2["entry_id"],
+        reason="cleanup_old_dup",
+        now=now_str,
+    )
+    with svc.db.read_conn() as conn:
+        old_sum_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM summaries WHERE period_key = '2026-07-13'").fetchone()[0]
+        )
+        old_job_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type = 'refresh_summary'").fetchone()[0]
+        )
+    assert old_sum_cnt == 0
+    assert old_job_cnt == 0
+
+    # 2. Simulate pre-existing legacy DB pollution (old empty dirty summary + pending job + low-priority backfill)
+    with svc.db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO summaries (granularity, period_key, track, fine_text, coarse_text, key_points_json, status, source_hash, entry_count, updated_at)
+            VALUES
+                ('day', '2026-08-01', 'full', NULL, NULL, NULL, 'dirty', NULL, 1, ?),
+                ('day', '2026-08-02', 'full', '已有旧摘要正文', '已有旧粗摘要', '[]', 'dirty', 'hash1', 1, ?),
+                ('day', '2026-12-20', 'full', NULL, NULL, NULL, 'dirty', NULL, 1, ?)
+            """,
+            (now_str, now_str, now_str),
+        )
+        svc._enqueue_job(
+            conn,
+            job_type="refresh_summary",
+            dedup_key="refresh_summary:day:2026-08-01:full",
+            payload={"granularity": "day", "period_key": "2026-08-01", "track": "full"},
+            priority=1,
+            now_str=now_str,
+        )
+        svc._enqueue_job(
+            conn,
+            job_type="refresh_summary",
+            dedup_key="refresh_summary:day:2026-12-20:full",
+            payload={"granularity": "day", "period_key": "2026-12-20", "track": "full"},
+            priority=1,
+            now_str=now_str,
+        )
+        svc._enqueue_job(
+            conn,
+            job_type="backfill_embeddings",
+            dedup_key="backfill_embeddings:all",
+            payload={"batch_size": 32, "max_parts_per_job": 128},
+            priority=8,
+            now_str=now_str,
+        )
+
+    worker = DerivationWorker(svc)
+    pruned = worker.prune_stale_old_empty_summary_jobs(older_than_days=35, now=now_str)
+    assert pruned["removed_summaries"] == 1
+    assert pruned["removed_jobs"] == 1
+    assert pruned["promoted_backfill"] == 1
+
+    with svc.db.read_conn() as conn:
+        # 2026-08-01 empty dirty summary & job removed; 2026-08-02 with content & 2026-12-20 recent kept!
+        rem_keys = {
+            r["period_key"]
+            for r in conn.execute("SELECT period_key FROM summaries").fetchall()
+        }
+        assert rem_keys == {"2026-08-02", "2026-12-20"}
+        bf_row = conn.execute(
+            "SELECT priority FROM jobs WHERE dedup_key = 'backfill_embeddings:all'"
+        ).fetchone()
+        assert bf_row is not None and int(bf_row["priority"]) == 0
+
+    # First job claimed by worker MUST be backfill_embeddings (priority 0 ahead of priority 1 refresh_summary!)
+    first_run = worker.run_once(now=now_str)
+    assert first_run is not None
+    assert first_run["job_type"] == "backfill_embeddings"
+    assert first_run["status"] == "done"

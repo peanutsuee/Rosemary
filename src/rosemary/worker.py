@@ -23,7 +23,12 @@ from rosemary.providers import (
 )
 from rosemary.reindex import reindex_missing_embeddings
 from rosemary.retrieval import load_light_boot_custom_terms
-from rosemary.summaries import generate_day_summary, generate_week_summary
+from rosemary.summaries import (
+    _fetch_day_summary_source,
+    generate_day_summary,
+    generate_week_summary,
+    iso_week_dates,
+)
 from rosemary.time_utils import compute_diary_date, parse_iso
 
 if TYPE_CHECKING:
@@ -831,6 +836,35 @@ class DerivationWorker:
 
         if granularity == "day":
             target_status = "draft" if period_key >= today_str else "sealed"
+            if target_status == "sealed":
+                with self.service.db.read_conn() as conn:
+                    existing_sum = conn.execute(
+                        """
+                        SELECT status, source_hash
+                        FROM summaries
+                        WHERE granularity = 'day' AND period_key = ? AND track = ?
+                        """,
+                        (period_key, track),
+                    ).fetchone()
+                    if (
+                        existing_sum is not None
+                        and existing_sum["status"] == "sealed"
+                        and existing_sum["source_hash"]
+                    ):
+                        _, _, _, _, current_hash = _fetch_day_summary_source(
+                            conn,
+                            day_str=period_key,
+                            track=track,
+                        )
+                        if current_hash == existing_sum["source_hash"]:
+                            return {
+                                "granularity": "day",
+                                "period_key": period_key,
+                                "track": track,
+                                "status": "sealed",
+                                "skipped": True,
+                                "reason": "already_sealed_fresh",
+                            }
             return generate_day_summary(
                 self.service.db,
                 diary_date=period_key,
@@ -854,6 +888,111 @@ class DerivationWorker:
                 allow_external_dark_derivation=allow_ext_dark,
             )
         raise ValueError(f"Unsupported summary granularity: {granularity!r}")
+
+
+    def prune_stale_old_empty_summary_jobs(
+        self,
+        *,
+        older_than_days: int = 35,
+        now: str | datetime | None = None,
+    ) -> dict[str, int]:
+        """Remove empty-shell dirty summaries & pending refresh_summary jobs older than `older_than_days`,
+        and promote any pending `backfill_embeddings` jobs to top priority (0)."""
+        _, now_str = self.service._resolve_now(now)
+        today_str = compute_diary_date(now_str, self.service.config.user_tz, self.service.config.day_cutoff)
+        today_date = date.fromisoformat(today_str)
+        cutoff_date = today_date - timedelta(days=max(int(older_than_days), 1))
+        cutoff_str = cutoff_date.isoformat()
+
+        removed_summaries = 0
+        removed_jobs = 0
+        promoted_backfill = 0
+
+        def _is_older_period(granularity: str, period_key: str) -> bool:
+            if granularity == "day":
+                return period_key < cutoff_str
+            if granularity == "week":
+                try:
+                    wk_days = iso_week_dates(period_key)
+                except Exception:
+                    return False
+                return wk_days[-1] < cutoff_date
+            return False
+
+        with self.service.db.write_tx() as conn:
+            empty_dirty_rows = conn.execute(
+                """
+                SELECT id, granularity, period_key, track
+                FROM summaries
+                WHERE status = 'dirty'
+                  AND fine_text IS NULL
+                  AND coarse_text IS NULL
+                  AND source_hash IS NULL
+                """
+            ).fetchall()
+            for r in empty_dirty_rows:
+                gran = str(r["granularity"])
+                pkey = str(r["period_key"])
+                track = str(r["track"])
+                if not _is_older_period(gran, pkey):
+                    continue
+                conn.execute("DELETE FROM summaries WHERE id = ?", (r["id"],))
+                removed_summaries += 1
+                dedup_key = f"refresh_summary:{gran}:{pkey}:{track}"
+                cur = conn.execute(
+                    "DELETE FROM jobs WHERE dedup_key = ? AND status = 'pending'",
+                    (dedup_key,),
+                )
+                removed_jobs += int(cur.rowcount)
+
+            # Also prune orphaned old pending refresh_summary jobs whose summary row does not exist
+            pending_sum_jobs = conn.execute(
+                """
+                SELECT id, payload_json
+                FROM jobs
+                WHERE job_type = 'refresh_summary'
+                  AND status = 'pending'
+                """
+            ).fetchall()
+            for j in pending_sum_jobs:
+                try:
+                    payload = json.loads(j["payload_json"])
+                except (TypeError, ValueError):
+                    continue
+                gran = str(payload.get("granularity") or "")
+                pkey = str(payload.get("period_key") or "")
+                track = str(payload.get("track") or "")
+                if not gran or not pkey or not track or not _is_older_period(gran, pkey):
+                    continue
+                exists = conn.execute(
+                    """
+                    SELECT 1 FROM summaries
+                    WHERE granularity = ? AND period_key = ? AND track = ?
+                    """,
+                    (gran, pkey, track),
+                ).fetchone()
+                if exists is None:
+                    conn.execute("DELETE FROM jobs WHERE id = ?", (j["id"],))
+                    removed_jobs += 1
+
+            # Ensure any pending backfill_embeddings job runs ahead of bulk summary/reslice jobs
+            cur_bf = conn.execute(
+                """
+                UPDATE jobs
+                SET priority = 0, next_run_at = ?, updated_at = ?
+                WHERE job_type = 'backfill_embeddings'
+                  AND status = 'pending'
+                  AND priority > 0
+                """,
+                (now_str, now_str),
+            )
+            promoted_backfill = int(cur_bf.rowcount)
+
+        return {
+            "removed_summaries": removed_summaries,
+            "removed_jobs": removed_jobs,
+            "promoted_backfill": promoted_backfill,
+        }
 
 
 def recover_stale_running_jobs(

@@ -158,7 +158,7 @@ def test_embedding_backfill_enqueue_and_queue_light_dark_isolation(tmp_path: Pat
         ).fetchone()
     assert job is not None
     assert job["job_type"] == "backfill_embeddings"
-    assert job["priority"] == 8
+    assert job["priority"] == 0
     assert job["status"] == "pending"
     assert json.loads(job["payload_json"]) == {"batch_size": 32, "max_parts_per_job": 128}
 

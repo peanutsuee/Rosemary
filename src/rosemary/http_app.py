@@ -534,17 +534,37 @@ def _run_embedded_worker_loop(
     except Exception:
         _APP_LOGGER.warning("Embedded worker startup zombie recovery failed", exc_info=True)
 
+    try:
+        worker.prune_stale_old_empty_summary_jobs()
+    except Exception:
+        _APP_LOGGER.warning("Embedded worker startup stale summary job pruning failed", exc_info=True)
+
     # Trigger initial maintenance pass on first cycle, then every maintenance_interval seconds.
     last_maintenance = time.monotonic() - maintenance_interval
 
     while not stop_event.is_set():
+        drained_any = False
         try:
-            worker.drain()
+            drained = worker.drain(max_jobs=10)
+            drained_any = bool(drained)
         except Exception:
             _APP_LOGGER.warning("Embedded worker drain failed", exc_info=True)
 
         if stop_event.is_set():
             break
+
+        # Keep draining quickly when more jobs remain instead of blocking on synchronous sealing.
+        has_active_queue_jobs = False
+        try:
+            with service.db.read_conn() as conn:
+                q_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('pending', 'running')"
+                    ).fetchone()["cnt"]
+                )
+                has_active_queue_jobs = q_cnt > 0
+        except Exception:
+            has_active_queue_jobs = drained_any
 
         now_mono = time.monotonic()
         if (now_mono - last_maintenance) >= maintenance_interval:
@@ -555,16 +575,17 @@ def _run_embedded_worker_loop(
                 _APP_LOGGER.warning("Embedded worker periodic zombie recovery failed", exc_info=True)
             if stop_event.is_set():
                 break
-            try:
-                seal_overdue_summaries(
-                    service.db,
-                    config=service.config,
-                    llm_provider=service.summary_llm_provider,
-                )
-            except Exception:
-                _APP_LOGGER.warning("Embedded worker seal_overdue_summaries failed", exc_info=True)
-            if stop_event.is_set():
-                break
+            if not has_active_queue_jobs:
+                try:
+                    seal_overdue_summaries(
+                        service.db,
+                        config=service.config,
+                        llm_provider=service.summary_llm_provider,
+                    )
+                except Exception:
+                    _APP_LOGGER.warning("Embedded worker seal_overdue_summaries failed", exc_info=True)
+                if stop_event.is_set():
+                    break
             try:
                 service.purge_expired_trash()
             except Exception:
@@ -576,7 +597,10 @@ def _run_embedded_worker_loop(
             except Exception:
                 _APP_LOGGER.warning("Embedded worker purge_old_recall_logs failed", exc_info=True)
 
-        stop_event.wait(timeout=poll_interval)
+        if not has_active_queue_jobs:
+            stop_event.wait(timeout=poll_interval)
+        else:
+            stop_event.wait(timeout=0.2)
 
 
 class _MainAuthASGIWrapper:

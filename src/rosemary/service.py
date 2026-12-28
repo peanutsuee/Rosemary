@@ -3809,18 +3809,24 @@ class RosemaryService:
                     self._delete_pending_job(conn, f"derive_entry:{eid}")
 
             if target_doc["doc_type"] == "diary" and target_doc["diary_date"]:
+                today_biz = date.fromisoformat(
+                    compute_diary_date(now_str, self.config.user_tz, self.config.day_cutoff)
+                )
+                old_summary_cutoff = (today_biz - timedelta(days=35)).isoformat()
+                is_older_diary = str(target_doc["diary_date"]) < old_summary_cutoff
                 self._reconcile_summary_zero_window(
                     conn,
                     diary_date=target_doc["diary_date"],
                     track="light",
                     now_str=now_str,
-                    only_if_exists=not had_light_parts,
+                    only_if_exists=(not had_light_parts) or is_older_diary,
                 )
                 self._reconcile_summary_zero_window(
                     conn,
                     diary_date=target_doc["diary_date"],
                     track="full",
                     now_str=now_str,
+                    only_if_exists=is_older_diary,
                 )
 
             if needs_confirm and confirm_token is not None and confirm_binding is not None:

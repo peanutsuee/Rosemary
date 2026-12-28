@@ -3454,10 +3454,15 @@ def dashboard_enqueue_embedding_backfill(
                     job_type="backfill_embeddings",
                     dedup_key="backfill_embeddings:all",
                     payload={"batch_size": 32, "max_parts_per_job": 128},
-                    priority=8,
+                    priority=0,
                     now_str=now_str,
                 )
                 enqueued = True
+            elif str(existing["status"]) == "pending":
+                conn.execute(
+                    "UPDATE jobs SET priority = 0, next_run_at = ?, updated_at = ? WHERE dedup_key = ?",
+                    (now_str, now_str, "backfill_embeddings:all"),
+                )
 
     return {"ok": True, "enqueued": enqueued, **status}
 
