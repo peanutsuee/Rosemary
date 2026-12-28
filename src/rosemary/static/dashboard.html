@@ -6984,31 +6984,19 @@ function renderSettingsPagesSync() {
     <div class="setting-card">
       <div class="setting-title"><span>30 天回收站</span><span class="badge">${visTrash.length} 条</span></div>
       ${cache.trash === null ? `<div class="loading-hint" style="padding:10px 0;">正在读取回收站…</div>` : (
-        visTrash.length ? visTrash.map(t => {
-          const tKey = `${t.item_type}:${t.id}`;
-          const isOpen = state.expandedTrashIds.has(tKey);
-          return `
-            <div class="trash-item" style="flex-direction:column;align-items:stretch;gap:7px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                <div style="cursor:pointer;flex:1;min-width:140px;" onclick="toggleTrashPreview(${jsArg(tKey)})">
-                  <div style="font-weight:500;">${t.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(t.title || t.slug || t.id)}</div>
-                  <div style="font-size:11.5px;color:var(--ink-muted);">${t.days_left != null ? `${Number(t.days_left)} 天后自动彻底清理` : "待自动清理"} · ${escapeHtml(formatShortTime(t.deleted_at))}</div>
-                </div>
-                <div style="display:flex;gap:5px;flex-shrink:0;">
-                  <button class="act-btn" type="button" onclick="toggleTrashPreview(${jsArg(tKey)})">${isOpen ? "收起 ▴" : "看原文 ▾"}</button>
-                  <button class="act-btn" type="button" onclick="restoreTrashItem(${jsArg(t.item_type)}, ${jsArg(t.id)})">还原</button>
-                  <button class="act-btn danger" type="button" onclick="purgeTrashItem(${jsArg(t.item_type)}, ${jsArg(t.id)}, ${jsArg(t.title || t.id)})">彻底删除</button>
-                </div>
-              </div>
-              ${isOpen ? `
-                <div style="background:var(--paper);border:1px solid var(--paper-border);border-radius:8px;padding:9px 11px;font-size:12.5px;line-height:1.65;color:var(--ink-soft);">
-                  <div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:4px;">ID: ${escapeHtml(t.id)} · 类型: ${t.item_type === "doc" ? "整篇文档" : "单条记录"}</div>
-                  <div style="font-family:var(--font-serif);white-space:pre-wrap;color:var(--ink);">${escapeHtml(t.preview || "（暂无正文预览）")}</div>
-                </div>
-              ` : ""}
+        visTrash.length ? visTrash.map(t => `
+          <div class="trash-item">
+            <div style="cursor:pointer;flex:1;min-width:130px;" onclick="openTrashItemDrawer(${jsArg(t.item_type)}, ${jsArg(t.id)})">
+              <div style="font-weight:500;">${t.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(t.title || t.slug || t.id)}</div>
+              <div style="font-size:11.5px;color:var(--ink-muted);">${t.days_left != null ? `${Number(t.days_left)} 天后自动彻底清理` : "待自动清理"} · ${escapeHtml(formatShortTime(t.deleted_at))}</div>
             </div>
-          `;
-        }).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);">回收站是空的</div>`
+            <div style="display:flex;gap:5px;flex-shrink:0;">
+              <button class="act-btn" type="button" onclick="openTrashItemDrawer(${jsArg(t.item_type)}, ${jsArg(t.id)})">看原文</button>
+              <button class="act-btn" type="button" onclick="restoreTrashItem(${jsArg(t.item_type)}, ${jsArg(t.id)})">还原</button>
+              <button class="act-btn danger" type="button" onclick="purgeTrashItem(${jsArg(t.item_type)}, ${jsArg(t.id)}, ${jsArg(t.title || t.id)})">彻底删除</button>
+            </div>
+          </div>
+        `).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);">回收站是空的</div>`
       )}
     </div>
   `;
@@ -7338,18 +7326,93 @@ window.commitObImport = async () => {
   }
 };
 
-window.toggleTrashPreview = key => {
-  if (state.expandedTrashIds.has(key)) state.expandedTrashIds.delete(key);
-  else state.expandedTrashIds.add(key);
-  renderSettingsPagesSync();
+window.openTrashItemDrawer = async (itemType, itemId) => {
+  state.selectedDate = null;
+  state.selectedWeekKey = null;
+  state.selectedBucketId = null;
+
+  const listItem = (cache.trash || []).find(x => x.item_type === itemType && x.id === itemId) || null;
+  const fallbackTitle = listItem ? (listItem.title || listItem.slug || listItem.id) : itemId;
+  const drawer = document.getElementById("entryDrawer");
+  drawer.style.top = isCompactView() ? "48px" : "92px";
+
+  const renderHeader = meta => {
+    const title = (meta && (meta.title || meta.slug || meta.id)) || fallbackTitle;
+    const isDarkItem = meta ? meta.sensitivity === "dark" : Boolean(listItem && listItem.sensitivity === "dark");
+    const daysLeft = meta ? meta.days_left : (listItem ? listItem.days_left : null);
+    const kindLabel = itemType === "doc" ? "整篇文档" : "单条记录";
+    document.getElementById("drawerHeader").innerHTML = `
+      <div class="drawer-title-group" style="flex-wrap:wrap;">
+        <span class="drawer-date">${isDarkItem ? "🌙 " : ""}${escapeHtml(title)}</span>
+        <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(itemId)})" title="复制 ID：${escapeAttr(itemId)}">#</button>
+        <span class="badge">${kindLabel}${daysLeft != null ? ` · ${Number(daysLeft)} 天后清理` : ""}</span>
+      </div>
+      <div class="drawer-actions">
+        <button class="act-btn primary" type="button" onclick="restoreTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, true)">还原</button>
+        <button class="act-btn danger" type="button" onclick="purgeTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, ${jsArg(title)}, true)">彻底删除</button>
+        <button class="act-btn" type="button" onclick="closeDrawer()">退出 ✕</button>
+      </div>
+    `;
+  };
+
+  renderHeader(listItem);
+  document.getElementById("drawerBody").innerHTML = `<div class="loading-hint">正在读取完整原文…</div>`;
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+
+  const ver = cache.scopeVersion;
+  try {
+    const detail = await apiFetch(
+      `/api/v1/dashboard/trash/${encodeURIComponent(itemType)}/${encodeURIComponent(itemId)}?${scopeQuery()}`
+    );
+    if (ver !== cache.scopeVersion) return;
+    renderHeader(detail);
+
+    const entries = Array.isArray(detail?.entries) ? detail.entries : [];
+    const metaLine = [
+      `ID：${detail.id}`,
+      detail.diary_date ? `日记日期：${detail.diary_date}` : (detail.slug ? `归属：${detail.slug}` : ""),
+      detail.deleted_at ? `移入回收站：${formatShortTime(detail.deleted_at)}` : "",
+    ].filter(Boolean).join(" · ");
+
+    const bodyCards = entries.length ? entries.map((ent, idx) => {
+      const segs = Array.isArray(ent.segments) ? ent.segments : [];
+      const segHtml = segs.length ? segs.map(seg => `
+        <div style="margin-top:8px;">
+          ${seg.sensitivity === "dark" ? `<span class="badge dark" style="margin-bottom:5px;display:inline-flex;">🌙 暗区片段</span>` : ""}
+          <div style="font-family:var(--font-serif);font-size:14.5px;line-height:1.85;white-space:pre-wrap;word-break:break-word;color:var(--ink);">${escapeHtml(seg.content || "")}</div>
+        </div>
+      `).join("") : `<div style="color:var(--ink-muted);font-size:13px;">（当前视野下无可见正文）</div>`;
+
+      return `
+        <div class="setting-card" style="padding:14px 16px;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink-muted);padding-bottom:6px;border-bottom:1px dashed var(--paper-border);">
+            <span>${entries.length > 1 ? `第 ${idx + 1} 条 · ` : ""}${escapeHtml(formatShortTime(ent.occurred_start || ent.created_at || ""))}</span>
+            <button class="id-icon-btn" style="height:20px;font-size:10.5px;" type="button" onclick="copyId(${jsArg(ent.entry_id)})" title="复制条目 ID：${escapeAttr(ent.entry_id)}">#</button>
+          </div>
+          ${segHtml}
+        </div>
+      `;
+    }).join("") : `<div style="padding:20px;text-align:center;color:var(--ink-muted);">（暂无正文内容）</div>`;
+
+    document.getElementById("drawerBody").innerHTML = `
+      <div style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">${escapeHtml(metaLine)}</div>
+      ${bodyCards}
+    `;
+  } catch (e) {
+    if (e.status !== 401) {
+      document.getElementById("drawerBody").innerHTML = `<div class="loading-hint" style="color:var(--danger);">读取原文失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
 };
 
-window.restoreTrashItem = async (itemType, itemId) => {
+window.restoreTrashItem = async (itemType, itemId, fromDrawer = false) => {
   const body = { action: "restore", include_dark: isDarkMode() };
   if (itemType === "doc") body.doc_id = itemId;
   else body.entry_id = itemId;
   try {
     await apiFetch("/api/v1/mend", { method: "POST", body });
+    if (fromDrawer) closeDrawer(true);
     cache.calendars = {};
     cache.days = {};
     cache.buckets = null;
@@ -7362,13 +7425,14 @@ window.restoreTrashItem = async (itemType, itemId) => {
   }
 };
 
-window.purgeTrashItem = async (itemType, itemId, label) => {
+window.purgeTrashItem = async (itemType, itemId, label, fromDrawer = false) => {
   if (!window.confirm(`彻底删除不可恢复！确定永久清除「${label}」吗？`)) return;
   try {
     await apiFetch(
       `/api/v1/dashboard/trash/${encodeURIComponent(itemType)}/${encodeURIComponent(itemId)}?include_dark=${isDarkMode()}`,
       { method: "DELETE" }
     );
+    if (fromDrawer) closeDrawer(true);
     await loadSettingsData(true);
     showToast("已彻底删除");
   } catch (e) {

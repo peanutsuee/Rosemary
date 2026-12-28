@@ -1667,6 +1667,23 @@ def create_app(
             dark_only=dark_only,
         )
 
+    @app.get(
+        "/api/v1/dashboard/trash/{item_type}/{item_id:path}",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_get_trash_item(
+        item_type: str,
+        item_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return service.dashboard_get_trash_item(
+            item_type=item_type,
+            item_id=item_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
     @app.delete(
         "/api/v1/dashboard/trash/{item_type}/{item_id:path}",
         dependencies=[Depends(require_main_auth)],

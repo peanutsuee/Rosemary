@@ -9013,6 +9013,22 @@ class RosemaryService:
             dark_only=dark_only,
         )
 
+    def dashboard_get_trash_item(
+        self,
+        *,
+        item_type: str,
+        item_id: str,
+        include_dark: bool = False,
+        dark_only: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_get_trash_item(
+            self,
+            item_type=item_type,
+            item_id=item_id,
+            include_dark=include_dark,
+            dark_only=dark_only,
+        )
+
     def dashboard_purge_trash_item(
         self,
         *,

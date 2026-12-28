@@ -3494,6 +3494,129 @@ def dashboard_list_trash(
     return {"items": items, "total": len(items)}
 
 
+def dashboard_get_trash_item(
+    service: RosemaryService,
+    *,
+    item_type: str,
+    item_id: str,
+    include_dark: bool = False,
+    dark_only: bool = False,
+) -> dict[str, Any]:
+    if item_type not in ("entry", "doc"):
+        raise ValidationError(
+            f"item_type must be 'entry' or 'doc', got {item_type!r}",
+            code="invalid_item_type",
+        )
+    cleaned_id = item_id.strip() if isinstance(item_id, str) else ""
+    if not cleaned_id:
+        raise ValidationError("item_id is required", code="missing_item_id")
+    if not include_dark and dark_only:
+        raise NotFoundError(f"Trash item not found: {cleaned_id}", code="not_found")
+
+    now_dt, _ = service._resolve_now(None)
+
+    with service.db.read_conn() as conn:
+        if item_type == "entry":
+            entry, doc = service._find_entry_with_doc(conn, cleaned_id)
+            is_dark = int(entry["has_dark"]) == 1 or doc["fixed_sensitivity"] == "dark"
+            eff_sens = "dark" if is_dark else "light"
+            if not include_dark and is_dark:
+                raise NotFoundError(f"Trash item not found: {cleaned_id}", code="entry_not_found")
+            if include_dark and dark_only and not is_dark:
+                raise NotFoundError(f"Trash item not found: {cleaned_id}", code="entry_not_found")
+            if entry["deleted_at"] is None:
+                raise NotFoundError(f"Trash item not found: {cleaned_id}", code="not_in_trash")
+
+            segs = _filter_segments_by_scope(
+                _parse_json_list(entry["raw_segments_json"]),
+                include_dark=include_dark,
+                dark_only=dark_only,
+            )
+            return {
+                "item_type": "entry",
+                "id": str(entry["id"]),
+                "doc_id": str(doc["id"]),
+                "slug": str(doc["slug"]),
+                "title": str(doc["title"]),
+                "doc_type": str(doc["doc_type"]),
+                "diary_date": doc["diary_date"],
+                "sensitivity": eff_sens,
+                "deleted_at": str(entry["deleted_at"]),
+                "purge_after": entry["purge_after"],
+                "days_left": _days_left(entry["purge_after"], now_dt, service.config.user_tz),
+                "entries": [
+                    {
+                        "entry_id": str(entry["id"]),
+                        "occurred_start": entry["occurred_start"],
+                        "created_at": entry["created_at"],
+                        "segments": [
+                            {
+                                "seg_id": str(s.get("seg_id") or f"seg_{idx + 1}"),
+                                "content": str(s.get("content") or ""),
+                                "sensitivity": str(s.get("sensitivity") or "light"),
+                            }
+                            for idx, s in enumerate(segs)
+                        ],
+                    }
+                ],
+            }
+
+        doc = service._find_doc(conn, cleaned_id)
+        if doc is None or doc["deleted_at"] is None:
+            raise NotFoundError(f"Trash document not found: {cleaned_id}", code="doc_not_found")
+
+        doc_entries = conn.execute(
+            "SELECT * FROM entries WHERE doc_id = ? ORDER BY seq ASC, id ASC",
+            (doc["id"],),
+        ).fetchall()
+        has_dark = doc["fixed_sensitivity"] == "dark" or any(int(e["has_dark"]) == 1 for e in doc_entries)
+        eff_sens = "dark" if has_dark else "light"
+        if not include_dark and has_dark:
+            raise NotFoundError(f"Trash document not found: {cleaned_id}", code="doc_not_found")
+        if include_dark and dark_only and not has_dark:
+            raise NotFoundError(f"Trash document not found: {cleaned_id}", code="doc_not_found")
+
+        serialized_entries: list[dict[str, Any]] = []
+        for er in doc_entries:
+            segs = _filter_segments_by_scope(
+                _parse_json_list(er["raw_segments_json"]),
+                include_dark=include_dark,
+                dark_only=dark_only,
+            )
+            if not segs:
+                continue
+            serialized_entries.append(
+                {
+                    "entry_id": str(er["id"]),
+                    "occurred_start": er["occurred_start"],
+                    "created_at": er["created_at"],
+                    "segments": [
+                        {
+                            "seg_id": str(s.get("seg_id") or f"seg_{idx + 1}"),
+                            "content": str(s.get("content") or ""),
+                            "sensitivity": str(s.get("sensitivity") or "light"),
+                        }
+                        for idx, s in enumerate(segs)
+                    ],
+                }
+            )
+
+        return {
+            "item_type": "doc",
+            "id": str(doc["id"]),
+            "doc_id": str(doc["id"]),
+            "slug": str(doc["slug"]),
+            "title": str(doc["title"]),
+            "doc_type": str(doc["doc_type"]),
+            "diary_date": doc["diary_date"],
+            "sensitivity": eff_sens,
+            "deleted_at": str(doc["deleted_at"]),
+            "purge_after": doc["purge_after"],
+            "days_left": _days_left(doc["purge_after"], now_dt, service.config.user_tz),
+            "entries": serialized_entries,
+        }
+
+
 def dashboard_purge_trash_item(
     service: RosemaryService,
     *,
