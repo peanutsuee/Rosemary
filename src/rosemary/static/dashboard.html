@@ -2787,6 +2787,9 @@ const state = {
   obPreview: null,            // { preview_id, filename, report, darkMap: {} }
   exportingZip: false,
   rebuildingSummaries: false,
+  backfillingEmbeddings: false,
+  reslicingRecent: false,
+  cleaningObLetters: false,
   expandedTrashIds: new Set(),
 };
 
@@ -2968,6 +2971,12 @@ function formatShortTime(isoStr) {
   if (!isoStr) return "";
   const s = String(isoStr);
   return s.replace("T", " ").slice(0, 16);
+}
+
+function formatDisplayPartText(text, dateStr) {
+  const raw = String(text ?? "");
+  const stripped = raw.replace(/^\[\d{4}-\d{2}-\d{2}(?:\s*\|\s*[^\]]{1,80})?\]\s*/, "");
+  return stripped || raw;
 }
 
 function formatCategoryLabel(cat) {
@@ -4160,7 +4169,7 @@ function renderDayDrawer(dateStr) {
         <div class="prose-flow ${state.highlightOn ? '' : 'plain-mode'}">
           ${parts.map((p, idx) => `
             <div class="part-block" onclick="selectPart(${jsArg(p.part_id)})">
-              <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${activePart && activePart.part_id === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star">★</span>` : ""}${escapeHtml(p.text)}</span>
+              <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${activePart && activePart.part_id === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star">★</span>` : ""}${escapeHtml(formatDisplayPartText(p.text, dateStr))}</span>
             </div>
             ${activePart && activePart.part_id === p.part_id ? `
               <div class="part-inspector">
@@ -6316,6 +6325,12 @@ function renderSettingsPagesSync() {
   const models = meta.models || {};
   const backup = meta.backup || {};
   const queue = cache.queue || { pending: 0, running: 0, ready_entries: 0, failed: 0, failed_jobs: [] };
+  const embStatus = queue.embedding_status || null;
+  const embLineHtml = embStatus
+    ? (embStatus.configured
+        ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:8px;">向量覆盖：<b>${Number(embStatus.indexed_parts || 0)}/${Number(embStatus.total_parts || 0)}</b>（缺 ${Number(embStatus.missing_parts || 0)} 条${embStatus.model_name ? ` · ${escapeHtml(embStatus.model_name)}` : ""}）</div>`
+        : `<div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:8px;">向量覆盖：未配置 Embedding</div>`)
+    : "";
   const visTrash = cache.trash || [];
 
   const backupBannerHtml = backup.overdue ? `
@@ -6402,12 +6417,16 @@ function renderSettingsPagesSync() {
           </div>
 
           <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--paper-border);">
-            <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span>后台队列</span>
-              <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-size:11.5px;font-weight:400;color:var(--ink-muted);">排队 ${Number(queue.pending || 0)} · 运行 ${Number(queue.running || 0)} · 已就绪 ${Number(queue.ready_entries || 0)}</span>
-                <button class="act-btn" type="button" ${state.rebuildingSummaries ? "disabled" : ""} onclick="rebuildRecentSummaries(35)">${state.rebuildingSummaries ? "入队中…" : "重算近 35 天摘要"}</button>
-              </span>
+              <span style="font-size:11.5px;font-weight:400;color:var(--ink-muted);">排队 ${Number(queue.pending || 0)} · 运行 ${Number(queue.running || 0)} · 已就绪 ${Number(queue.ready_entries || 0)}</span>
+            </div>
+            ${embLineHtml}
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+              <button class="act-btn" type="button" ${state.rebuildingSummaries ? "disabled" : ""} onclick="rebuildRecentSummaries(35)">${state.rebuildingSummaries ? "入队中…" : "重算近 35 天摘要"}</button>
+              <button class="act-btn" type="button" ${state.backfillingEmbeddings ? "disabled" : ""} onclick="backfillMissingEmbeddings()">${state.backfillingEmbeddings ? "入队中…" : "补齐缺失向量"}</button>
+              <button class="act-btn" type="button" ${state.reslicingRecent ? "disabled" : ""} onclick="resliceRecentEntries(35)">${state.reslicingRecent ? "入队中…" : "LLM 重切近 35 天"}</button>
+              <button class="act-btn" type="button" ${state.cleaningObLetters ? "disabled" : ""} onclick="cleanupDuplicateObLetters()">${state.cleaningObLetters ? "检查中…" : "清理重复 OB 信件"}</button>
             </div>
             ${queue.failed_jobs && queue.failed_jobs.length ? `
               ${queue.failed_jobs.map(j => `
@@ -6611,6 +6630,106 @@ window.rebuildRecentSummaries = async (days = 35) => {
     if (e.status !== 401) showToast("重算摘要入队失败：" + e.message);
   } finally {
     state.rebuildingSummaries = false;
+    if (state.tab === "settings") renderSettingsPagesSync();
+  }
+};
+
+window.backfillMissingEmbeddings = async () => {
+  const es = cache.queue && cache.queue.embedding_status;
+  const missingHint = es && es.configured ? `（当前可见缺 ${Number(es.missing_parts || 0)} 条）` : "";
+  const confirmed = window.confirm(
+    `将把缺失向量的记忆片段加入后台队列分批补齐${missingHint}。\n\n原有文本与切片不受影响，确定立即入队吗？`
+  );
+  if (!confirmed) return;
+  state.backfillingEmbeddings = true;
+  renderSettingsPagesSync();
+  try {
+    const res = await apiFetch("/api/v1/dashboard/embeddings/backfill", {
+      method: "POST",
+      body: { include_dark: isDarkMode() },
+    });
+    cache.queue = null;
+    await loadSettingsData(true);
+    const missing = Number(res?.missing_parts || 0);
+    if (res?.enqueued) {
+      showToast(`已入队补齐向量任务（当前缺 ${missing} 条）`);
+    } else if (missing === 0) {
+      showToast("当前可见片段均已有向量，无需补齐");
+    } else {
+      showToast(`后台已有向量补齐任务在队列中（缺 ${missing} 条）`);
+    }
+  } catch (e) {
+    if (e.status !== 401) showToast("补齐向量失败：" + e.message);
+  } finally {
+    state.backfillingEmbeddings = false;
+    if (state.tab === "settings") renderSettingsPagesSync();
+  }
+};
+
+window.resliceRecentEntries = async (days = 35) => {
+  const scopeLabel = isDarkMode() ? "明+暗" : "纯明区";
+  const confirmed = window.confirm(
+    `将把近 ${days} 天内由规则切分（rule_split / raw_fallback）的日记条目（${scopeLabel}）重新入队，交由 LLM 语义切段并补提线索。\n\n已由 LLM 切分、手画切段或原话直通条目会自动跳过，确定继续吗？`
+  );
+  if (!confirmed) return;
+  state.reslicingRecent = true;
+  renderSettingsPagesSync();
+  try {
+    const res = await apiFetch("/api/v1/dashboard/entries/reslice-recent", {
+      method: "POST",
+      body: { days, include_dark: isDarkMode(), only_rule_split: true },
+    });
+    cache.calendars = {};
+    cache.days = {};
+    cache.queue = null;
+    await loadSettingsData(true);
+    const matched = Number(res?.matched_entries || 0);
+    const jobs = Number(res?.enqueued_jobs || 0);
+    if (matched === 0) {
+      showToast(`近 ${days} 天没有需要 LLM 重切的规则切分日记`);
+    } else {
+      showToast(`已入队 LLM 重切：匹配 ${matched} 条日记，新入队 ${jobs} 项任务`);
+    }
+  } catch (e) {
+    if (e.status !== 401) showToast("LLM 重切入队失败：" + e.message);
+  } finally {
+    state.reslicingRecent = false;
+    if (state.tab === "settings") renderSettingsPagesSync();
+  }
+};
+
+window.cleanupDuplicateObLetters = async () => {
+  state.cleaningObLetters = true;
+  renderSettingsPagesSync();
+  try {
+    const preview = await apiFetch("/api/v1/dashboard/ob/letters/cleanup", {
+      method: "POST",
+      body: { dry_run: true, include_dark: isDarkMode() },
+    });
+    const count = Number(preview?.count || 0);
+    if (count === 0) {
+      showToast("没有检测到需要清理的重复 OB 信件");
+      return;
+    }
+    const scopeLabel = isDarkMode() ? "明+暗" : "纯明区";
+    const confirmed = window.confirm(
+      `检测到 ${count} 条重复导入的 OB 信件记录（${scopeLabel}）。\n\n确认将这 ${count} 条移入 30 天回收站吗？（软删除，可随时在回收站还原，受影响的日/周摘要会自动标记待刷新）`
+    );
+    if (!confirmed) return;
+    const res = await apiFetch("/api/v1/dashboard/ob/letters/cleanup", {
+      method: "POST",
+      body: { dry_run: false, include_dark: isDarkMode() },
+    });
+    cache.calendars = {};
+    cache.days = {};
+    cache.trash = null;
+    cache.queue = null;
+    await loadSettingsData(true);
+    showToast(`已将 ${Number(res?.deleted_count || 0)} 条重复 OB 信件移入 30 天回收站`);
+  } catch (e) {
+    if (e.status !== 401) showToast("清理重复 OB 信件失败：" + e.message);
+  } finally {
+    state.cleaningObLetters = false;
     if (state.tab === "settings") renderSettingsPagesSync();
   }
 };

@@ -3349,6 +3349,8 @@ def _inspect_job_visibility(
                     return False, {}
                 doc_id = str(erow["doc_id"])
                 title = str(erow["title"] or erow["slug"] or entry_id)
+    elif job_type == "backfill_embeddings":
+        title = "补齐缺失向量"
 
     return True, {"entry_id": entry_id, "doc_id": doc_id, "title": title}
 
@@ -3407,6 +3409,10 @@ def dashboard_queue_status(
             ).fetchone()["cnt"]
         )
 
+    from rosemary.reindex import count_missing_embeddings
+
+    embedding_status = count_missing_embeddings(service, include_dark=include_dark)
+
     return {
         "pending": counts["pending"],
         "running": counts["running"],
@@ -3414,6 +3420,207 @@ def dashboard_queue_status(
         "failed": counts["failed"],
         "ready_entries": ready_entries,
         "failed_jobs": failed_jobs,
+        "embedding_status": embedding_status,
+    }
+
+
+def dashboard_enqueue_embedding_backfill(
+    service: RosemaryService,
+    *,
+    include_dark: bool = False,
+) -> dict[str, Any]:
+    embed_provider = service.embed_provider
+    model_name = getattr(embed_provider, "model_name", None) if embed_provider is not None else None
+    if embed_provider is None or not isinstance(model_name, str) or not model_name.strip():
+        raise ValidationError(
+            "Embedding provider is not configured.",
+            code="embed_not_configured",
+        )
+
+    from rosemary.reindex import count_missing_embeddings
+
+    status = count_missing_embeddings(service, include_dark=include_dark)
+    enqueued = False
+    if int(status.get("missing_parts") or 0) > 0:
+        _, now_str = service._resolve_now(None)
+        with service.db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT status FROM jobs WHERE dedup_key = ?",
+                ("backfill_embeddings:all",),
+            ).fetchone()
+            if existing is None or str(existing["status"]) not in ("pending", "running"):
+                service._enqueue_job(
+                    conn,
+                    job_type="backfill_embeddings",
+                    dedup_key="backfill_embeddings:all",
+                    payload={"batch_size": 32, "max_parts_per_job": 128},
+                    priority=8,
+                    now_str=now_str,
+                )
+                enqueued = True
+
+    return {"ok": True, "enqueued": enqueued, **status}
+
+
+def dashboard_reslice_recent_entries(
+    service: RosemaryService,
+    *,
+    days: int = 35,
+    include_dark: bool = False,
+    only_rule_split: bool = True,
+) -> dict[str, Any]:
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1 or days > 365:
+        raise ValidationError(
+            "days must be an integer between 1 and 365",
+            code="invalid_days",
+        )
+
+    _, now_str = service._resolve_now(None)
+    today_str = compute_diary_date(now_str, service.config.user_tz, service.config.day_cutoff)
+    today_date = date.fromisoformat(today_str)
+    cutoff_date = (today_date - timedelta(days=days)).isoformat()
+
+    dark_clause = (
+        ""
+        if include_dark
+        else "AND e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+    )
+    if only_rule_split:
+        part_filter_clause = (
+            "EXISTS (SELECT 1 FROM parts p WHERE p.entry_id = e.id "
+            "AND p.deleted_at IS NULL AND p.source IN ('rule_split', 'raw_fallback'))"
+        )
+    else:
+        part_filter_clause = (
+            "EXISTS (SELECT 1 FROM parts p WHERE p.entry_id = e.id "
+            "AND p.deleted_at IS NULL AND p.source != 'verbatim_bypass')"
+        )
+
+    enqueued = 0
+    with service.db.write_tx() as conn:
+        matched = conn.execute(
+            f"""
+            SELECT e.id, e.version
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE d.doc_type = 'diary'
+              AND d.deleted_at IS NULL
+              AND e.deleted_at IS NULL
+              AND d.diary_date IS NOT NULL
+              AND d.diary_date >= ?
+              AND d.diary_date <= ?
+              {dark_clause}
+              AND {part_filter_clause}
+            ORDER BY d.diary_date DESC, e.seq ASC, e.id ASC
+            """,
+            (cutoff_date, today_str),
+        ).fetchall()
+
+        for row in matched:
+            eid = str(row["id"])
+            conn.execute(
+                """
+                UPDATE entries
+                SET derivation_status   = 'pending',
+                    derivation_attempts = 0,
+                    derivation_error    = NULL,
+                    updated_at          = ?
+                WHERE id = ?
+                """,
+                (now_str, eid),
+            )
+            service._enqueue_job(
+                conn,
+                job_type="derive_entry",
+                dedup_key=f"derive_entry:{eid}",
+                payload={
+                    "entry_id": eid,
+                    "expected_version": int(row["version"]),
+                    "skip_conflict_check": True,
+                },
+                priority=5,
+                now_str=now_str,
+            )
+            enqueued += 1
+
+    return {
+        "ok": True,
+        "days": days,
+        "cutoff_date": cutoff_date,
+        "matched_entries": len(matched),
+        "enqueued_jobs": enqueued,
+    }
+
+
+def dashboard_cleanup_ob_letters(
+    service: RosemaryService,
+    *,
+    dry_run: bool = True,
+    include_dark: bool = False,
+) -> dict[str, Any]:
+    dark_clause = (
+        ""
+        if include_dark
+        else "AND e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+    )
+    with service.db.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT e.id AS entry_id, e.raw_segments_json, d.diary_date, e.occurred_start
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.deleted_at IS NULL
+              AND d.deleted_at IS NULL
+              AND d.doc_type != 'boot'
+              AND (
+                  e.idempotency_key LIKE 'ob_migrate:letter\\_%' ESCAPE '\\'
+                  OR e.meta_json LIKE '%"ob_letter"%'
+                  OR e.meta_json LIKE '%"ob_source_layer": "letters"%'
+                  OR e.meta_json LIKE '%"ob_source_layer":"letters"%'
+              )
+              {dark_clause}
+            ORDER BY COALESCE(d.diary_date, substr(e.occurred_start, 1, 10)) DESC, e.seq ASC, e.id ASC
+            """
+        ).fetchall()
+
+    if dry_run:
+        samples: list[dict[str, Any]] = []
+        for r in rows[:10]:
+            segs = _filter_segments_by_scope(
+                _parse_json_list(r["raw_segments_json"]),
+                include_dark=include_dark,
+                dark_only=False,
+            )
+            first_text = str(segs[0].get("content") or "") if segs else ""
+            samples.append(
+                {
+                    "entry_id": str(r["entry_id"]),
+                    "diary_date": r["diary_date"],
+                    "preview": _compact(first_text, 120),
+                }
+            )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "count": len(rows),
+            "samples": samples,
+        }
+
+    deleted_count = 0
+    for r in rows:
+        eid = str(r["entry_id"])
+        service.mend(
+            action="soft_delete",
+            entry_id=eid,
+            include_dark=include_dark,
+            reason="dashboard_cleanup_duplicate_ob_letters",
+        )
+        deleted_count += 1
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "deleted_count": deleted_count,
     }
 
 
@@ -3581,11 +3788,13 @@ def dashboard_ob_preview(
     source_path: str | Path,
     *,
     split_mode: str = "rule",
+    include_letters: bool = False,
 ) -> dict[str, Any]:
     return dry_run_ob_migration(
         source_path,
         service.config,
         split_mode=split_mode,
+        include_letters=include_letters,
     )
 
 
@@ -3598,6 +3807,7 @@ def dashboard_ob_commit(
     force_light_ids: Iterable[str] | None = None,
     skip_superseded: bool = False,
     archive_topics: bool | None = None,
+    include_letters: bool = False,
 ) -> dict[str, Any]:
     return run_ob_migration(
         service,
@@ -3608,4 +3818,5 @@ def dashboard_ob_commit(
         force_dark_ids=force_dark_ids,
         force_light_ids=force_light_ids,
         embed_provider=service.embed_provider,
+        include_letters=include_letters,
     )

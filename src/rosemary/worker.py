@@ -21,6 +21,7 @@ from rosemary.providers import (
     pack_vector,
     rule_split_segment,
 )
+from rosemary.reindex import reindex_missing_embeddings
 from rosemary.retrieval import load_light_boot_custom_terms
 from rosemary.summaries import generate_day_summary, generate_week_summary
 from rosemary.time_utils import compute_diary_date, parse_iso
@@ -168,6 +169,8 @@ class DerivationWorker:
                 outcome = self._handle_derive_entry(payload=payload, now_str=now_str)
             elif job_type == "refresh_summary":
                 outcome = self._handle_refresh_summary(payload=payload, now_str=now_str)
+            elif job_type == "backfill_embeddings":
+                outcome = self._handle_backfill_embeddings(payload=payload, now_str=now_str)
             else:
                 raise ValueError(f"Unknown job_type: {job_type!r}")
         except Exception as exc:
@@ -244,6 +247,35 @@ class DerivationWorker:
             }
 
         if isinstance(outcome, dict) and outcome.get("stale_discarded") and outcome.get("requeued"):
+            return {
+                "job_id": job_id,
+                "job_type": job_type,
+                "priority": job["priority"],
+                "status": "requeued",
+                "attempts": attempts,
+                "max_attempts": max_attempts,
+                "outcome": outcome,
+            }
+
+        if (
+            job_type == "backfill_embeddings"
+            and isinstance(outcome, dict)
+            and int(outcome.get("remaining_missing_parts") or 0) > 0
+            and int(outcome.get("indexed_parts") or 0) > 0
+        ):
+            with self.service.db.write_tx() as conn:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'pending',
+                        attempts = 0,
+                        next_run_at = ?,
+                        last_error = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'running' AND payload_json = ?
+                    """,
+                    (now_str, now_str, job_id, payload_json),
+                )
             return {
                 "job_id": job_id,
                 "job_type": job_type,
@@ -758,6 +790,30 @@ class DerivationWorker:
         if conflict_error is not None:
             result["conflict_error"] = conflict_error
         return result
+
+    def _handle_backfill_embeddings(
+        self,
+        *,
+        payload: dict[str, Any],
+        now_str: str,
+    ) -> dict[str, Any]:
+        _ = now_str
+        model_name = (
+            getattr(self.embed_provider, "model_name", None)
+            if self.embed_provider is not None
+            else None
+        )
+        if self.embed_provider is None or not isinstance(model_name, str) or not model_name.strip():
+            return {"skipped": True, "reason": "no_embed_provider"}
+
+        batch_size = int(payload.get("batch_size") or 32)
+        max_parts = int(payload.get("max_parts_per_job") or 128)
+        return reindex_missing_embeddings(
+            self.service,
+            self.embed_provider,
+            batch_size=batch_size,
+            max_parts=max_parts,
+        )
 
     def _handle_refresh_summary(
         self,

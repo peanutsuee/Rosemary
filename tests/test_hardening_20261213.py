@@ -1543,9 +1543,24 @@ def test_migrate_ob_plain_tar_and_dir_native_support(tmp_path: Path) -> None:
                 tf.add(fp, arcname=fp.relative_to(bundle_dir).as_posix())
 
     cfg = RosemaryConfig(db_path=tmp_path / "obplain.db")
-    rep_tar = dry_run_ob_migration(tar_path, cfg, split_mode="rule", now="2026-12-13T12:00:00+08:00")
-    rep_dir = dry_run_ob_migration(bundle_dir, cfg, split_mode="rule", now="2026-12-13T12:00:00+08:00")
+    # Default skips duplicate `letters` from bucket_history.sqlite3 while still loading `notes`.
+    rep_default = dry_run_ob_migration(tar_path, cfg, split_mode="rule", now="2026-12-13T12:00:00+08:00")
+    assert rep_default["include_letters"] is False
+    assert rep_default["total_buckets"] == 6
+    assert rep_default["routing_counts"]["boot"] == 2
+    assert rep_default["routing_counts"]["topic"] == 1
+    assert rep_default["routing_counts"]["diary"] == 3  # f1 + a1 + note_1 (letter_1 skipped)
+    assert rep_default["sensitivity_counts"]["dark"] == 1  # p2 only
+    assert rep_default["sensitivity_counts"]["light"] == 5
+
+    rep_tar = dry_run_ob_migration(
+        tar_path, cfg, split_mode="rule", include_letters=True, now="2026-12-13T12:00:00+08:00"
+    )
+    rep_dir = dry_run_ob_migration(
+        bundle_dir, cfg, split_mode="rule", include_letters=True, now="2026-12-13T12:00:00+08:00"
+    )
     for rep in (rep_tar, rep_dir):
+        assert rep["include_letters"] is True
         assert rep["total_buckets"] == 7
         assert rep["routing_counts"]["boot"] == 2
         assert rep["routing_counts"]["topic"] == 1
@@ -1561,9 +1576,11 @@ def test_migrate_ob_plain_tar_and_dir_native_support(tmp_path: Path) -> None:
         svc,
         tar_path,
         split_mode="rule",
+        include_letters=True,
         exclude_ids=["p2"],
         now="2026-12-13T12:00:00+08:00",
     )
+    assert run_res["include_letters"] is True
     assert run_res["imported"] == 6
     assert run_res["skipped"] == 1
     assert run_res["archive_topics"] is True

@@ -220,6 +220,7 @@ def _cmd_migrate_ob(args: argparse.Namespace) -> int:
             split_mode=args.split_mode,
             skip_superseded=bool(args.skip_superseded),
             archive_topics=archive_topics,
+            include_letters=bool(args.include_letters),
             exclude_ids=exclude_ids,
             now=args.now,
         )
@@ -234,6 +235,7 @@ def _cmd_migrate_ob(args: argparse.Namespace) -> int:
         split_mode=args.split_mode,
         skip_superseded=bool(args.skip_superseded),
         archive_topics=archive_topics,
+        include_letters=bool(args.include_letters),
         exclude_ids=exclude_ids,
         embed_provider=embed_provider,
         embed_batch_size=args.embed_batch_size,
@@ -395,6 +397,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-topics-active",
         action="store_true",
         help="Keep migrated topic docs active in wake() even for .obplain.tar/dir backups.",
+    )
+    p_mig.add_argument(
+        "--include-letters",
+        action="store_true",
+        default=False,
+        help="Also import `letters` from OB `bucket_history.sqlite3` (skipped by default because they duplicate `feel/` session summaries).",
     )
     p_mig.add_argument(
         "--exclude-id",

@@ -28,6 +28,7 @@ OB_SHORT_THRESHOLD = 800
 OB_SUMMARY_WINDOW_DAYS = 35
 OB_MIGRATION_JOB_PRIORITY = 10
 OB_RULE_SPLIT_CHUNK_CHARS = 700
+OB_NUMBERED_EVENT_SPLIT_MIN_CHARS = 260
 OB_UNDATED_FALLBACK_DATE = "1970-01-01"
 
 _VALID_SPLIT_MODES = frozenset({"rule", "llm"})
@@ -35,6 +36,11 @@ _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNIX_LONG_DIGIT_RE = re.compile(r"^\d{9,}(?:\.\d+)?$")
 _UNIX_NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _HEADING_LINE_RE = re.compile(r"^#{1,6}\s+\S")
+_H1_LINE_RE = re.compile(r"^#\s+(.+)$")
+_NUMBERED_EVENT_RE = re.compile(
+    r"(?:^|(?<=[。！？!?；;：\n:）)》」”\"』】\]])|(?<=[A-Za-z\u4e00-\u9fff]\.))\s*(\d{1,2})\.\s+(?=[*_`~【\[（(《「“\"']*[\u4e00-\u9fffA-Za-z])",
+    re.MULTILINE,
+)
 _SLUG_CLEAN_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
 
 _PINNED_KINDS = frozenset({"pinned", "boot", "core", "profile", "rules", "code_rules", "intimate"})
@@ -325,8 +331,8 @@ def _resolve_ob_plain_topic_category(domains: list[str], subdir: str) -> str:
     return "personal"
 
 
-def _load_ob_plain_dir(root: Path) -> list[dict[str, Any]]:
-    """Load buckets + letters + notes from an extracted `ob-backup-plain-v1` directory."""
+def _load_ob_plain_dir(root: Path, *, include_letters: bool = False) -> list[dict[str, Any]]:
+    """Load buckets + notes (and optionally letters) from an extracted `ob-backup-plain-v1` directory."""
     data_dir = _detect_ob_plain_data_dir(root)
     if data_dir is None:
         raise ValidationError(
@@ -421,7 +427,7 @@ def _load_ob_plain_dir(root: Path) -> list[dict[str, Any]]:
                 str(r["name"]).lower()
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
             }
-            if "letters" in table_names:
+            if include_letters and "letters" in table_names:
                 for row in conn.execute(
                     "SELECT id, content, created_at, session_id, sealed FROM letters ORDER BY id ASC"
                 ).fetchall():
@@ -489,7 +495,7 @@ def _is_relevant_ob_tar_member(member_name: str) -> bool:
     return False
 
 
-def _load_ob_plain_tar(tar_path: Path) -> list[dict[str, Any]]:
+def _load_ob_plain_tar(tar_path: Path, *, include_letters: bool = False) -> list[dict[str, Any]]:
     """Safely extract only markdown buckets & bucket_history.sqlite3 from an OB `.obplain.tar` archive."""
     with tempfile.TemporaryDirectory(prefix="rosemary_obplain_") as tmpdir:
         tmp_root = Path(tmpdir).resolve()
@@ -523,17 +529,17 @@ def _load_ob_plain_tar(tar_path: Path) -> list[dict[str, Any]]:
                         if not chunk:
                             break
                         out_fh.write(chunk)
-        return _load_ob_plain_dir(tmp_root)
+        return _load_ob_plain_dir(tmp_root, include_letters=include_letters)
 
 
-def load_ob_buckets(source_path: str | Path) -> list[dict[str, Any]]:
+def load_ob_buckets(source_path: str | Path, *, include_letters: bool = False) -> list[dict[str, Any]]:
     """Load OB buckets from JSON/JSONL, SQLite (`memories`/`buckets`), or `ob-backup-plain-v1` tar/dir."""
     path = Path(source_path)
     if not path.exists():
         raise ValidationError(f"OB migration source path not found: {path}", code="source_not_found")
 
     if path.is_dir():
-        return _load_ob_plain_dir(path)
+        return _load_ob_plain_dir(path, include_letters=include_letters)
 
     if not path.is_file():
         raise ValidationError(f"OB migration source file not found: {path}", code="source_not_found")
@@ -542,7 +548,7 @@ def load_ob_buckets(source_path: str | Path) -> list[dict[str, Any]]:
         path.name.lower().endswith((".obplain.tar", ".tar", ".tar.gz", ".tgz"))
         or tarfile.is_tarfile(path)
     ):
-        return _load_ob_plain_tar(path)
+        return _load_ob_plain_tar(path, include_letters=include_letters)
 
     if _is_sqlite_file(path):
         conn = sqlite3.connect(str(path))
@@ -646,26 +652,71 @@ def load_ob_buckets(source_path: str | Path) -> list[dict[str, Any]]:
     )
 
 
-def split_ob_content_by_rules(
-    content: str,
-    *,
-    context_prefix: str = "",
-    max_chars: int = OB_RULE_SPLIT_CHUNK_CHARS,
-) -> list[str]:
-    """Zero-LLM splitter for OB buckets using Markdown headings, blank-line paragraphs, and sentences."""
-    stripped = content.strip()
-    if not stripped:
-        return []
+def _find_numbered_event_starts(text: str) -> list[int]:
+    """Return character offsets of sequential numbered event items (1., 2., 3., ...)."""
+    starts: list[int] = []
+    expected = 1
+    for m in _NUMBERED_EVENT_RE.finditer(text):
+        num = int(m.group(1))
+        if num == expected:
+            starts.append(m.start(1))
+            expected += 1
+    return starts
 
-    prefix = f"{context_prefix.strip()} " if context_prefix.strip() else ""
-    if len(stripped) <= OB_SHORT_THRESHOLD:
-        return [f"{prefix}{stripped}".strip()]
 
-    # First group by Markdown headings so each section retains its heading context.
+def _is_pure_heading_line(line: str) -> bool:
+    """Return True if a line is a standalone Markdown heading with no inline prose/event body."""
+    s = line.strip()
+    if not _HEADING_LINE_RE.match(s):
+        return False
+    if len(s) > 120:
+        return False
+    if any(ch in s for ch in ("。", "！", "？")):
+        return False
+    if len(_find_numbered_event_starts(s)) >= 2:
+        return False
+    return True
+
+
+def _has_body_lines(lines: Iterable[str]) -> bool:
+    """Return True if at least one non-blank line contains body text (not a pure Markdown heading)."""
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if not _is_pure_heading_line(s):
+            return True
+    return False
+
+
+def _strip_redundant_leading_h1(text: str, context_prefix: str) -> str:
+    """Drop a standalone leading `# <heading>` when it duplicates `context_prefix` and body text follows."""
+    if not context_prefix.strip():
+        return text
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return text
+    first = lines[0].strip()
+    m = _H1_LINE_RE.match(first)
+    if not m or not _is_pure_heading_line(first):
+        return text
+    h1_title = m.group(1).strip()
+    if not h1_title:
+        return text
+    rest = "\n".join(lines[1:]).strip()
+    if not rest or not _has_body_lines(rest.splitlines()):
+        return text
+    if h1_title.casefold() in context_prefix.casefold():
+        return rest
+    return text
+
+
+def _group_markdown_sections(text: str) -> list[str]:
+    """Group lines by Markdown headings without ever emitting a heading-only section."""
     sections: list[str] = []
     buf: list[str] = []
-    for line in stripped.splitlines():
-        if _HEADING_LINE_RE.match(line.strip()) and buf:
+    for line in text.splitlines():
+        if _HEADING_LINE_RE.match(line.strip()) and buf and _has_body_lines(buf):
             joined = "\n".join(buf).strip()
             if joined:
                 sections.append(joined)
@@ -674,18 +725,122 @@ def split_ob_content_by_rules(
             buf.append(line)
     if buf:
         joined = "\n".join(buf).strip()
-        if joined:
+        if joined and (_has_body_lines(buf) or not sections):
             sections.append(joined)
+    return sections
+
+
+def _split_numbered_events(section: str) -> list[str] | None:
+    """Split a section >260 chars with >=2 sequential numbered items (1., 2., ...) into clean event chunks."""
+    if len(section) <= OB_NUMBERED_EVENT_SPLIT_MIN_CHARS:
+        return None
+    starts = _find_numbered_event_starts(section)
+    if len(starts) < 2:
+        return None
+
+    first_start = starts[0]
+    raw_intro = section[:first_start]
+    intro = raw_intro.strip()
+
+    items: list[str] = []
+    for idx, pos in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else len(section)
+        piece = section[pos:end].strip()
+        if piece:
+            items.append(piece)
+
+    if len(items) < 2:
+        return None
+
+    if intro:
+        if len(intro) <= 220 or not _has_body_lines(intro.splitlines()):
+            trailing_ws = raw_intro[len(raw_intro.rstrip()) :]
+            sep = "\n" if "\n" in trailing_ws else (" " if trailing_ws else "")
+            items[0] = f"{intro}{sep}{items[0]}"
+        else:
+            items.insert(0, intro)
+
+    return items
+
+
+def _merge_orphan_heading_chunks(chunks: list[str]) -> list[str]:
+    """Attach any heading-only chunk to the following body chunk so no orphan heading part is emitted."""
+    merged: list[str] = []
+    pending_headings: list[str] = []
+    for chunk in chunks:
+        cleaned = chunk.strip()
+        if not cleaned:
+            continue
+        if not _has_body_lines(cleaned.splitlines()):
+            pending_headings.append(cleaned)
+            continue
+        if pending_headings:
+            merged.append("\n".join([*pending_headings, cleaned]))
+            pending_headings.clear()
+        else:
+            merged.append(cleaned)
+    if pending_headings and not merged:
+        merged.append("\n".join(pending_headings))
+    return merged
+
+
+def split_ob_content_by_rules(
+    content: str,
+    *,
+    context_prefix: str = "",
+    max_chars: int = OB_RULE_SPLIT_CHUNK_CHARS,
+) -> list[str]:
+    """Zero-LLM splitter for OB buckets using Markdown headings, numbered event lists, paragraphs, and sentences."""
+    stripped = content.strip()
+    if not stripped:
+        return []
+
+    prefix = f"{context_prefix.strip()} " if context_prefix.strip() else ""
+    cleaned = _strip_redundant_leading_h1(stripped, context_prefix)
+
+    # Short buckets stay 1 part unless they contain a multi-event numbered list (>260 chars).
+    if len(cleaned) <= OB_SHORT_THRESHOLD:
+        if len(cleaned) > OB_NUMBERED_EVENT_SPLIT_MIN_CHARS:
+            sections = _group_markdown_sections(cleaned)
+            event_pieces: list[str] = []
+            did_split_events = False
+            for sec in sections:
+                numbered = _split_numbered_events(sec)
+                if numbered is not None:
+                    did_split_events = True
+                    for item in numbered:
+                        if len(item) <= max_chars:
+                            event_pieces.append(item)
+                        else:
+                            event_pieces.extend(rule_split_segment(item, max_chars=max_chars) or [item])
+                else:
+                    event_pieces.append(sec)
+            if did_split_events:
+                merged = _merge_orphan_heading_chunks(event_pieces)
+                return [f"{prefix}{piece}".strip() for piece in merged if piece.strip()]
+        return [f"{prefix}{cleaned}".strip()]
+
+    # First group by Markdown headings so each section retains its heading context without orphan headings.
+    sections = _group_markdown_sections(cleaned)
 
     pieces: list[str] = []
     for sec in sections:
+        numbered = _split_numbered_events(sec)
+        if numbered is not None:
+            for item in numbered:
+                if len(item) <= max_chars:
+                    pieces.append(item)
+                else:
+                    pieces.extend(rule_split_segment(item, max_chars=max_chars) or [item])
+            continue
         if len(sec) <= max_chars:
             pieces.append(sec)
         else:
             sub_chunks = rule_split_segment(sec, max_chars=max_chars)
             pieces.extend(sub_chunks or [sec])
 
-    return [f"{prefix}{piece}".strip() for piece in pieces if piece.strip()]
+    merged = _merge_orphan_heading_chunks(pieces)
+    return [f"{prefix}{piece}".strip() for piece in merged if piece.strip()]
 
 
 @dataclass
@@ -1089,7 +1244,10 @@ def _plan_buckets(
         )
         if char_count <= OB_SHORT_THRESHOLD:
             derivation_strategy = "rule_direct"
-            estimated_parts = 1
+            estimated_parts = max(
+                1,
+                len(split_ob_content_by_rules(content, context_prefix=context_prefix)),
+            )
         elif split_mode == "rule":
             derivation_strategy = "rule_split"
             estimated_parts = max(
@@ -1261,6 +1419,7 @@ def dry_run_ob_migration(
     split_mode: str = "rule",
     skip_superseded: bool = False,
     archive_topics: bool | None = None,
+    include_letters: bool = False,
     exclude_ids: Iterable[str] | None = None,
     force_dark_ids: Iterable[str] | None = None,
     force_light_ids: Iterable[str] | None = None,
@@ -1268,7 +1427,7 @@ def dry_run_ob_migration(
 ) -> dict[str, Any]:
     """Generate a structured Dry-Run report for OB migration without touching any database."""
     effective_archive_topics = _is_ob_plain_source(source_path) if archive_topics is None else bool(archive_topics)
-    raw_buckets = load_ob_buckets(source_path)
+    raw_buckets = load_ob_buckets(source_path, include_letters=include_letters)
     now_str = _resolve_as_of(config, now)
     scanner = SensitivityScanner(wordlist_path=config.sensitive_wordlist_path)
 
@@ -1475,6 +1634,7 @@ def dry_run_ob_migration(
         "split_mode": split_mode,
         "skip_superseded": skip_superseded,
         "archive_topics": effective_archive_topics,
+        "include_letters": bool(include_letters),
         "as_of": now_str,
         "current_business_date": today_str,
         "summary_cutoff_date": summary_cutoff_str,
@@ -1970,6 +2130,7 @@ def run_ob_migration(
     split_mode: str = "rule",
     skip_superseded: bool = False,
     archive_topics: bool | None = None,
+    include_letters: bool = False,
     exclude_ids: Iterable[str] | None = None,
     force_dark_ids: Iterable[str] | None = None,
     force_light_ids: Iterable[str] | None = None,
@@ -1996,7 +2157,7 @@ def run_ob_migration(
         raise ValidationError("embed_batch_size must be an integer >= 1", code="invalid_batch_size")
 
     effective_archive_topics = _is_ob_plain_source(source_path) if archive_topics is None else bool(archive_topics)
-    raw_buckets = load_ob_buckets(source_path)
+    raw_buckets = load_ob_buckets(source_path, include_letters=include_letters)
     _, now_str = service._resolve_now(now)
     plans, today_str, summary_cutoff_str = _plan_buckets(
         raw_buckets,
@@ -2170,6 +2331,7 @@ def run_ob_migration(
         "skip_superseded": skip_superseded,
         "archive_topics": effective_archive_topics,
         "archived_topics": len(archived_topic_doc_ids),
+        "include_letters": bool(include_letters),
         "as_of": now_str,
         "current_business_date": today_str,
         "summary_cutoff_date": summary_cutoff_str,

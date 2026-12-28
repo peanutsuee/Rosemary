@@ -91,7 +91,7 @@ _APP_LOGGER = logging.getLogger("rosemary.http")
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STATIC_ASSETS_DIR = _STATIC_DIR / "assets"
 _OB_PREVIEW_MAX_BYTES = 100 * 1024 * 1024  # 100 MB
-_OB_PREVIEW_TTL_SECONDS = 1800.0  # 30 minutes
+_OB_PREVIEW_TTL_SECONDS = 7200.0  # 2 hours
 _OB_ALLOWED_EXTENSIONS = frozenset(
     {".tar", ".tgz", ".gz", ".json", ".jsonl", ".db", ".sqlite", ".sqlite3"}
 )
@@ -325,6 +325,21 @@ class DashboardRebuildSummariesRequest(BaseModel):
     include_dark: bool = False
 
 
+class DashboardEmbeddingBackfillRequest(BaseModel):
+    include_dark: bool = False
+
+
+class DashboardResliceRecentRequest(BaseModel):
+    days: int = Field(default=35, ge=1, le=365)
+    include_dark: bool = False
+    only_rule_split: bool = True
+
+
+class DashboardObLettersCleanupRequest(BaseModel):
+    dry_run: bool = True
+    include_dark: bool = False
+
+
 class DashboardExportMarkdownRequest(BaseModel):
     include_dark: bool = False
     include_archived: bool = True
@@ -337,6 +352,7 @@ class DashboardObCommitRequest(BaseModel):
     split_mode: Literal["rule", "llm"] = "rule"
     skip_superseded: bool = False
     archive_topics: bool | None = None
+    include_letters: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1666,6 +1682,42 @@ def create_app(
             include_dark=payload.include_dark,
         )
 
+    @app.post(
+        "/api/v1/dashboard/embeddings/backfill",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_embedding_backfill(
+        payload: DashboardEmbeddingBackfillRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_enqueue_embedding_backfill(
+            include_dark=payload.include_dark,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/entries/reslice-recent",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_reslice_recent(
+        payload: DashboardResliceRecentRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_reslice_recent_entries(
+            days=payload.days,
+            include_dark=payload.include_dark,
+            only_rule_split=payload.only_rule_split,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/ob/letters/cleanup",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_cleanup_ob_letters(
+        payload: DashboardObLettersCleanupRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_cleanup_ob_letters(
+            dry_run=payload.dry_run,
+            include_dark=payload.include_dark,
+        )
+
     @app.post("/api/v1/dashboard/export/markdown", dependencies=[Depends(require_main_auth)])
     def api_dashboard_export_markdown(payload: DashboardExportMarkdownRequest) -> Response:
         zip_bytes = service.dashboard_export_markdown_zip(
@@ -1687,6 +1739,7 @@ def create_app(
         request: Request,
         filename: str | None = None,
         split_mode: Literal["rule", "llm"] = "rule",
+        include_letters: bool = False,
     ) -> dict[str, Any]:
         _prune_ob_previews()
         raw_name = filename or request.headers.get("x-filename") or "upload.json"
@@ -1710,7 +1763,11 @@ def create_app(
         saved_path = tmpdir / cleaned_name
         try:
             saved_path.write_bytes(body)
-            report = service.dashboard_ob_preview(saved_path, split_mode=split_mode)
+            report = service.dashboard_ob_preview(
+                saved_path,
+                split_mode=split_mode,
+                include_letters=include_letters,
+            )
         except Exception:
             shutil.rmtree(tmpdir, ignore_errors=True)
             raise
@@ -1733,25 +1790,37 @@ def create_app(
     def api_dashboard_ob_commit(payload: DashboardObCommitRequest) -> dict[str, Any]:
         _prune_ob_previews()
         with ob_previews_lock:
-            rec = ob_previews.pop(payload.preview_id, None)
-        if rec is None:
-            raise NotFoundError(
-                f"OB preview not found or expired: {payload.preview_id}",
-                code="preview_not_found",
-            )
-        tmpdir = rec["tmpdir"]
-        saved_path = rec["path"]
+            rec = ob_previews.get(payload.preview_id)
+            if rec is None:
+                raise NotFoundError(
+                    f"OB preview not found or expired: {payload.preview_id}",
+                    code="preview_not_found",
+                )
+            rec["created_at"] = time.monotonic()
+            saved_path = rec["path"]
+
         try:
-            return service.dashboard_ob_commit(
+            result = service.dashboard_ob_commit(
                 saved_path,
                 split_mode=payload.split_mode,
                 force_dark_ids=payload.force_dark_ids,
                 force_light_ids=payload.force_light_ids,
                 skip_superseded=payload.skip_superseded,
                 archive_topics=payload.archive_topics,
+                include_letters=payload.include_letters,
             )
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        except Exception:
+            with ob_previews_lock:
+                existing_rec = ob_previews.get(payload.preview_id)
+                if existing_rec is not None:
+                    existing_rec["created_at"] = time.monotonic()
+            raise
+
+        with ob_previews_lock:
+            popped = ob_previews.pop(payload.preview_id, None)
+        if popped is not None and popped.get("tmpdir"):
+            shutil.rmtree(popped["tmpdir"], ignore_errors=True)
+        return result
 
     # ------------------------------------------------------------------
     # Default-off hot backup endpoint: GET /api/backup/v1/snapshot

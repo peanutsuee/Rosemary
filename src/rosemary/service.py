@@ -9028,6 +9028,42 @@ class RosemaryService:
     ) -> dict[str, Any]:
         return _dash.dashboard_queue_status(self, include_dark=include_dark)
 
+    def dashboard_enqueue_embedding_backfill(
+        self,
+        *,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_enqueue_embedding_backfill(
+            self,
+            include_dark=include_dark,
+        )
+
+    def dashboard_reslice_recent_entries(
+        self,
+        *,
+        days: int = 35,
+        include_dark: bool = False,
+        only_rule_split: bool = True,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_reslice_recent_entries(
+            self,
+            days=days,
+            include_dark=include_dark,
+            only_rule_split=only_rule_split,
+        )
+
+    def dashboard_cleanup_ob_letters(
+        self,
+        *,
+        dry_run: bool = True,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_cleanup_ob_letters(
+            self,
+            dry_run=dry_run,
+            include_dark=include_dark,
+        )
+
     def dashboard_retry_queue(
         self,
         *,
@@ -9071,8 +9107,14 @@ class RosemaryService:
         source_path: str | Path,
         *,
         split_mode: str = "rule",
+        include_letters: bool = False,
     ) -> dict[str, Any]:
-        return _dash.dashboard_ob_preview(self, source_path, split_mode=split_mode)
+        return _dash.dashboard_ob_preview(
+            self,
+            source_path,
+            split_mode=split_mode,
+            include_letters=include_letters,
+        )
 
     def dashboard_ob_commit(
         self,
@@ -9083,6 +9125,7 @@ class RosemaryService:
         force_light_ids: Iterable[str] | None = None,
         skip_superseded: bool = False,
         archive_topics: bool | None = None,
+        include_letters: bool = False,
     ) -> dict[str, Any]:
         return _dash.dashboard_ob_commit(
             self,
@@ -9092,4 +9135,5 @@ class RosemaryService:
             force_light_ids=force_light_ids,
             skip_superseded=skip_superseded,
             archive_topics=archive_topics,
+            include_letters=include_letters,
         )

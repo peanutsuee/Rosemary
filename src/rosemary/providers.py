@@ -637,6 +637,55 @@ def _extract_json_payload(raw_text: str) -> Any:
 
 _NO_THINKING_PARAM_ENDPOINTS: set[tuple[str, str]] = set()
 _NO_THINKING_LOCK = threading.Lock()
+_SECRET_SNIPPET_RE = re.compile(
+    r"(?i)(Bearer\s+[A-Za-z0-9._\-+/=]+|sk-[A-Za-z0-9._\-]{8,}|(?:api[_-]?key|token|secret)\s*[:=]\s*['\"]?[^\s'\",;}{]+)"
+)
+
+
+def _format_http_error_snippet(
+    resp: httpx.Response,
+    *,
+    api_key: str = "",
+    max_chars: int = 300,
+) -> str:
+    """Return a concise, single-line, secret-redacted snippet of an HTTP error body (no headers)."""
+    try:
+        raw_text = resp.text
+    except Exception:
+        return ""
+    if not raw_text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", raw_text).strip()
+    if not cleaned:
+        return ""
+    cleaned = _SECRET_SNIPPET_RE.sub("[REDACTED]", cleaned)
+    if api_key and len(api_key) >= 6:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _raise_for_status_with_detail(
+    resp: httpx.Response,
+    *,
+    api_key: str = "",
+    max_chars: int = 300,
+) -> None:
+    """Raise `httpx.HTTPStatusError` on 4xx/5xx with a redacted response body snippet appended."""
+    if not resp.is_error:
+        return
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        snippet = _format_http_error_snippet(resp, api_key=api_key, max_chars=max_chars)
+        if not snippet:
+            raise
+        raise httpx.HTTPStatusError(
+            f"{exc} | body: {snippet}",
+            request=exc.request,
+            response=exc.response,
+        ) from exc
 
 
 def clear_thinking_param_cache() -> None:
@@ -731,7 +780,7 @@ class OpenAICompatibleLLMProvider:
             fallback_payload.pop("enable_thinking", None)
             resp = self._post_chat(fallback_payload, timeout=eff_timeout)
 
-        resp.raise_for_status()
+        _raise_for_status_with_detail(resp, api_key=self.api_key)
         body = resp.json()
         choices = body.get("choices") or []
         if not choices:
@@ -1122,7 +1171,7 @@ class OpenAICompatibleEmbeddingProvider:
                 json={"model": self.model_name, "input": batch},
                 timeout=self.timeout,
             )
-            resp.raise_for_status()
+            _raise_for_status_with_detail(resp, api_key=self.api_key)
             body = resp.json()
             data = body.get("data")
             if not isinstance(data, list) or len(data) != len(batch):
