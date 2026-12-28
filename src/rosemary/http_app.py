@@ -265,6 +265,23 @@ class DashboardLinkRequest(BaseModel):
     include_dark: bool = False
 
 
+class DashboardTrashTransferRequest(BaseModel):
+    item_type: Literal["entry", "doc"]
+    item_id: str
+    destination: Literal["postcard", "topic"]
+    channel: str = "talk"
+    archived: bool = True
+    topic_doc_id: str | None = None
+    include_dark: bool = False
+
+
+class DashboardTrashObLettersToPostcardsRequest(BaseModel):
+    dry_run: bool = True
+    channel: str = "talk"
+    archived: bool = True
+    include_dark: bool = False
+
+
 class DashboardPatchPartRequest(BaseModel):
     cues: list[str] | None = None
     keep_longer: bool | None = None
@@ -1700,6 +1717,37 @@ def create_app(
             item_id=item_id,
             include_dark=include_dark,
             dark_only=dark_only,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/trash/ob-letters/to-postcards",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_trash_ob_letters_to_postcards(
+        payload: DashboardTrashObLettersToPostcardsRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_migrate_trash_ob_letters_to_postcards(
+            dry_run=payload.dry_run,
+            channel=payload.channel,
+            archived=payload.archived,
+            include_dark=payload.include_dark,
+        )
+
+    @app.post(
+        "/api/v1/dashboard/trash/transfer",
+        dependencies=[Depends(require_main_auth)],
+    )
+    def api_dashboard_transfer_trash_item(
+        payload: DashboardTrashTransferRequest,
+    ) -> dict[str, Any]:
+        return service.dashboard_transfer_trash_item(
+            item_type=payload.item_type,
+            item_id=payload.item_id,
+            destination=payload.destination,
+            channel=payload.channel,
+            archived=payload.archived,
+            topic_doc_id=payload.topic_doc_id,
+            include_dark=payload.include_dark,
         )
 
     @app.delete(

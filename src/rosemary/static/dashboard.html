@@ -2978,6 +2978,13 @@ const state = {
   backfillingEmbeddings: false,
   reslicingRecent: false,
   cleaningObLetters: false,
+  migratingTrashLetters: false,
+  trashDrawerDetail: null,
+  trashRestoreOpen: false,
+  trashRestoreMode: "original",   // "original" | "postcard" | "topic"
+  trashRestoreChannel: "talk",
+  trashRestoreArchive: true,
+  trashRestoreTopicId: "",
   expandedTrashIds: new Set(),
   anchorShowClosed: false,
   anchorExpandedLogs: new Set(),
@@ -7776,6 +7783,14 @@ function renderSettingsPagesSync() {
     `;
   }
 
+  const obLetterCount = visTrash.filter(t => t.origin_kind === "ob_letter").length;
+  const formatTrashOriginBadge = t => {
+    if (t.origin_kind === "ob_letter") return `<span class="badge rose">✉️ OB旧信</span>`;
+    if (t.origin_kind === "bucket") return `<span class="badge">🗂 主题桶</span>`;
+    if (t.origin_kind === "diary") return `<span class="badge">📅 日记</span>`;
+    return "";
+  };
+
   const rightHtml = `
     <div class="page-heading" style="margin-bottom:12px;"><span>导入导出与回收站</span></div>
 
@@ -7796,11 +7811,20 @@ function renderSettingsPagesSync() {
 
     <div class="setting-card">
       <div class="setting-title"><span>30 天回收站</span><span class="badge">${visTrash.length} 条</span></div>
+      ${obLetterCount > 0 ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;margin-bottom:8px;border-radius:10px;background:var(--accent-soft);border:1px dashed var(--paper-border);font-size:12px;">
+          <span style="color:var(--ink-soft);">检测到 <b>${obLetterCount}</b> 条 <b>✉️ OB旧信</b>（不会动你删的主题桶或普通日记）</span>
+          <button class="act-btn primary" style="height:26px;font-size:11.5px;" type="button" ${state.migratingTrashLetters ? "disabled" : ""} onclick="batchMigrateTrashObLetters()">${state.migratingTrashLetters ? "迁移中…" : "批量转入「留话」历史"}</button>
+        </div>
+      ` : ""}
       ${cache.trash === null ? `<div class="loading-hint" style="padding:10px 0;">正在读取回收站…</div>` : (
         visTrash.length ? visTrash.map(t => `
           <div class="trash-item">
             <div style="cursor:pointer;flex:1;min-width:130px;" onclick="openTrashItemDrawer(${jsArg(t.item_type)}, ${jsArg(t.id)})">
-              <div style="font-weight:500;">${t.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(t.title || t.slug || t.id)}</div>
+              <div style="font-weight:500;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                <span>${t.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(t.title || t.slug || t.id)}</span>
+                ${formatTrashOriginBadge(t)}
+              </div>
               <div style="font-size:11.5px;color:var(--ink-muted);">${t.days_left != null ? `${Number(t.days_left)} 天后自动彻底清理` : "待自动清理"} · ${escapeHtml(formatShortTime(t.deleted_at))}</div>
             </div>
             <div style="display:flex;gap:5px;flex-shrink:0;">
@@ -8139,36 +8163,248 @@ window.commitObImport = async () => {
   }
 };
 
+function renderTrashDrawerSync() {
+  const detail = state.trashDrawerDetail;
+  if (!detail) return;
+  const itemType = detail.item_type;
+  const itemId = detail.id;
+  const title = detail.title || detail.slug || detail.id;
+  const isDarkItem = detail.sensitivity === "dark";
+  const daysLeft = detail.days_left;
+  const originLbl = detail.origin_kind === "ob_letter"
+    ? "✉️ OB旧信"
+    : (detail.origin_kind === "bucket" ? "🗂 主题桶" : (itemType === "doc" ? "整篇文档" : "📅 日记条"));
+
+  document.getElementById("drawerHeader").innerHTML = `
+    <div class="drawer-title-group" style="flex-wrap:wrap;">
+      <span class="drawer-date">${isDarkItem ? "🌙 " : ""}${escapeHtml(title)}</span>
+      <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(itemId)})" title="复制 ID：${escapeAttr(itemId)}">#</button>
+      <span class="badge ${detail.origin_kind === 'ob_letter' ? 'rose' : ''}">${originLbl}${daysLeft != null ? ` · ${Number(daysLeft)} 天后清理` : ""}</span>
+    </div>
+    <div class="drawer-actions">
+      <button class="act-btn primary" type="button" onclick="toggleTrashRestorePanel()">${state.trashRestoreOpen ? "收起选项 ▴" : "还原到… ▾"}</button>
+      <button class="act-btn danger" type="button" onclick="purgeTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, ${jsArg(title)}, true)">彻底删除</button>
+      <button class="act-btn" type="button" onclick="closeDrawer()">退出 ✕</button>
+    </div>
+  `;
+
+  const buckets = Array.isArray(cache.activeBuckets) ? cache.activeBuckets : [];
+  if (state.trashRestoreMode === "topic" && !state.trashRestoreTopicId && buckets.length) {
+    state.trashRestoreTopicId = buckets[0].doc_id;
+  }
+
+  let restorePanelHtml = "";
+  if (state.trashRestoreOpen) {
+    const mode = state.trashRestoreMode || "original";
+    const originDesc = itemType === "doc" ? "原主题桶" : (detail.doc_type === "topic" ? "原主题桶" : "原日期 Daily");
+    let subHtml = "";
+    if (mode === "original") {
+      subHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <span style="font-size:12px;color:var(--ink-soft);">直接原路恢复回 <b>${originDesc}</b>（保留原 ID 与位置）。</span>
+          <button class="act-btn primary" type="button" onclick="restoreTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, true)">确认回原处</button>
+        </div>
+      `;
+    } else if (mode === "postcard") {
+      subHtml = `
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+          <div class="sticky-pill-row">
+            <span class="sticky-pill-lbl">频道</span>
+            <button class="sticky-chip-btn ${state.trashRestoreChannel === 'talk' ? 'active' : ''}" type="button" onclick="state.trashRestoreChannel='talk';renderTrashDrawerSync();">✉️ talk</button>
+            <button class="sticky-chip-btn ${state.trashRestoreChannel === 'code' ? 'active' : ''}" type="button" onclick="state.trashRestoreChannel='code';renderTrashDrawerSync();">💻 code</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label style="font-size:12px;color:var(--ink-soft);display:inline-flex;align-items:center;gap:5px;">
+              <input type="checkbox" ${state.trashRestoreArchive ? "checked" : ""} onchange="state.trashRestoreArchive=this.checked" />
+              归档入历史（保留原写信时间，不占下次开机）
+            </label>
+            <button class="act-btn primary" type="button" onclick="submitTrashTransfer('postcard')">确认转去留话</button>
+          </div>
+        </div>
+      `;
+    } else if (mode === "topic") {
+      subHtml = `
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+          ${buckets.length ? `
+            <div class="sticky-pill-row">
+              <span class="sticky-pill-lbl">目标</span>
+              ${buckets.map(b => `
+                <button class="sticky-chip-btn ${state.trashRestoreTopicId === b.doc_id ? 'active' : ''}" type="button" onclick="state.trashRestoreTopicId=${jsArg(b.doc_id)};renderTrashDrawerSync();">${b.sensitivity === 'dark' ? '🌙 ' : ''}${escapeHtml(b.title)}</button>
+              `).join("")}
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12px;color:var(--ink-muted);">转入后会追加到所选主题桶并清掉回收站副本。</span>
+              <button class="act-btn primary" type="button" onclick="submitTrashTransfer('topic')">确认转去桶</button>
+            </div>
+          ` : `<div style="font-size:12px;color:var(--ink-muted);">当前没有可用的活跃主题桶，请先到「桶」页建一个桶。</div>`}
+        </div>
+      `;
+    }
+
+    restorePanelHtml = `
+      <div class="setting-card" style="padding:12px 14px;margin-bottom:12px;background:var(--paper-soft);border-color:var(--accent);">
+        <div class="sticky-pill-row">
+          <span class="sticky-pill-lbl" style="min-width:44px;">去向</span>
+          <button class="sticky-chip-btn ${mode === 'original' ? 'active' : ''}" type="button" onclick="state.trashRestoreMode='original';renderTrashDrawerSync();">回原处（${originDesc}）</button>
+          <button class="sticky-chip-btn ${mode === 'postcard' ? 'active' : ''}" type="button" onclick="state.trashRestoreMode='postcard';renderTrashDrawerSync();">✉️ 转去留话</button>
+          <button class="sticky-chip-btn ${mode === 'topic' ? 'active' : ''}" type="button" onclick="selectTrashRestoreTopicMode()">🗂 转去桶</button>
+        </div>
+        ${subHtml}
+      </div>
+    `;
+  }
+
+  const entries = Array.isArray(detail.entries) ? detail.entries : [];
+  const metaLine = [
+    `ID：${detail.id}`,
+    detail.diary_date ? `日记日期：${detail.diary_date}` : (detail.slug ? `归属：${detail.slug}` : ""),
+    detail.deleted_at ? `移入回收站：${formatShortTime(detail.deleted_at)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  const bodyCards = entries.length ? entries.map((ent, idx) => {
+    const segs = Array.isArray(ent.segments) ? ent.segments : [];
+    const segHtml = segs.length ? segs.map(seg => `
+      <div style="margin-top:8px;">
+        ${seg.sensitivity === "dark" ? `<span class="badge dark" style="margin-bottom:5px;display:inline-flex;">🌙 暗区片段</span>` : ""}
+        <div style="font-family:var(--font-serif);font-size:14.5px;line-height:1.85;white-space:pre-wrap;word-break:break-word;color:var(--ink);">${escapeHtml(seg.content || "")}</div>
+      </div>
+    `).join("") : `<div style="color:var(--ink-muted);font-size:13px;">（当前视野下无可见正文）</div>`;
+
+    return `
+      <div class="setting-card" style="padding:14px 16px;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink-muted);padding-bottom:6px;border-bottom:1px dashed var(--paper-border);">
+          <span>${entries.length > 1 ? `第 ${idx + 1} 条 · ` : ""}${escapeHtml(formatShortTime(ent.occurred_start || ent.created_at || ""))}</span>
+          <button class="id-icon-btn" style="height:20px;font-size:10.5px;" type="button" onclick="copyId(${jsArg(ent.entry_id)})" title="复制条目 ID：${escapeAttr(ent.entry_id)}">#</button>
+        </div>
+        ${segHtml}
+      </div>
+    `;
+  }).join("") : `<div style="padding:20px;text-align:center;color:var(--ink-muted);">（暂无正文内容）</div>`;
+
+  document.getElementById("drawerBody").innerHTML = `
+    ${restorePanelHtml}
+    <div style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">${escapeHtml(metaLine)}</div>
+    ${bodyCards}
+  `;
+}
+
+window.toggleTrashRestorePanel = async () => {
+  state.trashRestoreOpen = !state.trashRestoreOpen;
+  if (state.trashRestoreOpen && state.trashDrawerDetail && state.trashDrawerDetail.origin_kind === "ob_letter") {
+    state.trashRestoreMode = "postcard";
+  }
+  renderTrashDrawerSync();
+  if (state.trashRestoreOpen && state.trashRestoreMode === "topic") {
+    await ensureActiveBucketsForMount();
+    renderTrashDrawerSync();
+  }
+};
+
+window.selectTrashRestoreTopicMode = async () => {
+  state.trashRestoreMode = "topic";
+  renderTrashDrawerSync();
+  await ensureActiveBucketsForMount();
+  renderTrashDrawerSync();
+};
+
+window.submitTrashTransfer = async destination => {
+  const detail = state.trashDrawerDetail;
+  if (!detail) return;
+  const body = {
+    item_type: detail.item_type,
+    item_id: detail.id,
+    destination,
+    include_dark: isDarkMode(),
+  };
+  if (destination === "postcard") {
+    body.channel = state.trashRestoreChannel || "talk";
+    body.archived = Boolean(state.trashRestoreArchive);
+  } else {
+    if (!state.trashRestoreTopicId) { showToast("请先选择一个目标主题桶"); return; }
+    body.topic_doc_id = state.trashRestoreTopicId;
+  }
+  try {
+    await apiFetch("/api/v1/dashboard/trash/transfer", { method: "POST", body });
+    state.trashDrawerDetail = null;
+    state.trashRestoreOpen = false;
+    closeDrawer(true);
+    cache.postcards = null;
+    cache.buckets = null;
+    cache.bucketDetails = {};
+    cache.activeBuckets = null;
+    await loadSettingsData(true);
+    showToast(destination === "postcard" ? `已转入「留话 · ${body.channel}」` : "已转入目标主题桶");
+  } catch (e) {
+    showToast("转存失败：" + e.message);
+  }
+};
+
+window.batchMigrateTrashObLetters = async () => {
+  if (state.migratingTrashLetters) return;
+  state.migratingTrashLetters = true;
+  renderSettingsPagesSync();
+  try {
+    const preview = await apiFetch("/api/v1/dashboard/trash/ob-letters/to-postcards", {
+      method: "POST",
+      body: { dry_run: true, channel: "talk", archived: true, include_dark: isDarkMode() },
+    });
+    const count = Number(preview?.count || 0);
+    if (!count) {
+      showToast("回收站里没有带 OB 旧信标记的记录");
+      return;
+    }
+    const sampleLines = (preview.samples || []).slice(0, 4).map(
+      s => `• [${String(s.occurred_start || s.diary_date || "").slice(0, 10)}] ${s.preview || s.title}`
+    ).join("\n");
+    const ok = window.confirm(
+      `确认将回收站里的 ${count} 条「✉️ OB旧信」批量转入「留话 · talk」历史吗？\n\n` +
+      `• 仅迁移带 OB 信件标记的记录，绝不动主题桶和普通日记\n` +
+      `• 全部保留原写信时间并自动标为「已归档」（不占下次开机）\n\n` +
+      `抽样预览：\n${sampleLines}`
+    );
+    if (!ok) return;
+
+    const res = await apiFetch("/api/v1/dashboard/trash/ob-letters/to-postcards", {
+      method: "POST",
+      body: { dry_run: false, channel: "talk", archived: true, include_dark: isDarkMode() },
+    });
+    cache.postcards = null;
+    cache.trash = null;
+    await loadSettingsData(true);
+    showToast(`已将 ${Number(res?.migrated_count || 0)} 封 OB 旧信归档转入「留话 · talk」`);
+  } catch (e) {
+    if (e.status !== 401) showToast("批量转入失败：" + e.message);
+  } finally {
+    state.migratingTrashLetters = false;
+    if (state.tab === "settings") renderSettingsPagesSync();
+  }
+};
+
 window.openTrashItemDrawer = async (itemType, itemId) => {
   state.selectedDate = null;
   state.selectedWeekKey = null;
   state.selectedBucketId = null;
+  state.trashDrawerDetail = null;
+  state.trashRestoreOpen = false;
+  state.trashRestoreMode = "original";
+  state.trashRestoreChannel = "talk";
+  state.trashRestoreArchive = true;
+  state.trashRestoreTopicId = "";
 
   const listItem = (cache.trash || []).find(x => x.item_type === itemType && x.id === itemId) || null;
   const fallbackTitle = listItem ? (listItem.title || listItem.slug || listItem.id) : itemId;
   const drawer = document.getElementById("entryDrawer");
   drawer.style.top = isCompactView() ? "48px" : "92px";
 
-  const renderHeader = meta => {
-    const title = (meta && (meta.title || meta.slug || meta.id)) || fallbackTitle;
-    const isDarkItem = meta ? meta.sensitivity === "dark" : Boolean(listItem && listItem.sensitivity === "dark");
-    const daysLeft = meta ? meta.days_left : (listItem ? listItem.days_left : null);
-    const kindLabel = itemType === "doc" ? "整篇文档" : "单条记录";
-    document.getElementById("drawerHeader").innerHTML = `
-      <div class="drawer-title-group" style="flex-wrap:wrap;">
-        <span class="drawer-date">${isDarkItem ? "🌙 " : ""}${escapeHtml(title)}</span>
-        <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(itemId)})" title="复制 ID：${escapeAttr(itemId)}">#</button>
-        <span class="badge">${kindLabel}${daysLeft != null ? ` · ${Number(daysLeft)} 天后清理` : ""}</span>
-      </div>
-      <div class="drawer-actions">
-        <button class="act-btn primary" type="button" onclick="restoreTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, true)">还原</button>
-        <button class="act-btn danger" type="button" onclick="purgeTrashItem(${jsArg(itemType)}, ${jsArg(itemId)}, ${jsArg(title)}, true)">彻底删除</button>
-        <button class="act-btn" type="button" onclick="closeDrawer()">退出 ✕</button>
-      </div>
-    `;
-  };
-
-  renderHeader(listItem);
+  document.getElementById("drawerHeader").innerHTML = `
+    <div class="drawer-title-group" style="flex-wrap:wrap;">
+      <span class="drawer-date">${listItem && listItem.sensitivity === "dark" ? "🌙 " : ""}${escapeHtml(fallbackTitle)}</span>
+      <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(itemId)})" title="复制 ID：${escapeAttr(itemId)}">#</button>
+    </div>
+    <div class="drawer-actions">
+      <button class="act-btn" type="button" onclick="closeDrawer()">退出 ✕</button>
+    </div>
+  `;
   document.getElementById("drawerBody").innerHTML = `<div class="loading-hint">正在读取完整原文…</div>`;
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
@@ -8179,39 +8415,8 @@ window.openTrashItemDrawer = async (itemType, itemId) => {
       `/api/v1/dashboard/trash/${encodeURIComponent(itemType)}/${encodeURIComponent(itemId)}?${scopeQuery()}`
     );
     if (ver !== cache.scopeVersion) return;
-    renderHeader(detail);
-
-    const entries = Array.isArray(detail?.entries) ? detail.entries : [];
-    const metaLine = [
-      `ID：${detail.id}`,
-      detail.diary_date ? `日记日期：${detail.diary_date}` : (detail.slug ? `归属：${detail.slug}` : ""),
-      detail.deleted_at ? `移入回收站：${formatShortTime(detail.deleted_at)}` : "",
-    ].filter(Boolean).join(" · ");
-
-    const bodyCards = entries.length ? entries.map((ent, idx) => {
-      const segs = Array.isArray(ent.segments) ? ent.segments : [];
-      const segHtml = segs.length ? segs.map(seg => `
-        <div style="margin-top:8px;">
-          ${seg.sensitivity === "dark" ? `<span class="badge dark" style="margin-bottom:5px;display:inline-flex;">🌙 暗区片段</span>` : ""}
-          <div style="font-family:var(--font-serif);font-size:14.5px;line-height:1.85;white-space:pre-wrap;word-break:break-word;color:var(--ink);">${escapeHtml(seg.content || "")}</div>
-        </div>
-      `).join("") : `<div style="color:var(--ink-muted);font-size:13px;">（当前视野下无可见正文）</div>`;
-
-      return `
-        <div class="setting-card" style="padding:14px 16px;margin-bottom:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink-muted);padding-bottom:6px;border-bottom:1px dashed var(--paper-border);">
-            <span>${entries.length > 1 ? `第 ${idx + 1} 条 · ` : ""}${escapeHtml(formatShortTime(ent.occurred_start || ent.created_at || ""))}</span>
-            <button class="id-icon-btn" style="height:20px;font-size:10.5px;" type="button" onclick="copyId(${jsArg(ent.entry_id)})" title="复制条目 ID：${escapeAttr(ent.entry_id)}">#</button>
-          </div>
-          ${segHtml}
-        </div>
-      `;
-    }).join("") : `<div style="padding:20px;text-align:center;color:var(--ink-muted);">（暂无正文内容）</div>`;
-
-    document.getElementById("drawerBody").innerHTML = `
-      <div style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">${escapeHtml(metaLine)}</div>
-      ${bodyCards}
-    `;
+    state.trashDrawerDetail = detail;
+    renderTrashDrawerSync();
   } catch (e) {
     if (e.status !== 401) {
       document.getElementById("drawerBody").innerHTML = `<div class="loading-hint" style="color:var(--danger);">读取原文失败：${escapeHtml(e.message)}</div>`;

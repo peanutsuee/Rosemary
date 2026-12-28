@@ -3543,6 +3543,34 @@ def dashboard_list_postcards(
     }
 
 
+def _is_ob_letter_row(idempotency_key: str | None, meta_json: str | None) -> bool:
+    key = str(idempotency_key or "")
+    if key.startswith("ob_migrate:letter_"):
+        return True
+    raw_meta = str(meta_json or "")
+    return (
+        '"ob_letter"' in raw_meta
+        or '"ob_source_layer": "letters"' in raw_meta
+        or '"ob_source_layer":"letters"' in raw_meta
+    )
+
+
+def _classify_trash_origin(
+    *,
+    item_type: str,
+    doc_type: str | None,
+    idempotency_key: str | None = None,
+    meta_json: str | None = None,
+) -> str:
+    if item_type == "doc":
+        return "bucket" if doc_type == "topic" else ("diary" if doc_type == "diary" else "doc")
+    if doc_type != "topic" and doc_type != "boot" and _is_ob_letter_row(idempotency_key, meta_json):
+        return "ob_letter"
+    if doc_type == "topic":
+        return "bucket"
+    return "diary"
+
+
 def dashboard_list_trash(
     service: RosemaryService,
     *,
@@ -3597,6 +3625,11 @@ def dashboard_list_trash(
                     "doc_id": str(d["id"]),
                     "slug": str(d["slug"]),
                     "title": str(d["title"]),
+                    "doc_type": str(d["doc_type"]),
+                    "origin_kind": _classify_trash_origin(
+                        item_type="doc",
+                        doc_type=str(d["doc_type"]),
+                    ),
                     "sensitivity": eff_sens,
                     "deleted_at": str(d["deleted_at"]),
                     "purge_after": d["purge_after"],
@@ -3609,7 +3642,7 @@ def dashboard_list_trash(
         # 2. Individually soft-deleted entries whose parent doc is NOT soft-deleted
         entry_rows = conn.execute(
             """
-            SELECT e.*, d.slug AS doc_slug, d.title AS doc_title, d.fixed_sensitivity
+            SELECT e.*, d.slug AS doc_slug, d.title AS doc_title, d.doc_type AS doc_type, d.fixed_sensitivity
             FROM entries e
             JOIN documents d ON d.id = e.doc_id
             WHERE e.deleted_at IS NOT NULL
@@ -3640,6 +3673,13 @@ def dashboard_list_trash(
                     "doc_id": str(e["doc_id"]),
                     "slug": str(e["doc_slug"]),
                     "title": str(e["doc_title"]),
+                    "doc_type": str(e["doc_type"]),
+                    "origin_kind": _classify_trash_origin(
+                        item_type="entry",
+                        doc_type=str(e["doc_type"]),
+                        idempotency_key=e["idempotency_key"],
+                        meta_json=e["meta_json"],
+                    ),
                     "sensitivity": eff_sens,
                     "deleted_at": str(e["deleted_at"]),
                     "purge_after": e["purge_after"],
@@ -3698,6 +3738,12 @@ def dashboard_get_trash_item(
                 "slug": str(doc["slug"]),
                 "title": str(doc["title"]),
                 "doc_type": str(doc["doc_type"]),
+                "origin_kind": _classify_trash_origin(
+                    item_type="entry",
+                    doc_type=str(doc["doc_type"]),
+                    idempotency_key=entry["idempotency_key"],
+                    meta_json=entry["meta_json"],
+                ),
                 "diary_date": doc["diary_date"],
                 "sensitivity": eff_sens,
                 "deleted_at": str(entry["deleted_at"]),
@@ -3767,6 +3813,10 @@ def dashboard_get_trash_item(
             "slug": str(doc["slug"]),
             "title": str(doc["title"]),
             "doc_type": str(doc["doc_type"]),
+            "origin_kind": _classify_trash_origin(
+                item_type="doc",
+                doc_type=str(doc["doc_type"]),
+            ),
             "diary_date": doc["diary_date"],
             "sensitivity": eff_sens,
             "deleted_at": str(doc["deleted_at"]),
@@ -3774,6 +3824,264 @@ def dashboard_get_trash_item(
             "days_left": _days_left(doc["purge_after"], now_dt, service.config.user_tz),
             "entries": serialized_entries,
         }
+
+
+def dashboard_transfer_trash_item(
+    service: RosemaryService,
+    *,
+    item_type: str,
+    item_id: str,
+    destination: str,
+    channel: str = "talk",
+    archived: bool = True,
+    topic_doc_id: str | None = None,
+    include_dark: bool = False,
+) -> dict[str, Any]:
+    """Transfer a soft-deleted trash item into a postcard or an active topic bucket, then purge the trash copy."""
+    if item_type not in ("entry", "doc"):
+        raise ValidationError(
+            f"item_type must be 'entry' or 'doc', got {item_type!r}",
+            code="invalid_item_type",
+        )
+    if destination not in ("postcard", "topic"):
+        raise ValidationError(
+            f"destination must be 'postcard' or 'topic', got {destination!r}",
+            code="invalid_destination",
+        )
+
+    detail = dashboard_get_trash_item(
+        service,
+        item_type=item_type,
+        item_id=item_id,
+        include_dark=include_dark,
+        dark_only=False,
+    )
+    entries = detail.get("entries") or []
+    eff_sens = str(detail.get("sensitivity") or "light")
+    _, now_str = service._resolve_now(None)
+
+    if destination == "postcard":
+        eff_channel = (channel.strip().lower() if isinstance(channel, str) and channel.strip() else "talk")
+        blocks: list[str] = []
+        orig_ts: str | None = None
+        for ent in entries:
+            if orig_ts is None:
+                orig_ts = ent.get("occurred_start") or ent.get("created_at")
+            seg_texts = [str(s.get("content") or "").strip() for s in (ent.get("segments") or []) if str(s.get("content") or "").strip()]
+            if seg_texts:
+                blocks.append("\n\n".join(seg_texts))
+        full_content = "\n\n---\n\n".join(blocks).strip() or str(detail.get("title") or "").strip()
+        if not full_content:
+            raise ValidationError("Trash item has no text content to transfer.", code="empty_content")
+
+        write_res = service.postcard(
+            action="write",
+            channel=eff_channel,
+            content=full_content,
+            sensitivity=eff_sens,
+            idempotency_key=f"trash_transfer_pc:{item_type}:{detail['id']}",
+            include_dark=include_dark,
+            now=orig_ts or now_str,
+        )
+        pc = write_res["postcard"]
+        if archived:
+            arch_res = service.postcard(
+                action="archive",
+                postcard_id=pc["id"],
+                include_dark=(include_dark or pc["sensitivity"] == "dark"),
+                now=now_str,
+            )
+            pc = arch_res["postcard"]
+
+        dashboard_purge_trash_item(
+            service,
+            item_type=item_type,
+            item_id=detail["id"],
+            include_dark=(include_dark or eff_sens == "dark"),
+        )
+
+        return {
+            "ok": True,
+            "destination": "postcard",
+            "postcard": pc,
+            "purged_id": detail["id"],
+        }
+
+    # destination == "topic"
+    cleaned_topic = topic_doc_id.strip() if isinstance(topic_doc_id, str) else ""
+    if not cleaned_topic:
+        raise ValidationError("topic_doc_id is required when destination='topic'", code="missing_topic_doc_id")
+
+    with service.db.read_conn() as conn:
+        target_doc = service._find_doc(conn, cleaned_topic)
+        if target_doc is None or target_doc["deleted_at"] is not None or target_doc["doc_type"] != "topic":
+            raise NotFoundError(f"Topic bucket not found: {cleaned_topic}", code="doc_not_found")
+        if not include_dark and target_doc["fixed_sensitivity"] == "dark":
+            raise NotFoundError(f"Topic bucket not found: {cleaned_topic}", code="doc_not_found")
+        target_slug = str(target_doc["slug"])
+        target_id = str(target_doc["id"])
+
+    created_entry_ids: list[str] = []
+    for ent in entries:
+        segs = [
+            {
+                "content": str(s.get("content") or ""),
+                "sensitivity": "dark" if (eff_sens == "dark" or s.get("sensitivity") == "dark") else "light",
+            }
+            for s in (ent.get("segments") or [])
+            if str(s.get("content") or "").strip()
+        ]
+        if not segs:
+            continue
+        ink_res = service.ink(
+            target_type="topic",
+            target_id=target_slug,
+            occurred_start=ent.get("occurred_start") or ent.get("created_at"),
+            segments=segs,
+            allow_duplicate=True,
+        )
+        created_entry_ids.append(str(ink_res["entry_id"]))
+
+    if not created_entry_ids:
+        raise ValidationError("Trash item has no text content to transfer.", code="empty_content")
+
+    dashboard_purge_trash_item(
+        service,
+        item_type=item_type,
+        item_id=detail["id"],
+        include_dark=(include_dark or eff_sens == "dark"),
+    )
+
+    return {
+        "ok": True,
+        "destination": "topic",
+        "topic_doc_id": target_id,
+        "topic_slug": target_slug,
+        "created_entry_ids": created_entry_ids,
+        "purged_id": detail["id"],
+    }
+
+
+def dashboard_migrate_trash_ob_letters_to_postcards(
+    service: RosemaryService,
+    *,
+    dry_run: bool = True,
+    channel: str = "talk",
+    archived: bool = True,
+    include_dark: bool = False,
+) -> dict[str, Any]:
+    """Batch-transfer ONLY OB `letters`-layer entries currently in trash into Postcards (never touches buckets or regular diaries)."""
+    eff_channel = (channel.strip().lower() if isinstance(channel, str) and channel.strip() else "talk")
+    dark_clause = (
+        ""
+        if include_dark
+        else "AND e.has_dark = 0 AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+    )
+    with service.db.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT e.id AS entry_id, e.raw_segments_json, e.has_dark, e.occurred_start, e.created_at,
+                   d.diary_date, d.fixed_sensitivity, d.title AS doc_title
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.deleted_at IS NOT NULL
+              AND d.deleted_at IS NULL
+              AND d.doc_type != 'topic'
+              AND d.doc_type != 'boot'
+              AND (
+                  e.idempotency_key LIKE 'ob_migrate:letter\\_%' ESCAPE '\\'
+                  OR e.meta_json LIKE '%"ob_letter"%'
+                  OR e.meta_json LIKE '%"ob_source_layer": "letters"%'
+                  OR e.meta_json LIKE '%"ob_source_layer":"letters"%'
+              )
+              {dark_clause}
+            ORDER BY COALESCE(e.occurred_start, e.created_at) ASC, e.id ASC
+            """
+        ).fetchall()
+
+    if dry_run:
+        samples: list[dict[str, Any]] = []
+        for r in rows[:8]:
+            segs = _filter_segments_by_scope(
+                _parse_json_list(r["raw_segments_json"]),
+                include_dark=include_dark,
+                dark_only=False,
+            )
+            first_text = str(segs[0].get("content") or "") if segs else ""
+            is_dark = int(r["has_dark"]) == 1 or r["fixed_sensitivity"] == "dark"
+            samples.append(
+                {
+                    "entry_id": str(r["entry_id"]),
+                    "title": str(r["doc_title"] or ""),
+                    "diary_date": r["diary_date"],
+                    "occurred_start": r["occurred_start"] or r["created_at"],
+                    "sensitivity": "dark" if is_dark else "light",
+                    "preview": _compact(first_text, 100),
+                }
+            )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "count": len(rows),
+            "channel": eff_channel,
+            "archived": bool(archived),
+            "samples": samples,
+        }
+
+    _, now_str = service._resolve_now(None)
+    migrated_count = 0
+    for r in rows:
+        eid = str(r["entry_id"])
+        is_dark = int(r["has_dark"]) == 1 or r["fixed_sensitivity"] == "dark"
+        eff_sens = "dark" if is_dark else "light"
+        segs = _filter_segments_by_scope(
+            _parse_json_list(r["raw_segments_json"]),
+            include_dark=include_dark,
+            dark_only=False,
+        )
+        texts = [str(s.get("content") or "").strip() for s in segs if str(s.get("content") or "").strip()]
+        content = "\n\n".join(texts).strip()
+        if not content:
+            dashboard_purge_trash_item(
+                service,
+                item_type="entry",
+                item_id=eid,
+                include_dark=(include_dark or eff_sens == "dark"),
+            )
+            continue
+        orig_ts = r["occurred_start"] or r["created_at"] or now_str
+        write_res = service.postcard(
+            action="write",
+            channel=eff_channel,
+            content=content,
+            sensitivity=eff_sens,
+            idempotency_key=f"trash_ob_letter_pc:{eid}",
+            include_dark=include_dark,
+            now=orig_ts,
+        )
+        pc = write_res["postcard"]
+        if archived:
+            service.postcard(
+                action="archive",
+                postcard_id=pc["id"],
+                include_dark=(include_dark or pc["sensitivity"] == "dark"),
+                now=now_str,
+            )
+        dashboard_purge_trash_item(
+            service,
+            item_type="entry",
+            item_id=eid,
+            include_dark=(include_dark or eff_sens == "dark"),
+        )
+        migrated_count += 1
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "migrated_count": migrated_count,
+        "channel": eff_channel,
+        "archived": bool(archived),
+    }
 
 
 def dashboard_purge_trash_item(

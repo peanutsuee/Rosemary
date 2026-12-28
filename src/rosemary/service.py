@@ -9049,6 +9049,44 @@ class RosemaryService:
             dark_only=dark_only,
         )
 
+    def dashboard_transfer_trash_item(
+        self,
+        *,
+        item_type: str,
+        item_id: str,
+        destination: str,
+        channel: str = "talk",
+        archived: bool = True,
+        topic_doc_id: str | None = None,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_transfer_trash_item(
+            self,
+            item_type=item_type,
+            item_id=item_id,
+            destination=destination,
+            channel=channel,
+            archived=archived,
+            topic_doc_id=topic_doc_id,
+            include_dark=include_dark,
+        )
+
+    def dashboard_migrate_trash_ob_letters_to_postcards(
+        self,
+        *,
+        dry_run: bool = True,
+        channel: str = "talk",
+        archived: bool = True,
+        include_dark: bool = False,
+    ) -> dict[str, Any]:
+        return _dash.dashboard_migrate_trash_ob_letters_to_postcards(
+            self,
+            dry_run=dry_run,
+            channel=channel,
+            archived=archived,
+            include_dark=include_dark,
+        )
+
     def dashboard_purge_trash_item(
         self,
         *,

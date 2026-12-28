@@ -100,4 +100,129 @@ def test_trash_detail_returns_full_untruncated_text_and_respects_isolation(tmp_p
     doc_data = r_dark_ok.json()
     assert doc_data["item_type"] == "doc"
     assert doc_data["sensitivity"] == "dark"
+    assert doc_data["origin_kind"] == "bucket"
     assert doc_data["entries"][0]["segments"][0]["content"] == long_dark
+
+
+def test_trash_3way_transfer_and_batch_ob_letters_only(tmp_path: Path) -> None:
+    svc, client = _make_client(tmp_path)
+
+    # Active destination topic bucket
+    target_bucket = svc.ink(
+        target_type="topic",
+        target_id="topic:archive-box",
+        title="收纳桶",
+        category="personal",
+        segments=[{"content": "初始桶内容", "sensitivity": "light"}],
+    )
+
+    # 1. Trash item A: OB letter -> tagged as ob_letter
+    letter1 = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-13T10:33:00+08:00",
+        idempotency_key="ob_migrate:letter_1",
+        segments=[{"content": "给下个窗口：接好她。", "sensitivity": "light"}],
+        meta={"ob_source_layer": "letters"},
+    )
+    letter2 = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-14T22:00:00+08:00",
+        idempotency_key="ob_migrate:letter_2",
+        segments=[{"content": "给下个窗口：第二封旧信。", "sensitivity": "light"}],
+        meta={"ob_source_layer": "letters"},
+    )
+    # 2. Trash item B: Regular diary entry (NOT ob_letter)
+    regular_diary = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-15T12:00:00+08:00",
+        segments=[{"content": "普通日记误删测试", "sensitivity": "light"}],
+    )
+    # 3. Trash item C: Soft-deleted废桶 (topic doc, NOT ob_letter)
+    waste_bucket = svc.ink(
+        target_type="topic",
+        target_id="topic:waste-bin",
+        title="废桶测试",
+        category="idea",
+        segments=[{"content": "废桶里的草稿", "sensitivity": "light"}],
+    )
+
+    svc.mend(action="soft_delete", entry_id=letter1["entry_id"], reason="test")
+    svc.mend(action="soft_delete", entry_id=letter2["entry_id"], reason="test")
+    svc.mend(action="soft_delete", entry_id=regular_diary["entry_id"], reason="test")
+    p_del = svc.mend(action="soft_delete", doc_id=waste_bucket["doc_id"], reason="test")
+    svc.mend(action="soft_delete", doc_id=waste_bucket["doc_id"], reason="test", confirm_token=p_del["confirm_token"])
+
+    # Verify origin_kind tags in trash list
+    trash_items = client.get("/api/v1/dashboard/trash?include_dark=false", headers=_auth_headers()).json()["items"]
+    by_id = {x["id"]: x for x in trash_items}
+    assert by_id[letter1["entry_id"]]["origin_kind"] == "ob_letter"
+    assert by_id[letter2["entry_id"]]["origin_kind"] == "ob_letter"
+    assert by_id[regular_diary["entry_id"]]["origin_kind"] == "diary"
+    assert by_id[waste_bucket["doc_id"]]["origin_kind"] == "bucket"
+
+    # Single transfer: letter1 -> postcard (archived, preserving original timestamp 2026-07-13)
+    r_tr_pc = client.post(
+        "/api/v1/dashboard/trash/transfer",
+        json={
+            "item_type": "entry",
+            "item_id": letter1["entry_id"],
+            "destination": "postcard",
+            "channel": "talk",
+            "archived": True,
+            "include_dark": False,
+        },
+        headers=_auth_headers(),
+    )
+    assert r_tr_pc.status_code == 200
+    pc = r_tr_pc.json()["postcard"]
+    assert pc["channel"] == "talk"
+    assert pc["archived_at"] is not None
+    assert pc["created_at"].startswith("2026-07-13")
+    assert "接好她" in pc["content"]
+
+    # Single transfer: regular_diary -> active topic bucket
+    r_tr_bk = client.post(
+        "/api/v1/dashboard/trash/transfer",
+        json={
+            "item_type": "entry",
+            "item_id": regular_diary["entry_id"],
+            "destination": "topic",
+            "topic_doc_id": target_bucket["doc_id"],
+            "include_dark": False,
+        },
+        headers=_auth_headers(),
+    )
+    assert r_tr_bk.status_code == 200
+    bk_detail = client.get(
+        f"/api/v1/dashboard/buckets/{target_bucket['doc_id']}?include_dark=false",
+        headers=_auth_headers(),
+    ).json()
+    assert any("普通日记误删测试" in seg["content"] for e in bk_detail["entries"] for seg in e["raw_segments"])
+
+    # Batch OB letters dry-run: matches ONLY remaining letter2 (count == 1), NEVER waste_bucket!
+    r_dry = client.post(
+        "/api/v1/dashboard/trash/ob-letters/to-postcards",
+        json={"dry_run": True, "channel": "talk", "archived": True, "include_dark": False},
+        headers=_auth_headers(),
+    )
+    assert r_dry.status_code == 200
+    assert r_dry.json()["count"] == 1
+    assert r_dry.json()["samples"][0]["entry_id"] == letter2["entry_id"]
+
+    # Execute batch migration
+    r_go = client.post(
+        "/api/v1/dashboard/trash/ob-letters/to-postcards",
+        json={"dry_run": False, "channel": "talk", "archived": True, "include_dark": False},
+        headers=_auth_headers(),
+    )
+    assert r_go.status_code == 200
+    assert r_go.json()["migrated_count"] == 1
+
+    # Waste bucket MUST still be untouched in trash; postcards has both 2026-07-13 & 2026-07-14 archived!
+    trash_after = client.get("/api/v1/dashboard/trash?include_dark=false", headers=_auth_headers()).json()["items"]
+    assert [x["id"] for x in trash_after] == [waste_bucket["doc_id"]]
+
+    pcs_cal = client.get("/api/v1/dashboard/postcards?include_dark=false", headers=_auth_headers()).json()
+    assert [d["date"] for d in pcs_cal["dates_with_postcards"]] == ["2026-07-13", "2026-07-14"]
+    assert pcs_cal["unarchived_counts"]["total"] == 0
+
