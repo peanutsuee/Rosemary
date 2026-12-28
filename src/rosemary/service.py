@@ -4816,6 +4816,7 @@ class RosemaryService:
         now_str: str,
     ) -> dict[str, Any]:
         entry, doc = self._find_entry_with_doc(conn, entry_id)
+        was_already_deleted = entry["deleted_at"] is not None or doc["deleted_at"] is not None
         part_rows = conn.execute(
             "SELECT id, sensitivity FROM parts WHERE entry_id = ?",
             (entry_id,),
@@ -4862,7 +4863,7 @@ class RosemaryService:
         conn.execute("DELETE FROM jobs WHERE dedup_key = ?", (f"derive_entry:{entry_id}",))
         conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
 
-        if doc["doc_type"] == "diary" and doc["diary_date"]:
+        if not was_already_deleted and doc["doc_type"] == "diary" and doc["diary_date"]:
             self._reconcile_summary_zero_window(
                 conn,
                 diary_date=doc["diary_date"],

@@ -289,3 +289,63 @@ def test_trash_transfer_and_batch_ob_letters_in_dark_mode(tmp_path: Path) -> Non
     assert pcs_dark["unarchived_counts"]["total"] == 0
 
 
+def test_purging_already_trashed_entry_does_not_invalidate_sealed_summary_or_enqueue_jobs(tmp_path: Path) -> None:
+    """Purging an entry that is already soft-deleted must NOT wipe sealed summaries or queue refresh_summary jobs."""
+    svc, client = _make_client(tmp_path)
+
+    # Active diary entry + already soft-deleted OB letter on the same day
+    svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-20T10:00:00+08:00",
+        segments=[{"content": "保留的正常日记。", "sensitivity": "light"}],
+    )
+    ob_letter = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-20T22:00:00+08:00",
+        idempotency_key="ob_migrate:letter_keep_summary",
+        segments=[{"content": "准备清掉的回收站旧信。", "sensitivity": "light"}],
+        meta={"ob_source_layer": "letters"},
+    )
+    svc.mend(action="soft_delete", entry_id=ob_letter["entry_id"], reason="cleanup_old_letter")
+
+    # Simulate already-sealed summary & clean job queue (e.g. after soft_delete was already reconciled)
+    with svc.db.write_tx() as conn:
+        conn.execute("DELETE FROM jobs")
+        conn.execute(
+            """
+            INSERT INTO summaries (
+                granularity, period_key, track, fine_text, coarse_text,
+                key_points_json, status, source_hash, entry_count, updated_at
+            )
+            VALUES ('day', '2026-07-20', 'full', '已封账细摘要', '已封账粗摘要', '[]', 'sealed', 'hash1', 1, '2026-12-28T00:00:00+08:00')
+            ON CONFLICT(granularity, period_key, track) DO UPDATE SET
+                fine_text = '已封账细摘要',
+                coarse_text = '已封账粗摘要',
+                status = 'sealed',
+                source_hash = 'hash1',
+                entry_count = 1
+            """
+        )
+
+    r_batch = client.post(
+        "/api/v1/dashboard/trash/ob-letters/to-postcards",
+        json={"dry_run": False, "channel": "talk", "archived": True, "include_dark": True},
+        headers=_auth_headers(),
+    )
+    assert r_batch.status_code == 200
+    assert r_batch.json()["migrated_count"] == 1
+
+    with svc.db.read_conn() as conn:
+        sum_row = conn.execute(
+            "SELECT status, fine_text FROM summaries WHERE granularity = 'day' AND period_key = '2026-07-20' AND track = 'full'"
+        ).fetchone()
+        assert sum_row is not None
+        assert sum_row["status"] == "sealed"
+        assert sum_row["fine_text"] == "已封账细摘要"
+        queued_summary_jobs = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE job_type = 'refresh_summary'"
+        ).fetchone()["cnt"]
+        assert queued_summary_jobs == 0
+
+
+
