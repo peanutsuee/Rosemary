@@ -2009,7 +2009,7 @@
   .pc-toolbar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-start;
     gap: 6px;
     flex-wrap: wrap;
     margin-bottom: 10px;
@@ -6478,11 +6478,11 @@ function renderPostcardsPagesSync() {
         <button class="act-btn ${state.postcardMode === 'date' ? 'primary' : ''}" type="button" onclick="togglePostcardCal()">
           📅 ${escapeHtml(activeDate)} ▾
         </button>
-        <button class="act-btn ${state.postcardMode === 'active' ? 'primary' : ''}" type="button" onclick="togglePostcardActiveMode()">
-          待交接 (${Number(unarch.total || 0)})
-        </button>
-        ${state.postcardCalOpen ? `<div class="recall-cal-popover">${renderPostcardMiniCalHtml(data)}</div>` : ""}
+        <div class="recall-cal-pop ${state.postcardCalOpen ? 'open' : ''}">${state.postcardCalOpen ? renderPostcardMiniCalHtml(data) : ""}</div>
       </div>
+      <button class="act-btn ${state.postcardMode === 'active' ? 'primary' : ''}" type="button" onclick="togglePostcardActiveMode()">
+        待交接 (${Number(unarch.total || 0)})
+      </button>
     </div>
   `;
 
