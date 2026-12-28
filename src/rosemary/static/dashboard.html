@@ -6481,7 +6481,7 @@ function renderPostcardsPagesSync() {
         <div class="recall-cal-pop ${state.postcardCalOpen ? 'open' : ''}">${state.postcardCalOpen ? renderPostcardMiniCalHtml(data) : ""}</div>
       </div>
       <button class="act-btn ${state.postcardMode === 'active' ? 'primary' : ''}" type="button" onclick="togglePostcardActiveMode()">
-        待交接 (${Number(unarch.total || 0)})
+        全部待交接 (${Number(unarch.total || 0)})
       </button>
     </div>
   `;
@@ -6566,14 +6566,14 @@ window.pickPostcardDate = d => {
   state.postcardMode = "date";
   state.postcardDate = d;
   state.postcardCalOpen = false;
-  cache.postcards = null;
+  renderPostcardsPagesSync();
   loadPostcards(true);
 };
 
 window.togglePostcardActiveMode = () => {
   state.postcardMode = state.postcardMode === "active" ? "date" : "active";
   state.postcardCalOpen = false;
-  cache.postcards = null;
+  renderPostcardsPagesSync();
   loadPostcards(true);
 };
 
@@ -6599,7 +6599,6 @@ window.submitNewPostcard = async channel => {
     state.postcardComposeChannel = null;
     state.postcardMode = "date";
     state.postcardDate = TODAY;
-    cache.postcards = null;
     await loadPostcards(true);
     showToast(`已寄出到「${channel}」频道`);
   } catch (e) {
@@ -6613,7 +6612,6 @@ window.archivePostcard = async postcardId => {
       method: "POST",
       body: { action: "archive", postcard_id: postcardId, include_dark: isDarkMode() },
     });
-    cache.postcards = null;
     await loadPostcards(true);
     showToast("已归档（仍保留在历史里，下次开机不再重复带出）");
   } catch (e) {
