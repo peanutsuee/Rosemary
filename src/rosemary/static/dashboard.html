@@ -74,10 +74,11 @@
     --hl-3: rgba(238, 194, 200, 0.44);
     --hl-4: rgba(208, 190, 234, 0.46);
 
-    /* 6 Morandi paper index tabs (inspired by Fig.6 right edge!) */
+    /* 7 Morandi paper index tabs (inspired by Fig.6 right edge!) */
     --tab-0: #EAD7D5; /* Daily: soft dusty rose */
     --tab-1: #DCE6DE; /* 桶: sage mist */
     --tab-2: #E6DFD0; /* 人物: warm oatmeal */
+    --tab-6: #EFE3D2; /* 留话: vintage postcard cream */
     --tab-3: #DDE5EC; /* 开机底色: mist blue */
     --tab-4: #E6DFEC; /* 召回: soft lilac */
     --tab-5: #E6E1DA; /* 设置: linen grey */
@@ -119,6 +120,7 @@
     --tab-0: #6B5553;
     --tab-1: #55665B;
     --tab-2: #766651;
+    --tab-6: #705E4C;
     --tab-3: #54616E;
     --tab-4: #655775;
     --tab-5: #5E5A56;
@@ -1200,12 +1202,13 @@
   }
   [data-device="mobile"] .index-tab { min-height: 44px; font-size: 10.5px; padding: 6px 2px; }
   [data-mode="dark"] .index-tab { color: #F0E8DE; border-color: rgba(255,255,255,0.12); box-shadow: -3px 2px 10px rgba(0,0,0,0.35); }
-  .index-tab[data-tab="daily"]    { background: var(--tab-0); }
-  .index-tab[data-tab="buckets"]  { background: var(--tab-1); }
-  .index-tab[data-tab="people"]   { background: var(--tab-2); }
-  .index-tab[data-tab="boot"]     { background: var(--tab-3); }
-  .index-tab[data-tab="recall"]   { background: var(--tab-4); }
-  .index-tab[data-tab="settings"] { background: var(--tab-5); }
+  .index-tab[data-tab="daily"]     { background: var(--tab-0); }
+  .index-tab[data-tab="buckets"]   { background: var(--tab-1); }
+  .index-tab[data-tab="people"]    { background: var(--tab-2); }
+  .index-tab[data-tab="postcards"] { background: var(--tab-6); }
+  .index-tab[data-tab="boot"]      { background: var(--tab-3); }
+  .index-tab[data-tab="recall"]    { background: var(--tab-4); }
+  .index-tab[data-tab="settings"]  { background: var(--tab-5); }
   .index-tab.latin { text-orientation: mixed; font-family: var(--font-display); letter-spacing: 0.06em; }
   .index-tab::after {
     /* subtle notebook tab stitch */
@@ -1998,7 +2001,81 @@
   .part-span.active-part { box-shadow: 0 0 0 2px var(--accent); }
   .part-span.dark-part { border-bottom: 1.5px dashed var(--dark-accent); }
   .part-span.muted-resurface { text-decoration: underline dotted var(--ink-muted); }
-  .inline-star { color: var(--star); font-family: var(--font-sans); font-size: 13px; margin-right: 4px; }
+  .inline-star { color: var(--star); font-family: var(--font-sans); font-size: 13px; margin-right: 3px; }
+  .inline-verbatim { color: var(--accent); font-family: var(--font-serif); font-size: 13px; font-weight: 700; margin-right: 3px; opacity: 0.88; }
+  .inline-playful { color: var(--ink-muted); font-family: var(--font-sans); font-size: 12px; margin-right: 3px; }
+
+  /* Postcards Tab (Split talk / code handover letters) */
+  .pc-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .pc-cal-wrap { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+  .pc-list { display: flex; flex-direction: column; gap: 10px; }
+  .pc-card {
+    background: var(--paper-soft);
+    border: 1px solid var(--paper-border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pc-card.dark-item { border-color: rgba(125, 98, 168, 0.34); background: var(--dark-soft); }
+  .pc-card.archived-item { opacity: 0.78; border-style: dashed; }
+  .pc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-bottom: 6px;
+    border-bottom: 1px dashed var(--paper-border);
+  }
+  .pc-seq {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--paper);
+    border: 1px solid var(--paper-border);
+    color: var(--accent);
+  }
+  .pc-body {
+    font-family: var(--font-serif);
+    font-size: var(--fs-prose);
+    line-height: 1.82;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .pc-composer {
+    background: var(--paper);
+    border: 1px solid var(--paper-border);
+    border-radius: 12px;
+    padding: 11px 12px;
+    margin-bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .wake-preview-pre {
+    font-family: var(--font-serif);
+    font-size: 13.5px;
+    line-height: 1.8;
+    color: var(--ink);
+    background: var(--paper-soft);
+    border: 1px solid var(--paper-border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
 
   .brush-banner {
     background: var(--accent-soft);
@@ -2593,11 +2670,12 @@
       </div>
       <div id="stickyPopover" class="sticky-popover"></div>
 
-      <!-- Left 6 Morandi Index Tabs -->
+      <!-- Left 7 Morandi Index Tabs -->
       <nav class="index-tabs" aria-label="手账分区">
         <button class="index-tab latin active" data-tab="daily" type="button">Daily</button>
         <button class="index-tab" data-tab="buckets" type="button">桶</button>
         <button class="index-tab" data-tab="people" type="button">人物</button>
+        <button class="index-tab" data-tab="postcards" type="button">留话</button>
         <button class="index-tab" data-tab="boot" type="button">开机底色</button>
         <button class="index-tab" data-tab="recall" type="button">召回</button>
         <button class="index-tab" data-tab="settings" type="button">设置</button>
@@ -2716,6 +2794,7 @@
                 <span style="background:#EAD7D5;"></span>
                 <span style="background:#DCE6DE;"></span>
                 <span style="background:#E6DFD0;"></span>
+                <span style="background:#EFE3D2;"></span>
                 <span style="background:#DDE5EC;"></span>
                 <span style="background:#E6DFEC;"></span>
                 <span style="background:#E6E1DA;"></span>
@@ -2846,6 +2925,21 @@ const state = {
   reslicingRecent: false,
   cleaningObLetters: false,
   expandedTrashIds: new Set(),
+  anchorShowClosed: false,
+  anchorExpandedLogs: new Set(),
+  remindMoreOpen: false,
+  remindSnoozeId: null,
+  bucketActivePartId: null,
+  postcardDate: null,
+  postcardMode: "date",
+  postcardMobileChannel: "talk",
+  postcardRightChannel: "code",
+  postcardCalOpen: false,
+  postcardCalYear: Number(TODAY.slice(0, 4)),
+  postcardCalMonth: Number(TODAY.slice(5, 7)),
+  postcardComposeChannel: null,
+  wakePreviewMode: "day",
+  wakePreviewText: "",
 };
 
 const cache = {
@@ -2858,6 +2952,7 @@ const cache = {
   bucketDetails: {},          // doc_id -> bucket detail response
   people: null,               // { people, circles }
   personMentions: {},         // person_id -> mentions array
+  postcards: null,            // dashboard postcards response
   boot: null,                 // { sections, profile_char_counts }
   bootRevisions: {},          // entry_id -> { current_version, revisions }
   recallLogs: null,           // recall-logs response
@@ -2865,6 +2960,8 @@ const cache = {
   trash: null,                // trash items array
   queue: null,                // queue status object
   anchors: [],
+  anchorsClosed: [],
+  anchorFullLogs: {},         // bookmark_id -> full logs array
   reminders: [],
   conflicts: [],
   scopeVersion: 0,
@@ -2881,6 +2978,7 @@ function resetDataCaches(keepMeta = false) {
   cache.bucketDetails = {};
   cache.people = null;
   cache.personMentions = {};
+  cache.postcards = null;
   cache.boot = null;
   cache.bootRevisions = {};
   cache.recallLogs = null;
@@ -2888,6 +2986,8 @@ function resetDataCaches(keepMeta = false) {
   cache.trash = null;
   cache.queue = null;
   cache.anchors = [];
+  cache.anchorsClosed = [];
+  cache.anchorFullLogs = {};
   cache.reminders = [];
   cache.conflicts = [];
   state.bootInitialized = false;
@@ -3195,14 +3295,26 @@ async function loadAnchors() {
   const ver = cache.scopeVersion;
   const res = await apiFetch("/api/v1/bookmark", {
     method: "POST",
-    body: { action: "list", include_dark: isDarkMode(), include_closed: false, limit: 100 },
+    body: { action: "list", include_dark: isDarkMode(), include_closed: true, limit: 100 },
   });
   if (ver !== cache.scopeVersion) return;
   let items = Array.isArray(res?.bookmarks) ? res.bookmarks : [];
   if (isDarkOnly()) items = items.filter(a => a.sensitivity === "dark");
-  cache.anchors = items;
+  cache.anchors = items.filter(a => !a.closed_at && a.status !== "closed");
+  cache.anchorsClosed = items.filter(a => Boolean(a.closed_at) || a.status === "closed");
   updateStickyBadges();
   if (state.stickyOpen === "anchor") renderStickyPopover();
+}
+
+function formatRecurrenceLabel(rec, interval) {
+  const map = { daily: "每天", weekly: "每周", monthly: "每月", yearly: "每年" };
+  if (rec === "every_n_days") return `每 ${Number(interval || 1)} 天`;
+  return map[rec] || "";
+}
+
+function formatScopeLabel(scope) {
+  const map = { global: "全局", talk: "日常 talk", code: "代码 code" };
+  return map[scope] || scope || "全局";
 }
 
 async function loadReminders() {
@@ -3253,7 +3365,7 @@ function renderStickyPopover() {
   pop.classList.add("open");
 
   if (state.stickyOpen === "anchor") {
-    const list = cache.anchors;
+    const list = state.anchorShowClosed ? cache.anchorsClosed : cache.anchors;
     const newForm = state.anchorNewOpen ? `
       <div class="inline-form-card">
         <input id="newAncTitle" class="field-input" style="height:30px;" placeholder="锚点标题（如：着凉恢复中）" />
@@ -3263,13 +3375,20 @@ function renderStickyPopover() {
             <option value="since">天数累计 (since +1)</option>
             <option value="countdown">倒计时 (countdown)</option>
           </select>
-          <input id="newAncDate" class="field-input" style="flex:1;height:30px;" type="date" value="${escapeAttr(TODAY)}" title="起始/目标日期 (anchor_date)" />
+          <select id="newAncScope" class="field-input" style="width:104px;height:30px;" title="作用域 (scope)">
+            <option value="global">全局 global</option>
+            <option value="talk">日常 talk</option>
+            <option value="code">代码 code</option>
+          </select>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
+        <div style="display:flex;gap:6px;">
+          <input id="newAncDate" class="field-input" style="flex:1;height:30px;" type="date" value="${escapeAttr(TODAY)}" title="起始/目标日期 (anchor_date)" />
           <input id="newAncExp" class="field-input" style="flex:1;height:30px;" type="date" title="自动过期日期（可选）" />
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-size:11px;color:var(--ink-muted);">左=起始/目标日 · 右=自动收起日(可选)</span>
           ${isDarkMode() ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;"><input id="newAncDark" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区</label>` : ""}
         </div>
-        <div style="font-size:11px;color:var(--ink-muted);">上方右侧日期 = anchor_date，下方日期 = 自动收起日期（可选）</div>
         <div style="display:flex;gap:6px;justify-content:flex-end;">
           <button class="act-btn" style="height:26px;font-size:11.5px;" type="button" onclick="state.anchorNewOpen=false;renderStickyPopover();">取消</button>
           <button class="act-btn primary" style="height:26px;font-size:11.5px;" type="button" onclick="submitNewAnchor()">创建锚点</button>
@@ -3279,28 +3398,47 @@ function renderStickyPopover() {
 
     pop.innerHTML = `
       <div class="sticky-pop-head">
-        <span class="sticky-pop-title">📌 挂起锚点（每次开机带出，到期或取消才撤）</span>
-        <button type="button" onclick="closeSticky()">✕</button>
+        <span class="sticky-pop-title">📌 挂起锚点</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <div class="seg-toggle" style="height:24px;">
+            <button class="${!state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=false;renderStickyPopover();">进行中 (${cache.anchors.length})</button>
+            <button class="${state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=true;renderStickyPopover();">已收起 (${cache.anchorsClosed.length})</button>
+          </div>
+          <button type="button" onclick="closeSticky()">✕</button>
+        </div>
       </div>
       <div class="sticky-scroll">
         ${list.length ? list.map(a => {
-          const logs = Array.isArray(a.recent_logs) ? a.recent_logs : (Array.isArray(a.logs) ? a.logs : []);
-          const lastLogs = logs.slice(-3);
+          const isExpanded = state.anchorExpandedLogs.has(a.id);
+          const fullLogs = cache.anchorFullLogs[a.id];
+          const baseLogs = Array.isArray(a.recent_logs) ? a.recent_logs : (Array.isArray(a.logs) ? a.logs : []);
+          const shownLogs = (isExpanded && Array.isArray(fullLogs)) ? fullLogs : baseLogs.slice(-3);
+          const totalLogs = Math.max(Number(a.log_count || 0), Array.isArray(fullLogs) ? fullLogs.length : baseLogs.length);
+          const hasMoreLogs = totalLogs > 3 || Boolean(a.has_more_logs);
           const isAppending = state.anchorAppendId === a.id;
+          const isClosed = Boolean(a.closed_at) || a.status === "closed";
           return `
-            <div class="sticky-item ${a.sensitivity === 'dark' ? 'dark-item' : ''}">
+            <div class="sticky-item ${a.sensitivity === 'dark' ? 'dark-item' : ''}" style="${isClosed ? 'opacity:0.74;' : ''}">
               <div class="sticky-item-row">
                 <strong>${a.sensitivity === 'dark' ? '🌙 ' : ''}${escapeHtml(a.title)}</strong>
-                <span class="badge ${a.sensitivity === 'dark' ? 'dark' : 'rose'}">${escapeHtml(formatAnchorBadge(a))}</span>
+                <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
+                  ${a.scope && a.scope !== "global" ? `<span class="badge">${escapeHtml(formatScopeLabel(a.scope))}</span>` : ""}
+                  <span class="badge ${a.sensitivity === 'dark' ? 'dark' : 'rose'}">${isClosed ? "已收起" : escapeHtml(formatAnchorBadge(a))}</span>
+                </div>
               </div>
               ${a.anchor_date || a.expires_at ? `<div style="font-size:11px;color:var(--ink-muted);">${a.anchor_date ? `日期：${escapeHtml(a.anchor_date)}` : ""}${a.anchor_date && a.expires_at ? " · " : ""}${a.expires_at ? `到期：${escapeHtml(String(a.expires_at).slice(0, 10))}` : ""}</div>` : ""}
-              ${a.stale_reminder ? `<div style="font-size:11.5px;color:var(--danger);">⏰ ${escapeHtml(a.stale_reminder)}</div>` : ""}
-              ${lastLogs.length ? `
+              ${a.stale_reminder && !isClosed ? `<div style="font-size:11.5px;color:var(--danger);">⏰ ${escapeHtml(a.stale_reminder)}</div>` : ""}
+              ${shownLogs.length ? `
                 <div class="sticky-log-list">
-                  ${lastLogs.map(lg => `<div>• ${escapeHtml(lg.content || lg.text || "")}${lg.created_at ? ` <span style="color:var(--ink-muted);">(${escapeHtml(String(lg.created_at).slice(5, 16).replace("T", " "))})</span>` : ""}</div>`).join("")}
+                  ${shownLogs.map(lg => `<div>• ${escapeHtml(lg.content || lg.text || "")}${lg.created_at ? ` <span style="color:var(--ink-muted);">(${escapeHtml(String(lg.created_at).slice(5, 16).replace("T", " "))})</span>` : ""}</div>`).join("")}
                 </div>
               ` : ""}
-              ${isAppending ? `
+              ${hasMoreLogs ? `
+                <div style="margin-top:2px;">
+                  <button type="button" style="font-size:11px;color:var(--accent);" onclick="toggleAnchorAllLogs(${jsArg(a.id)})">${isExpanded ? "收起进展 ▴" : `展开全部 ${totalLogs} 条进展 ▾`}</button>
+                </div>
+              ` : ""}
+              ${!isClosed ? (isAppending ? `
                 <div style="display:flex;gap:5px;margin-top:3px;">
                   <input id="ancLogInput" class="field-input" style="flex:1;height:28px;font-size:12px;" placeholder="写一条新进展…" onkeydown="if(event.key==='Enter') submitAnchorLog(${jsArg(a.id)})" />
                   <button class="act-btn primary" style="height:28px;font-size:11.5px;" type="button" onclick="submitAnchorLog(${jsArg(a.id)})">追加</button>
@@ -3311,13 +3449,13 @@ function renderStickyPopover() {
                   <button type="button" onclick="openAnchorAppend(${jsArg(a.id)})">+ 追加进展</button>
                   <button type="button" onclick="closeAnchor(${jsArg(a.id)})">取消收起</button>
                 </div>
-              `}
+              `) : ""}
             </div>
           `;
-        }).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);padding:10px 0;">暂无挂起锚点</div>`}
+        }).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);padding:10px 0;">${state.anchorShowClosed ? "暂无已收起的历史锚点" : "暂无挂起锚点"}</div>`}
       </div>
       ${newForm}
-      ${!state.anchorNewOpen ? `
+      ${!state.anchorNewOpen && !state.anchorShowClosed ? `
         <div style="display:flex;gap:6px;margin-top:6px;">
           <button class="act-btn" style="flex:1;justify-content:center;" type="button" onclick="state.anchorNewOpen=true;renderStickyPopover();">+ 新建锚点</button>
         </div>
@@ -3328,7 +3466,7 @@ function renderStickyPopover() {
     const defaultDue = addDays(TODAY, 1);
     pop.innerHTML = `
       <div class="sticky-pop-head">
-        <span class="sticky-pop-title">🔔 提醒事项（支持提前 N 天预告）</span>
+        <span class="sticky-pop-title">🔔 提醒事项（支持周期与提前预告）</span>
         <button type="button" onclick="closeSticky()">✕</button>
       </div>
       <div class="sticky-scroll">
@@ -3336,6 +3474,9 @@ function renderStickyPopover() {
           const done = Boolean(r.completed_at);
           const dueDay = r.due_at ? String(r.due_at).slice(0, 10) : "";
           const inLead = Boolean(r.is_lead_preview);
+          const recLbl = r.recurrence ? formatRecurrenceLabel(r.recurrence, r.recurrence_interval) : "";
+          const snoozed = r.snoozed_until ? formatShortTime(r.snoozed_until) : "";
+          const snoozeOpen = state.remindSnoozeId === r.id;
           return `
             <div class="sticky-item ${r.sensitivity === 'dark' ? 'dark-item' : ''}" style="${done ? 'opacity:0.55;text-decoration:line-through;' : ''}">
               <div class="sticky-item-row">
@@ -3343,12 +3484,24 @@ function renderStickyPopover() {
                   <input type="checkbox" ${done ? "checked disabled" : ""} onchange="completeReminder(${jsArg(r.id)})" />
                   <span style="word-break:break-word;">${r.sensitivity === 'dark' ? '🌙 ' : ''}${escapeHtml(r.title)}</span>
                 </label>
-                <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+                  ${recLbl ? `<span class="badge ok">${escapeHtml(recLbl)}</span>` : ""}
                   ${dueDay ? `<span class="badge ${inLead ? 'rose' : ''}">${escapeHtml(dueDay.slice(5))}</span>` : ""}
+                  ${!done ? `<button type="button" style="font-size:11px;color:var(--ink-muted);padding:2px 4px;" title="延后提醒" onclick="toggleRemindSnooze(${jsArg(r.id)})">延后</button>` : ""}
                   <button type="button" style="font-size:11px;color:var(--ink-muted);padding:2px 4px;" title="删除提醒" onclick="deleteReminder(${jsArg(r.id)})">✕</button>
                 </div>
               </div>
-              ${inLead ? `<div style="font-size:11.5px;color:var(--accent);">⏰ 提前 ${Number(r.lead_days || 0)} 天预告中（还有 ${Number(r.days_until_due || 1)} 天到期）</div>` : ""}
+              ${r.notes ? `<div style="font-size:11.5px;color:var(--ink-soft);padding-left:22px;white-space:pre-wrap;">${escapeHtml(r.notes)}</div>` : ""}
+              ${snoozed ? `<div style="font-size:11px;color:var(--ink-muted);padding-left:22px;">💤 已延后至 ${escapeHtml(snoozed)}</div>` : ""}
+              ${inLead ? `<div style="font-size:11.5px;color:var(--accent);padding-left:22px;">⏰ 提前 ${Number(r.lead_days || 0)} 天预告中（还有 ${Number(r.days_until_due || 1)} 天到期）</div>` : ""}
+              ${snoozeOpen && !done ? `
+                <div style="display:flex;gap:5px;flex-wrap:wrap;padding-left:22px;margin-top:4px;">
+                  <button class="act-btn" style="height:24px;font-size:11px;" type="button" onclick="snoozeReminder(${jsArg(r.id)}, {snooze_hours: 1})">+1 小时</button>
+                  <button class="act-btn" style="height:24px;font-size:11px;" type="button" onclick="snoozeReminder(${jsArg(r.id)}, {snooze_days: 1})">明天</button>
+                  <button class="act-btn" style="height:24px;font-size:11px;" type="button" onclick="snoozeReminder(${jsArg(r.id)}, {snooze_days: 3})">+3 天</button>
+                  <button class="act-btn" style="height:24px;font-size:11px;" type="button" onclick="state.remindSnoozeId=null;renderStickyPopover();">取消</button>
+                </div>
+              ` : ""}
             </div>
           `;
         }).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);padding:10px 0;">暂无提醒事项</div>`}
@@ -3357,12 +3510,26 @@ function renderStickyPopover() {
         <input id="newRemTitle" class="field-input" style="height:30px;" placeholder="新提醒标题…" onkeydown="if(event.key==='Enter') addQuickReminder()" />
         <div style="display:flex;gap:6px;align-items:center;">
           <input id="newRemDate" class="field-input" style="flex:1;height:30px;" type="date" value="${escapeAttr(defaultDue)}" title="到期日期" />
-          <input id="newRemLead" class="field-input" style="width:66px;height:30px;" type="number" min="0" max="60" value="0" title="提前几天预告 (lead_days)" />
+          <input id="newRemLead" class="field-input" style="width:62px;height:30px;" type="number" min="0" max="60" value="0" title="提前几天预告 (lead_days)" />
           <button class="act-btn primary" type="button" onclick="addQuickReminder()">+ 加提醒</button>
         </div>
+        ${state.remindMoreOpen ? `
+          <div style="display:flex;gap:6px;align-items:center;">
+            <select id="newRemRec" class="field-input" style="flex:1;height:28px;font-size:12px;" onchange="const n=document.getElementById('newRemRecN');if(n)n.style.display=this.value==='every_n_days'?'':'none';">
+              <option value="">不重复（一次性）</option>
+              <option value="daily">每天重复</option>
+              <option value="weekly">每周重复</option>
+              <option value="monthly">每月重复</option>
+              <option value="yearly">每年重复</option>
+              <option value="every_n_days">每 N 天重复</option>
+            </select>
+            <input id="newRemRecN" class="field-input" style="width:62px;height:28px;font-size:12px;display:none;" type="number" min="1" max="365" value="3" title="间隔天数" />
+          </div>
+          <input id="newRemNotes" class="field-input" style="height:28px;font-size:12px;" placeholder="备注（可选）…" />
+        ` : ""}
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--ink-muted);">
-          <span>数字 = 提前几天预告 (lead_days)</span>
-          ${isDarkMode() ? `<label style="display:inline-flex;align-items:center;gap:4px;"><input id="newRemDark" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区</label>` : ""}
+          <button type="button" style="color:var(--accent);font-size:11.5px;" onclick="state.remindMoreOpen=!state.remindMoreOpen;renderStickyPopover();">${state.remindMoreOpen ? "收起更多 ▴" : "更多（周期/备注）▾"}</button>
+          ${isDarkMode() ? `<label style="display:inline-flex;align-items:center;gap:4px;"><input id="newRemDark" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区</label>` : `<span>数字 = 提前预告天数</span>`}
         </div>
       </div>
     `;
@@ -3451,16 +3618,39 @@ window.closeAnchor = async id => {
   }
 };
 
+window.toggleAnchorAllLogs = async id => {
+  if (state.anchorExpandedLogs.has(id)) {
+    state.anchorExpandedLogs.delete(id);
+    renderStickyPopover();
+    return;
+  }
+  state.anchorExpandedLogs.add(id);
+  try {
+    const res = await apiFetch("/api/v1/bookmark", {
+      method: "POST",
+      body: { action: "list", bookmark_id: id, include_dark: isDarkMode(), include_closed: true },
+    });
+    const bm = (Array.isArray(res?.bookmarks) && res.bookmarks[0]) || res?.bookmark || null;
+    if (bm && Array.isArray(bm.logs)) {
+      cache.anchorFullLogs[id] = bm.logs;
+    }
+  } catch (e) {
+    if (e.status !== 401) showToast("读取全部进展失败：" + e.message);
+  }
+  if (state.stickyOpen === "anchor") renderStickyPopover();
+};
+
 window.submitNewAnchor = async () => {
   const title = (document.getElementById("newAncTitle")?.value || "").trim();
   if (!title) { showToast("请输入锚点标题"); return; }
   const kind = document.getElementById("newAncKind")?.value || "ongoing";
+  const scope = document.getElementById("newAncScope")?.value || "global";
   const anchorDate = (document.getElementById("newAncDate")?.value || "").trim();
   const expiresAt = (document.getElementById("newAncExp")?.value || "").trim();
   const darkChecked = Boolean(document.getElementById("newAncDark")?.checked);
   const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
 
-  const body = { action: "upsert", title, kind, sensitivity, include_dark: isDarkMode() };
+  const body = { action: "upsert", title, kind, scope, sensitivity, include_dark: isDarkMode() };
   if (kind !== "ongoing" && anchorDate) body.anchor_date = anchorDate;
   if (expiresAt) body.expires_at = expiresAt;
   try {
@@ -3470,6 +3660,25 @@ window.submitNewAnchor = async () => {
     showToast("已新建锚点");
   } catch (e) {
     showToast("创建锚点失败：" + e.message);
+  }
+};
+
+window.toggleRemindSnooze = id => {
+  state.remindSnoozeId = state.remindSnoozeId === id ? null : id;
+  renderStickyPopover();
+};
+
+window.snoozeReminder = async (id, opts) => {
+  try {
+    await apiFetch("/api/v1/remind", {
+      method: "POST",
+      body: { action: "snooze", reminder_id: id, include_dark: isDarkMode(), ...opts },
+    });
+    state.remindSnoozeId = null;
+    await loadReminders();
+    showToast("已延后提醒");
+  } catch (e) {
+    showToast("延后失败：" + e.message);
   }
 };
 
@@ -3521,12 +3730,21 @@ window.addQuickReminder = async () => {
   if (!title) { showToast("请输入提醒标题"); return; }
   const dueDate = (document.getElementById("newRemDate")?.value || "").trim();
   const lead = Math.max(0, Number(document.getElementById("newRemLead")?.value) || 0);
+  const rec = (document.getElementById("newRemRec")?.value || "").trim();
+  const recN = Math.max(1, Number(document.getElementById("newRemRecN")?.value) || 1);
+  const notes = (document.getElementById("newRemNotes")?.value || "").trim();
   const darkChecked = Boolean(document.getElementById("newRemDark")?.checked);
   const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
   const body = { action: "upsert", title, lead_days: lead, sensitivity, include_dark: isDarkMode() };
   if (dueDate) body.due_at = `${dueDate}T09:00:00`;
+  if (rec) {
+    body.recurrence = rec;
+    if (rec === "every_n_days") body.recurrence_interval = recN;
+  }
+  if (notes) body.notes = notes;
   try {
     await apiFetch("/api/v1/remind", { method: "POST", body });
+    state.remindMoreOpen = false;
     await loadReminders();
     if (state.tab === "daily") {
       cache.calendars = {};
@@ -3536,7 +3754,7 @@ window.addQuickReminder = async () => {
       delete cache.days[state.selectedDate];
       await loadDayDetail(state.selectedDate);
     }
-    showToast(lead > 0 ? `已添加提醒（提前 ${lead} 天预告）` : "已添加提醒");
+    showToast(rec ? `已添加${formatRecurrenceLabel(rec, recN)}提醒` : (lead > 0 ? `已添加提醒（提前 ${lead} 天预告）` : "已添加提醒"));
   } catch (e) {
     showToast("添加提醒失败：" + e.message);
   }
@@ -4224,7 +4442,7 @@ function renderDayDrawer(dateStr) {
         <div class="prose-flow ${state.highlightOn ? '' : 'plain-mode'}">
           ${parts.map((p, idx) => `
             <div class="part-block" onclick="selectPart(${jsArg(p.part_id)})">
-              <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${activePart && activePart.part_id === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star">★</span>` : ""}${escapeHtml(formatDisplayPartText(p.text, dateStr))}</span>
+              <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${activePart && activePart.part_id === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star" title="记牢一点">★</span>` : ""}${p.is_verbatim ? `<span class="inline-verbatim" title="关键原话">❝</span>` : ""}${p.is_playful ? `<span class="inline-playful" title="玩笑 / 非字面事实">☺</span>` : ""}${escapeHtml(formatDisplayPartText(p.text, dateStr))}</span>
             </div>
             ${activePart && activePart.part_id === p.part_id ? `
               <div class="part-inspector">
@@ -4233,10 +4451,18 @@ function renderDayDrawer(dateStr) {
                     <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(activePart.part_id)})" title="复制片段 ID：${escapeAttr(activePart.part_id)}"># 复制片段 ID</button>
                     ${activePart.sensitivity === "dark" ? `<span class="badge dark">🌙 暗区</span>` : `<span class="badge ok">☀ 明区</span>`}
                     <span class="badge">${activePart.allow_resurface ? "允许浮现" : "已静默"}</span>
+                    ${activePart.is_verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                    ${activePart.is_playful ? `<span class="badge">☺ 玩笑</span>` : ""}
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     <button class="act-btn ${activePart.keep_longer ? 'starred' : ''}" type="button" onclick="togglePartStar(${jsArg(dateStr)}, ${jsArg(activePart.part_id)})">
                       ${activePart.keep_longer ? "★ 已记牢" : "☆ 记牢这一条"}
+                    </button>
+                    <button class="act-btn ${activePart.is_verbatim ? 'primary' : ''}" type="button" onclick="togglePartFlag(${jsArg(dateStr)}, ${jsArg(activePart.part_id)}, 'is_verbatim')">
+                      ${activePart.is_verbatim ? "❝ 已标原话" : "❝ 标为原话"}
+                    </button>
+                    <button class="act-btn ${activePart.is_playful ? 'primary' : ''}" type="button" onclick="togglePartFlag(${jsArg(dateStr)}, ${jsArg(activePart.part_id)}, 'is_playful')">
+                      ${activePart.is_playful ? "☺ 已标玩笑" : "☺ 标为玩笑"}
                     </button>
                     <button class="act-btn" type="button" onclick="togglePartResurface(${jsArg(dateStr)}, ${jsArg(activePart.part_id)})">
                       ${activePart.allow_resurface ? "关闭自动浮现" : "恢复自动浮现"}
@@ -4714,6 +4940,24 @@ window.togglePartResurface = async (dateStr, pid) => {
   }
 };
 
+window.togglePartFlag = async (dateStr, pid, flagName) => {
+  const found = findDayPart(dateStr, pid);
+  if (!found) return;
+  const nextVal = !found.part[flagName];
+  try {
+    const updated = await apiFetch(`/api/v1/dashboard/parts/${encodeURIComponent(pid)}`, {
+      method: "PATCH",
+      body: { [flagName]: nextVal, include_dark: isDarkMode() },
+    });
+    Object.assign(found.part, updated);
+    renderDayDrawer(dateStr);
+    if (flagName === "is_verbatim") showToast(nextVal ? "已标 ❝ 关键原话" : "已取消原话标记");
+    else if (flagName === "is_playful") showToast(nextVal ? "已标 ☺ 玩笑" : "已取消玩笑标记");
+  } catch (e) {
+    showToast("更新失败：" + e.message);
+  }
+};
+
 window.removeCue = async (dateStr, pid, idx) => {
   const found = findDayPart(dateStr, pid);
   if (!found) return;
@@ -4889,14 +5133,31 @@ function renderBucketDetailInner(detail, isDrawer = false) {
 
     <div>
       <div class="prose-header">
-        <span class="prose-title">桶内时间线 · ${allParts.length} 个切片（点某段标 ★ 记牢）</span>
+        <span class="prose-title">桶内时间线 · ${allParts.length} 个切片（点某段可标 ★ / ❝ / ☺）</span>
         <button class="mini-tool ${state.highlightOn ? 'active' : ''}" type="button" onclick="toggleHighlight()">${state.highlightOn ? "荧光笔：开" : "荧光笔：关"}</button>
       </div>
       <div class="prose-flow ${state.highlightOn ? '' : 'plain-mode'}">
         ${allParts.length ? allParts.map((p, idx) => `
-          <div class="part-block" onclick="toggleBucketPartStar(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)})">
-            <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''}">${p.keep_longer ? `<span class="inline-star">★</span>` : ""}${escapeHtml(p.text)}</span>
+          <div class="part-block" onclick="selectBucketPart(${jsArg(p.part_id)})">
+            <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${state.bucketActivePartId === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star" title="记牢一点">★</span>` : ""}${p.is_verbatim ? `<span class="inline-verbatim" title="关键原话">❝</span>` : ""}${p.is_playful ? `<span class="inline-playful" title="玩笑 / 非字面事实">☺</span>` : ""}${escapeHtml(p.text)}</span>
           </div>
+          ${state.bucketActivePartId === p.part_id ? `
+            <div class="part-inspector">
+              <div class="inspector-row">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  ${p.sensitivity === "dark" ? `<span class="badge dark">🌙 暗区</span>` : `<span class="badge ok">☀ 明区</span>`}
+                  ${p.is_verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                  ${p.is_playful ? `<span class="badge">☺ 玩笑</span>` : ""}
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="act-btn ${p.keep_longer ? 'starred' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'keep_longer')">${p.keep_longer ? "★ 已记牢" : "☆ 记牢"}</button>
+                  <button class="act-btn ${p.is_verbatim ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_verbatim')">${p.is_verbatim ? "❝ 已标原话" : "❝ 原话"}</button>
+                  <button class="act-btn ${p.is_playful ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_playful')">${p.is_playful ? "☺ 已标玩笑" : "☺ 玩笑"}</button>
+                  <button class="act-btn" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'allow_resurface')">${p.allow_resurface ? "关浮现" : "开浮现"}</button>
+                </div>
+              </div>
+            </div>
+          ` : ""}
         `).join("") : `<div style="font-size:13px;color:var(--ink-muted);">桶内还没有正文切片，点上方「修改」添加内容。</div>`}
       </div>
     </div>
@@ -5149,7 +5410,12 @@ window.undoBucketEdit = async docId => {
   }
 };
 
-window.toggleBucketPartStar = async (docId, partId) => {
+window.selectBucketPart = partId => {
+  state.bucketActivePartId = state.bucketActivePartId === partId ? null : partId;
+  refreshBucketViewSync();
+};
+
+window.toggleBucketPartFlag = async (docId, partId, flagName) => {
   const detail = cache.bucketDetails[docId];
   if (!detail) return;
   let part = null;
@@ -5158,19 +5424,24 @@ window.toggleBucketPartStar = async (docId, partId) => {
     if (part) break;
   }
   if (!part) return;
-  const nextVal = !part.keep_longer;
+  const nextVal = !part[flagName];
   try {
     const updated = await apiFetch(`/api/v1/dashboard/parts/${encodeURIComponent(partId)}`, {
       method: "PATCH",
-      body: { keep_longer: nextVal, include_dark: isDarkMode() },
+      body: { [flagName]: nextVal, include_dark: isDarkMode() },
     });
     Object.assign(part, updated);
     refreshBucketViewSync();
-    showToast(nextVal ? "已标 ★ 记牢" : "已取消 ★");
+    if (flagName === "keep_longer") showToast(nextVal ? "已标 ★ 记牢" : "已取消 ★");
+    else if (flagName === "is_verbatim") showToast(nextVal ? "已标 ❝ 关键原话" : "已取消原话标记");
+    else if (flagName === "is_playful") showToast(nextVal ? "已标 ☺ 玩笑" : "已取消玩笑标记");
+    else if (flagName === "allow_resurface") showToast(nextVal ? "已恢复自动浮现" : "已关闭自动浮现");
   } catch (e) {
     showToast("更新失败：" + e.message);
   }
 };
+
+window.toggleBucketPartStar = (docId, partId) => toggleBucketPartFlag(docId, partId, "keep_longer");
 
 window.toggleBucketArchive = async docId => {
   const detail = cache.bucketDetails[docId];
@@ -6062,6 +6333,295 @@ window.deletePerson = async id => {
 };
 
 /* =========================================================
+   4.5 Tab: Postcards (Split talk / code + Mini Calendar + Seq #)
+   ========================================================= */
+async function loadPostcards(force = false) {
+  const ver = cache.scopeVersion;
+  if (!force && cache.postcards !== null) {
+    renderPostcardsPagesSync();
+    return;
+  }
+  const params = new URLSearchParams({
+    include_dark: String(isDarkMode()),
+    dark_only: String(isDarkOnly()),
+    mode: state.postcardMode || "date",
+  });
+  if (state.postcardMode !== "active" && state.postcardDate) {
+    params.set("date", state.postcardDate);
+  }
+  if (!cache.postcards) {
+    document.getElementById("pageLeft").innerHTML = `<div class="page-heading"><span>留话 · talk</span></div><div class="loading-hint">正在翻阅跨窗口留话…</div>`;
+    document.getElementById("pageRight").innerHTML = `<div class="page-heading"><span>留话 · code</span></div><div class="loading-hint">正在翻阅跨窗口留话…</div>`;
+  }
+  try {
+    const res = await apiFetch(`/api/v1/dashboard/postcards?${params.toString()}`);
+    if (ver !== cache.scopeVersion) return;
+    cache.postcards = res;
+    if (res && res.active_date && (!state.postcardDate || state.postcardMode === "date")) {
+      state.postcardDate = res.active_date;
+      const [y, m] = res.active_date.split("-").map(Number);
+      if (y && m && !state.postcardCalOpen) {
+        state.postcardCalYear = y;
+        state.postcardCalMonth = m;
+      }
+    }
+    if (state.tab === "postcards") renderPostcardsPagesSync();
+  } catch (e) {
+    if (e.status !== 401) showToast("加载留话失败：" + e.message);
+  }
+}
+
+function renderPostcardMiniCalHtml(data) {
+  const y = state.postcardCalYear;
+  const m = state.postcardCalMonth;
+  const dateMap = new Map((data?.dates_with_postcards || []).map(d => [d.date, d]));
+  const activeDate = (data && data.active_date) || state.postcardDate || TODAY;
+  const weeks = buildMonthWeeks(y, m);
+  const dayButtons = weeks.flatMap(w => w.days).map(d => {
+    if (!d) return `<span></span>`;
+    const info = dateMap.get(d);
+    const isSel = state.postcardMode === "date" && d === activeDate;
+    const tip = info ? `${d}：共 ${info.total} 张（talk ${info.talk} / code ${info.code}）` : d;
+    return `<button class="rcal-day ${isSel ? 'selected' : ''} ${info ? 'has-log' : ''}" type="button" title="${escapeAttr(tip)}" onclick="pickPostcardDate(${jsArg(d)})">${Number(d.slice(8))}</button>`;
+  }).join("");
+  const latestDate = (data?.dates_with_postcards || []).length
+    ? data.dates_with_postcards[data.dates_with_postcards.length - 1].date
+    : TODAY;
+
+  return `
+    <div class="rcal-head">
+      <button class="round-btn icon-only" style="height:24px;width:24px;" type="button" onclick="shiftPostcardCalMonth(-1)">←</button>
+      <span class="rcal-title" style="cursor:default;">${y}年 ${m}月</span>
+      <button class="round-btn icon-only" style="height:24px;width:24px;" type="button" onclick="shiftPostcardCalMonth(1)">→</button>
+    </div>
+    <div class="rcal-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+    <div class="rcal-grid">${dayButtons}</div>
+    <div style="margin-top:8px;padding-top:6px;border-top:1px dashed var(--paper-border);display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--ink-muted);gap:6px;">
+      <span>圆点 = 当天有留话</span>
+      <div style="display:flex;gap:8px;">
+        <button style="color:var(--accent);font-weight:600;" type="button" onclick="pickPostcardDate(${jsArg(latestDate)})">最近一天</button>
+        <button style="color:var(--accent);font-weight:600;" type="button" onclick="pickPostcardDate(${jsArg(TODAY)})">回今天</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderPostcardCardsHtml(items, channel) {
+  const composeOpen = state.postcardComposeChannel === channel;
+  const composerHtml = composeOpen ? `
+    <div class="pc-composer">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <strong style="font-size:13px;">写一张留话到「${escapeHtml(channel)}」频道</strong>
+        ${isDarkMode() ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;"><input id="pcDarkChk" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区留话</label>` : ""}
+      </div>
+      <textarea id="pcComposeText" class="edit-textarea" style="min-height:110px;font-size:14px;" placeholder="写给下个窗口的完整交接、提醒或想留的话…"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button class="act-btn" type="button" onclick="state.postcardComposeChannel=null;renderPostcardsPagesSync();">取消</button>
+        <button class="act-btn primary" type="button" onclick="submitNewPostcard(${jsArg(channel)})">寄出留话</button>
+      </div>
+    </div>
+  ` : "";
+
+  const listHtml = items.length ? items.map(p => {
+    const isArchived = Boolean(p.archived_at);
+    return `
+      <article class="pc-card ${p.sensitivity === 'dark' ? 'dark-item' : ''} ${isArchived ? 'archived-item' : ''}">
+        <div class="pc-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pc-seq">#${Number(p.seq_no || 0)}</span>
+            ${p.sensitivity === "dark" ? `<span class="badge dark">🌙 暗区</span>` : ""}
+            <span class="badge ${isArchived ? '' : 'ok'}">${isArchived ? "已归档" : "待交接"}</span>
+            <span style="font-size:11.5px;color:var(--ink-muted);">${escapeHtml(formatShortTime(p.created_at))}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <button class="id-icon-btn" style="height:22px;font-size:10.5px;" type="button" onclick="copyId(${jsArg(p.id)})" title="复制留话 ID：${escapeAttr(p.id)}">#</button>
+            ${!isArchived ? `<button class="act-btn" style="height:24px;font-size:11.5px;" type="button" onclick="archivePostcard(${jsArg(p.id)})">归档</button>` : ""}
+          </div>
+        </div>
+        <div class="pc-body">${escapeHtml(p.content)}</div>
+      </article>
+    `;
+  }).join("") : `
+    <div style="padding:26px 12px;text-align:center;color:var(--ink-muted);font-size:13px;border:1px dashed var(--paper-border);border-radius:12px;">
+      ${state.postcardMode === "active"
+        ? `「${escapeHtml(channel)}」频道目前没有待交接留话`
+        : `${escapeHtml(state.postcardDate || TODAY)}「${escapeHtml(channel)}」频道暂无留话`}
+    </div>
+  `;
+
+  return `${composerHtml}<div class="pc-list">${listHtml}</div>`;
+}
+
+function renderPostcardsPagesSync() {
+  const data = cache.postcards || {
+    mode: state.postcardMode,
+    active_date: state.postcardDate || TODAY,
+    channels: ["talk", "code"],
+    unarchived_counts: { talk: 0, code: 0, other: 0, total: 0 },
+    dates_with_postcards: [],
+    postcards: [],
+  };
+  const compact = isCompactView();
+  const activeDate = data.active_date || state.postcardDate || TODAY;
+  const allShown = Array.isArray(data.postcards) ? data.postcards : [];
+  const channels = Array.isArray(data.channels) && data.channels.length ? data.channels : ["talk", "code"];
+  const extraChannels = channels.filter(c => c !== "talk" && c !== "code");
+  if (!channels.includes(state.postcardMobileChannel)) state.postcardMobileChannel = "talk";
+  if (state.postcardRightChannel !== "code" && !extraChannels.includes(state.postcardRightChannel)) {
+    state.postcardRightChannel = "code";
+  }
+
+  const unarch = data.unarchived_counts || { talk: 0, code: 0, other: 0, total: 0 };
+  const dateNavHtml = `
+    <div class="pc-toolbar">
+      <div class="pc-cal-wrap">
+        <button class="act-btn ${state.postcardMode === 'date' ? 'primary' : ''}" type="button" onclick="togglePostcardCal()">
+          📅 ${escapeHtml(activeDate)} ▾
+        </button>
+        <button class="act-btn ${state.postcardMode === 'active' ? 'primary' : ''}" type="button" onclick="togglePostcardActiveMode()">
+          待交接 (${Number(unarch.total || 0)})
+        </button>
+        ${state.postcardCalOpen ? `<div class="recall-cal-popover">${renderPostcardMiniCalHtml(data)}</div>` : ""}
+      </div>
+    </div>
+  `;
+
+  if (compact) {
+    const ch = state.postcardMobileChannel;
+    const chItems = allShown.filter(p => p.channel === ch);
+    document.getElementById("pageLeft").innerHTML = `
+      <div class="page-heading" style="margin-bottom:10px;">
+        <span>跨窗口留话</span>
+        <button class="act-btn primary" type="button" onclick="openPostcardComposer(${jsArg(ch)})">+ 写留话</button>
+      </div>
+      ${dateNavHtml}
+      <div class="filter-pills" style="margin-bottom:10px;">
+        ${channels.map(c => {
+          const cnt = allShown.filter(p => p.channel === c).length;
+          const icon = c === "talk" ? "✉️ " : (c === "code" ? "💻 " : "🏷 ");
+          return `<button class="pill-btn ${ch === c ? 'active' : ''}" type="button" onclick="state.postcardMobileChannel=${jsArg(c)};state.postcardComposeChannel=null;renderPostcardsPagesSync();">${icon}${escapeHtml(c)} (${cnt})</button>`;
+        }).join("")}
+      </div>
+      ${renderPostcardCardsHtml(chItems, ch)}
+    `;
+    document.getElementById("pageRight").innerHTML = "";
+    return;
+  }
+
+  const talkItems = allShown.filter(p => p.channel === "talk");
+  const rightCh = state.postcardRightChannel || "code";
+  const rightItems = allShown.filter(p => p.channel === rightCh);
+
+  document.getElementById("pageLeft").innerHTML = `
+    <div class="page-heading" style="margin-bottom:10px;">
+      <span>✉️ talk · 日常留话<button class="info-hint" type="button" data-tip="左页日常 talk、右页写代码 code；编号按写入先后固定递增，点顶部日历可跳转任意日期">?</button></span>
+      <button class="act-btn primary" type="button" onclick="openPostcardComposer('talk')">+ 写 talk 留话</button>
+    </div>
+    ${dateNavHtml}
+    ${renderPostcardCardsHtml(talkItems, "talk")}
+  `;
+
+  document.getElementById("pageRight").innerHTML = `
+    <div class="page-heading" style="margin-bottom:10px;">
+      <span>${rightCh === "code" ? "💻 code · 代码留话" : `🏷 ${escapeHtml(rightCh)} · 留话`}</span>
+      <div style="display:flex;gap:6px;align-items:center;">
+        ${extraChannels.length ? `
+          <select class="mini-tool" onchange="state.postcardRightChannel=this.value;state.postcardComposeChannel=null;renderPostcardsPagesSync();">
+            <option value="code" ${rightCh === "code" ? "selected" : ""}>code</option>
+            ${extraChannels.map(c => `<option value="${escapeAttr(c)}" ${rightCh === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+          </select>
+        ` : ""}
+        <button class="act-btn primary" type="button" onclick="openPostcardComposer(${jsArg(rightCh)})">+ 写 ${escapeHtml(rightCh)} 留话</button>
+      </div>
+    </div>
+    <div style="font-size:12px;color:var(--ink-muted);margin-bottom:10px;">
+      ${state.postcardMode === "active"
+        ? `当前展示所有待交接留话（未归档会在下次开机带给 AI）`
+        : `当前日期：${escapeHtml(activeDate)} · 本页 ${rightItems.length} 条`}
+    </div>
+    ${renderPostcardCardsHtml(rightItems, rightCh)}
+  `;
+}
+
+window.togglePostcardCal = () => {
+  state.postcardCalOpen = !state.postcardCalOpen;
+  if (state.postcardCalOpen) {
+    const base = state.postcardDate || (cache.postcards && cache.postcards.active_date) || TODAY;
+    const [y, m] = base.split("-").map(Number);
+    if (y && m) { state.postcardCalYear = y; state.postcardCalMonth = m; }
+  }
+  renderPostcardsPagesSync();
+};
+
+window.shiftPostcardCalMonth = delta => {
+  const nxt = delta > 0
+    ? nextMonth(state.postcardCalYear, state.postcardCalMonth)
+    : prevMonth(state.postcardCalYear, state.postcardCalMonth);
+  state.postcardCalYear = nxt.year;
+  state.postcardCalMonth = nxt.month;
+  renderPostcardsPagesSync();
+};
+
+window.pickPostcardDate = d => {
+  state.postcardMode = "date";
+  state.postcardDate = d;
+  state.postcardCalOpen = false;
+  cache.postcards = null;
+  loadPostcards(true);
+};
+
+window.togglePostcardActiveMode = () => {
+  state.postcardMode = state.postcardMode === "active" ? "date" : "active";
+  state.postcardCalOpen = false;
+  cache.postcards = null;
+  loadPostcards(true);
+};
+
+window.openPostcardComposer = ch => {
+  state.postcardComposeChannel = state.postcardComposeChannel === ch ? null : ch;
+  renderPostcardsPagesSync();
+  requestAnimationFrame(() => {
+    const ta = document.getElementById("pcComposeText");
+    if (ta) ta.focus();
+  });
+};
+
+window.submitNewPostcard = async channel => {
+  const content = (document.getElementById("pcComposeText")?.value || "").trim();
+  if (!content) { showToast("先写点留话内容吧"); return; }
+  const darkChecked = Boolean(document.getElementById("pcDarkChk")?.checked);
+  const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
+  try {
+    await apiFetch("/api/v1/postcard", {
+      method: "POST",
+      body: { action: "write", channel, content, sensitivity, include_dark: isDarkMode() },
+    });
+    state.postcardComposeChannel = null;
+    state.postcardMode = "date";
+    state.postcardDate = TODAY;
+    cache.postcards = null;
+    await loadPostcards(true);
+    showToast(`已寄出到「${channel}」频道`);
+  } catch (e) {
+    showToast("寄出留话失败：" + e.message);
+  }
+};
+
+window.archivePostcard = async postcardId => {
+  try {
+    await apiFetch("/api/v1/postcard", {
+      method: "POST",
+      body: { action: "archive", postcard_id: postcardId, include_dark: isDarkMode() },
+    });
+    cache.postcards = null;
+    await loadPostcards(true);
+    showToast("已归档（仍保留在历史里，下次开机不再重复带出）");
+  } catch (e) {
+    showToast("归档失败：" + e.message);
+  }
+};
+
+/* =========================================================
    5. Tab 4: Boot Sections (Continuous Handbook + Revisions)
    ========================================================= */
 async function loadBoot(force = false) {
@@ -6177,6 +6737,7 @@ function renderBootPagesSync() {
       <div class="page-heading" style="margin-bottom:12px;">
         <span>开机底色<button class="info-hint" type="button" data-tip="支持同时展开多个小节，保留近 30 版历史随时恢复">?</button></span>
         <div style="display:flex;gap:6px;">
+          <button class="act-btn" type="button" onclick="openWakePreviewDrawer()">👁 预览开机</button>
           <button class="act-btn" type="button" onclick="toggleAllBoots()">${allExpanded ? "全部收起" : "全部展开"}</button>
           <button class="act-btn primary" type="button" onclick="state.bootNewFormOpen=!state.bootNewFormOpen;renderBootPagesSync();">+ 新建</button>
         </div>
@@ -6204,7 +6765,10 @@ function renderBootPagesSync() {
   document.getElementById("pageLeft").innerHTML = `
     <div class="page-heading" style="margin-bottom:12px;">
       <span>开机底色<button class="info-hint" type="button" data-tip="点左页定位到右页正文，每节可独立折叠并保留近 30 版历史">?</button></span>
-      <button class="act-btn primary" type="button" onclick="state.bootNewFormOpen=!state.bootNewFormOpen;renderBootPagesSync();">+ 新建小节</button>
+      <div style="display:flex;gap:6px;">
+        <button class="act-btn" type="button" onclick="openWakePreviewDrawer()">👁 预览开机</button>
+        <button class="act-btn primary" type="button" onclick="state.bootNewFormOpen=!state.bootNewFormOpen;renderBootPagesSync();">+ 新建小节</button>
+      </div>
     </div>
     ${newFormHtml}
     ${vis.map(s => {
@@ -6250,6 +6814,80 @@ function renderBootPagesSync() {
     }).join("")}
   `;
 }
+
+window.openWakePreviewDrawer = async (modeArg = null) => {
+  const defaultMode = isDarkMode() ? "night" : "day";
+  let mode = modeArg || state.wakePreviewMode || defaultMode;
+  if (mode === "night" && !isDarkMode()) mode = "day";
+  state.wakePreviewMode = mode;
+  state.selectedDate = null;
+  state.selectedWeekKey = null;
+  state.selectedBucketId = null;
+
+  const drawer = document.getElementById("entryDrawer");
+  drawer.style.top = isCompactView() ? "44px" : "76px";
+
+  const renderHeader = (charCount = null, truncated = false) => {
+    document.getElementById("drawerHeader").innerHTML = `
+      <div class="drawer-title-group" style="flex-wrap:wrap;gap:6px;">
+        <span class="drawer-date">👁 开机视野预览</span>
+        <div class="seg-toggle" style="height:26px;">
+          <button class="${mode === 'day' ? 'active' : ''}" type="button" onclick="openWakePreviewDrawer('day')">☀ day</button>
+          <button class="${mode === 'night' ? 'active' : ''}" type="button" ${!isDarkMode() ? 'disabled title="切到夜色模式解锁暗区后可预览"' : ''} onclick="openWakePreviewDrawer('night')">🌙 night</button>
+          <button class="${mode === 'code' ? 'active' : ''}" type="button" onclick="openWakePreviewDrawer('code')">💻 code</button>
+        </div>
+        ${charCount != null ? `<span class="badge ${truncated ? 'warn' : 'ok'}">约 ${charCount} 字${truncated ? " · 已裁剪" : ""}</span>` : ""}
+      </div>
+      <div class="drawer-actions">
+        <button class="act-btn" type="button" onclick="copyWakePreviewText()">复制全文</button>
+        <button class="act-btn" type="button" onclick="closeDrawer()">退出 ✕</button>
+      </div>
+    `;
+  };
+
+  renderHeader(null, false);
+  document.getElementById("drawerBody").innerHTML = `<div class="loading-hint">正在按「${escapeHtml(mode)}」模式模拟 AI 开机视野…</div>`;
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+
+  const ver = cache.scopeVersion;
+  try {
+    const res = await apiFetch("/api/v1/wake", {
+      method: "POST",
+      body: {
+        mode,
+        channel: mode === "code" ? "code" : "talk",
+        lazy_seal: false,
+      },
+    });
+    if (ver !== cache.scopeVersion) return;
+    const text = String(res?.rendered_text || "");
+    const truncated = Boolean(res?.truncated);
+    state.wakePreviewText = text;
+    renderHeader(text.length, truncated);
+    document.getElementById("drawerBody").innerHTML = `
+      <div style="font-size:12px;color:var(--ink-muted);margin-bottom:8px;">
+        以下内容即 AI 调用 <code>wake(mode="${escapeHtml(mode)}")</code> 时实际收到的完整上下文（含静态底色、近 7 天日摘要、近 4 周周摘要、近半年大事年表、锚点/提醒/待交接留话）。
+      </div>
+      <div class="wake-preview-pre">${escapeHtml(text || "（当前开机视野为空）")}</div>
+    `;
+  } catch (e) {
+    if (e.status !== 401) {
+      document.getElementById("drawerBody").innerHTML = `<div class="loading-hint" style="color:var(--danger);">加载开机预览失败：${escapeHtml(e.message)}</div>`;
+    }
+  }
+};
+
+window.copyWakePreviewText = async () => {
+  const txt = state.wakePreviewText || "";
+  if (!txt) { showToast("暂无可复制内容"); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("已复制开机预览全文");
+  } catch (_) {
+    showToast("复制失败，请手动选中复制");
+  }
+};
 
 window.scrollToBootSection = docId => {
   state.expandedBootIds.add(docId);
@@ -7521,6 +8159,7 @@ async function loadCurrentTab(force = false) {
   if (state.tab === "daily") await loadCalendarSpread(force);
   else if (state.tab === "buckets") await loadBuckets(force);
   else if (state.tab === "people") await loadPeople(force);
+  else if (state.tab === "postcards") await loadPostcards(force);
   else if (state.tab === "boot") await loadBoot(force);
   else if (state.tab === "recall") await loadRecallLogs(force);
   else if (state.tab === "settings") await loadSettingsData(force);
@@ -7531,6 +8170,7 @@ function renderCurrentTabSync() {
   if (state.tab === "daily") renderDailyPagesSync();
   else if (state.tab === "buckets") renderBucketsPagesSync();
   else if (state.tab === "people") renderPeoplePagesSync();
+  else if (state.tab === "postcards") renderPostcardsPagesSync();
   else if (state.tab === "boot") renderBootPagesSync();
   else if (state.tab === "recall") renderRecallPagesSync();
   else if (state.tab === "settings") renderSettingsPagesSync();
@@ -7541,6 +8181,7 @@ function switchTab(tab, keepReturn = false) {
   state.tab = tab;
   state.ymOpenSide = null;
   state.recallCalOpen = false;
+  state.postcardCalOpen = false;
   state.editingEntryId = null;
   state.editingEntrySegments = null;
   state.creatingDayEntry = false;
@@ -7688,10 +8329,16 @@ document.addEventListener("click", e => {
       if (state.tab === "recall") renderRecallPagesSync();
     }
   }
+  if (!e.target.closest(".pc-cal-wrap")) {
+    if (state.postcardCalOpen) {
+      state.postcardCalOpen = false;
+      if (state.tab === "postcards") renderPostcardsPagesSync();
+    }
+  }
   const drawer = document.getElementById("entryDrawer");
   if (drawer && drawer.classList.contains("open")) {
     const insideDrawer = e.target.closest("#entryDrawer");
-    const isDrawerTrigger = e.target.closest(".day-cell, .week-btn, .bucket-card, [onclick*='openStarChronicle'], [onclick*='jumpToday'], .search-hit");
+    const isDrawerTrigger = e.target.closest(".day-cell, .week-btn, .bucket-card, [onclick*='openStarChronicle'], [onclick*='openWakePreviewDrawer'], [onclick*='openTrashItemDrawer'], [onclick*='jumpToday'], .search-hit, .drawer-trigger");
     if (!insideDrawer && !isDrawerTrigger) {
       closeDrawer();
     }

@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from rosemary.errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from rosemary.exporter import export_markdown
@@ -935,6 +936,8 @@ def dashboard_patch_part(
     cues: Any = UNSET,
     keep_longer: Any = UNSET,
     allow_resurface: Any = UNSET,
+    is_verbatim: Any = UNSET,
+    is_playful: Any = UNSET,
     include_dark: bool = False,
 ) -> dict[str, Any]:
     cleaned_pid = part_id.strip() if isinstance(part_id, str) else ""
@@ -995,19 +998,41 @@ def dashboard_patch_part(
                     part_sens == "light" and doc_fixed_sens != "dark"
                 )
 
+        seg_flag_updates: dict[str, bool] = {}
         if keep_longer is not UNSET:
             if not isinstance(keep_longer, bool):
                 raise ValidationError("keep_longer must be a boolean", code="invalid_keep_longer")
-            kl_int = 1 if keep_longer else 0
             conn.execute(
                 "UPDATE parts SET keep_longer = ? WHERE id = ?",
-                (kl_int, cleaned_pid),
+                (1 if keep_longer else 0, cleaned_pid),
             )
+            seg_flag_updates["keep_longer"] = bool(keep_longer)
+
+        if is_verbatim is not UNSET:
+            if not isinstance(is_verbatim, bool):
+                raise ValidationError("is_verbatim must be a boolean", code="invalid_is_verbatim")
+            conn.execute(
+                "UPDATE parts SET is_verbatim = ? WHERE id = ?",
+                (1 if is_verbatim else 0, cleaned_pid),
+            )
+            seg_flag_updates["verbatim"] = bool(is_verbatim)
+
+        if is_playful is not UNSET:
+            if not isinstance(is_playful, bool):
+                raise ValidationError("is_playful must be a boolean", code="invalid_is_playful")
+            conn.execute(
+                "UPDATE parts SET is_playful = ? WHERE id = ?",
+                (1 if is_playful else 0, cleaned_pid),
+            )
+            seg_flag_updates["playful"] = bool(is_playful)
+
+        if seg_flag_updates:
             segments = _parse_json_list(row["raw_segments_json"])
             seg_updated = False
             for seg in segments:
                 if isinstance(seg, dict) and seg.get("seg_id") == row["seg_id"]:
-                    seg["keep_longer"] = bool(keep_longer)
+                    for fk, fv in seg_flag_updates.items():
+                        seg[fk] = fv
                     seg_updated = True
             if seg_updated:
                 new_raw = json.dumps(segments, ensure_ascii=False)
@@ -1025,7 +1050,7 @@ def dashboard_patch_part(
                     """,
                     (new_raw, new_sha, now_str, row["entry_id"]),
                 )
-            if row["doc_type"] == "diary" and row["diary_date"]:
+            if keep_longer is not UNSET and row["doc_type"] == "diary" and row["diary_date"]:
                 tracks: tuple[str, ...] = ("light", "full") if part_sens == "light" else ("full",)
                 service._mark_summary_dirty_on_write(
                     conn,
@@ -3382,6 +3407,140 @@ def _days_left(purge_after: str | None, now_dt: datetime, user_tz: str) -> int |
     except (TypeError, ValueError):
         return None
     return max(0, math.ceil((pa_dt - now_dt).total_seconds() / 86400.0))
+
+
+def dashboard_list_postcards(
+    service: RosemaryService,
+    *,
+    include_dark: bool = False,
+    dark_only: bool = False,
+    date_str: str | None = None,
+    mode: str = "date",
+) -> dict[str, Any]:
+    """Return postcards for the Dashboard Postcards tab with stable per-channel numbering & calendar index."""
+    eff_mode = "active" if mode == "active" else "date"
+    now_dt, _ = service._resolve_now(None)
+    tz = ZoneInfo(service.config.user_tz)
+    today_str = now_dt.astimezone(tz).date().isoformat()
+
+    cleaned_date = date_str.strip() if isinstance(date_str, str) and date_str.strip() else None
+    if cleaned_date is not None:
+        try:
+            date.fromisoformat(cleaned_date)
+        except ValueError as exc:
+            raise ValidationError(
+                f"date must be YYYY-MM-DD, got {cleaned_date!r}",
+                code="invalid_date",
+            ) from exc
+
+    if not include_dark and dark_only:
+        return {
+            "mode": eff_mode,
+            "active_date": cleaned_date or today_str,
+            "today": today_str,
+            "channels": ["talk", "code"],
+            "unarchived_counts": {"talk": 0, "code": 0, "other": 0, "total": 0},
+            "dates_with_postcards": [],
+            "postcards": [],
+            "total_visible": 0,
+        }
+
+    sens_clause = ""
+    if not include_dark:
+        sens_clause = "WHERE sensitivity = 'light'"
+    elif dark_only:
+        sens_clause = "WHERE sensitivity = 'dark'"
+
+    with service.db.read_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT *
+            FROM postcards
+            {sens_clause}
+            ORDER BY created_at ASC, id ASC
+            """
+        ).fetchall()
+
+    channel_counters: dict[str, int] = {}
+    dates_map: dict[str, dict[str, Any]] = {}
+    unarchived_counts = {"talk": 0, "code": 0, "other": 0, "total": 0}
+    extra_channels: set[str] = set()
+    enriched: list[dict[str, Any]] = []
+
+    for r in rows:
+        ch = str(r["channel"] or "talk").strip().lower() or "talk"
+        channel_counters[ch] = channel_counters.get(ch, 0) + 1
+        seq_no = channel_counters[ch]
+        if ch not in ("talk", "code"):
+            extra_channels.add(ch)
+
+        created_raw = str(r["created_at"] or "")
+        try:
+            local_date = parse_iso(created_raw, default_tz=service.config.user_tz).astimezone(tz).date().isoformat()
+        except Exception:
+            local_date = created_raw[:10] if len(created_raw) >= 10 else today_str
+
+        is_archived = r["archived_at"] is not None
+        bucket = dates_map.setdefault(
+            local_date,
+            {"date": local_date, "total": 0, "talk": 0, "code": 0, "other": 0, "unarchived": 0},
+        )
+        bucket["total"] += 1
+        if ch == "talk":
+            bucket["talk"] += 1
+        elif ch == "code":
+            bucket["code"] += 1
+        else:
+            bucket["other"] += 1
+        if not is_archived:
+            bucket["unarchived"] += 1
+            unarchived_counts["total"] += 1
+            if ch == "talk":
+                unarchived_counts["talk"] += 1
+            elif ch == "code":
+                unarchived_counts["code"] += 1
+            else:
+                unarchived_counts["other"] += 1
+
+        enriched.append(
+            {
+                "id": str(r["id"]),
+                "seq_no": seq_no,
+                "channel": ch,
+                "content": str(r["content"] or ""),
+                "sensitivity": str(r["sensitivity"] or "light"),
+                "source_entry_id": r["source_entry_id"],
+                "created_at": created_raw,
+                "archived_at": r["archived_at"],
+                "local_date": local_date,
+            }
+        )
+
+    dates_list = [dates_map[k] for k in sorted(dates_map.keys())]
+    if cleaned_date is not None:
+        active_date = cleaned_date
+    elif today_str in dates_map:
+        active_date = today_str
+    elif dates_list:
+        active_date = dates_list[-1]["date"]
+    else:
+        active_date = today_str
+
+    if eff_mode == "active":
+        selected = [p for p in enriched if p["archived_at"] is None]
+    else:
+        selected = [p for p in enriched if p["local_date"] == active_date]
+
+    return {
+        "mode": eff_mode,
+        "active_date": active_date,
+        "today": today_str,
+        "channels": ["talk", "code", *sorted(extra_channels)],
+        "unarchived_counts": unarchived_counts,
+        "dates_with_postcards": dates_list,
+        "postcards": selected,
+        "total_visible": len(enriched),
+    }
 
 
 def dashboard_list_trash(

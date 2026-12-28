@@ -8740,6 +8740,8 @@ class RosemaryService:
         cues: Any = _dash.UNSET,
         keep_longer: Any = _dash.UNSET,
         allow_resurface: Any = _dash.UNSET,
+        is_verbatim: Any = _dash.UNSET,
+        is_playful: Any = _dash.UNSET,
         include_dark: bool = False,
     ) -> dict[str, Any]:
         return _dash.dashboard_patch_part(
@@ -8748,6 +8750,8 @@ class RosemaryService:
             cues=cues,
             keep_longer=keep_longer,
             allow_resurface=allow_resurface,
+            is_verbatim=is_verbatim,
+            is_playful=is_playful,
             include_dark=include_dark,
         )
 
@@ -8999,6 +9003,22 @@ class RosemaryService:
             include_dark=include_dark,
             dark_only=dark_only,
             limit=limit,
+        )
+
+    def dashboard_list_postcards(
+        self,
+        *,
+        include_dark: bool = False,
+        dark_only: bool = False,
+        date_str: str | None = None,
+        mode: str = "date",
+    ) -> dict[str, Any]:
+        return _dash.dashboard_list_postcards(
+            self,
+            include_dark=include_dark,
+            dark_only=dark_only,
+            date_str=date_str,
+            mode=mode,
         )
 
     def dashboard_list_trash(

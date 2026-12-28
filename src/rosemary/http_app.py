@@ -269,6 +269,8 @@ class DashboardPatchPartRequest(BaseModel):
     cues: list[str] | None = None
     keep_longer: bool | None = None
     allow_resurface: bool | None = None
+    is_verbatim: bool | None = None
+    is_playful: bool | None = None
     include_dark: bool = False
 
 
@@ -1444,6 +1446,8 @@ def create_app(
             cues=payload.cues if "cues" in fields else _DASH_UNSET,
             keep_longer=payload.keep_longer if "keep_longer" in fields else _DASH_UNSET,
             allow_resurface=payload.allow_resurface if "allow_resurface" in fields else _DASH_UNSET,
+            is_verbatim=payload.is_verbatim if "is_verbatim" in fields else _DASH_UNSET,
+            is_playful=payload.is_playful if "is_playful" in fields else _DASH_UNSET,
             include_dark=payload.include_dark,
         )
 
@@ -1655,6 +1659,20 @@ def create_app(
             include_dark=include_dark,
             dark_only=dark_only,
             limit=limit,
+        )
+
+    @app.get("/api/v1/dashboard/postcards", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_list_postcards(
+        include_dark: bool = False,
+        dark_only: bool = False,
+        date: str | None = None,
+        mode: str = "date",
+    ) -> dict[str, Any]:
+        return service.dashboard_list_postcards(
+            include_dark=include_dark,
+            dark_only=dark_only,
+            date_str=date,
+            mode=mode,
         )
 
     @app.get("/api/v1/dashboard/trash", dependencies=[Depends(require_main_auth)])
