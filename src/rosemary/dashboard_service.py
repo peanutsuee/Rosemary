@@ -3880,7 +3880,6 @@ def dashboard_transfer_trash_item(
             content=full_content,
             sensitivity=eff_sens,
             idempotency_key=f"trash_transfer_pc:{item_type}:{detail['id']}",
-            include_dark=include_dark,
             now=orig_ts or now_str,
         )
         pc = write_res["postcard"]
@@ -4056,7 +4055,6 @@ def dashboard_migrate_trash_ob_letters_to_postcards(
             content=content,
             sensitivity=eff_sens,
             idempotency_key=f"trash_ob_letter_pc:{eid}",
-            include_dark=include_dark,
             now=orig_ts,
         )
         pc = write_res["postcard"]

@@ -226,3 +226,66 @@ def test_trash_3way_transfer_and_batch_ob_letters_only(tmp_path: Path) -> None:
     assert [d["date"] for d in pcs_cal["dates_with_postcards"]] == ["2026-07-13", "2026-07-14"]
     assert pcs_cal["unarchived_counts"]["total"] == 0
 
+
+def test_trash_transfer_and_batch_ob_letters_in_dark_mode(tmp_path: Path) -> None:
+    """Regression: include_dark=True must NOT fail postcard(action='write') parameter validation."""
+    svc, client = _make_client(tmp_path)
+
+    letter_light = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-16T09:00:00+08:00",
+        idempotency_key="ob_migrate:letter_dark_test_1",
+        segments=[{"content": "明区旧信在夜色模式下批量转入。", "sensitivity": "light"}],
+        meta={"ob_source_layer": "letters"},
+    )
+    letter_dark = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-17T23:30:00+08:00",
+        idempotency_key="ob_migrate:letter_dark_test_2",
+        segments=[{"content": "暗区旧信在夜色模式下批量转入。", "sensitivity": "dark"}],
+        meta={"ob_source_layer": "letters"},
+    )
+    single_dark = svc.ink(
+        target_type="diary",
+        occurred_start="2026-07-18T01:15:00+08:00",
+        segments=[{"content": "单条暗区记录在夜色模式下转入留话。", "sensitivity": "dark"}],
+    )
+
+    svc.mend(action="soft_delete", entry_id=letter_light["entry_id"], reason="test")
+    svc.mend(action="soft_delete", entry_id=letter_dark["entry_id"], include_dark=True, reason="test")
+    svc.mend(action="soft_delete", entry_id=single_dark["entry_id"], include_dark=True, reason="test")
+
+    # Single transfer with include_dark=True
+    r_single = client.post(
+        "/api/v1/dashboard/trash/transfer",
+        json={
+            "item_type": "entry",
+            "item_id": single_dark["entry_id"],
+            "destination": "postcard",
+            "channel": "talk",
+            "archived": True,
+            "include_dark": True,
+        },
+        headers=_auth_headers(),
+    )
+    assert r_single.status_code == 200
+    assert r_single.json()["postcard"]["sensitivity"] == "dark"
+    assert r_single.json()["postcard"]["archived_at"] is not None
+
+    # Batch OB letters transfer with include_dark=True
+    r_batch = client.post(
+        "/api/v1/dashboard/trash/ob-letters/to-postcards",
+        json={"dry_run": False, "channel": "talk", "archived": True, "include_dark": True},
+        headers=_auth_headers(),
+    )
+    assert r_batch.status_code == 200
+    assert r_batch.json()["migrated_count"] == 2
+
+    trash_after = client.get("/api/v1/dashboard/trash?include_dark=true", headers=_auth_headers()).json()["items"]
+    assert trash_after == []
+
+    pcs_dark = client.get("/api/v1/dashboard/postcards?include_dark=true", headers=_auth_headers()).json()
+    assert [d["date"] for d in pcs_dark["dates_with_postcards"]] == ["2026-07-16", "2026-07-17", "2026-07-18"]
+    assert pcs_dark["unarchived_counts"]["total"] == 0
+
+

@@ -6778,7 +6778,7 @@ window.submitNewPostcard = async channel => {
   try {
     await apiFetch("/api/v1/postcard", {
       method: "POST",
-      body: { action: "write", channel, content, sensitivity, include_dark: isDarkMode() },
+      body: { action: "write", channel, content, sensitivity },
     });
     state.postcardComposeChannel = null;
     state.postcardMode = "date";
