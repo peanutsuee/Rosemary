@@ -1166,6 +1166,60 @@
   .sticky-item-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .sticky-actions { display: flex; gap: 10px; font-size: 11.5px; color: var(--ink-muted); }
   .sticky-actions button:hover { color: var(--accent); text-decoration: underline; }
+  .sticky-pill-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .sticky-pill-lbl {
+    font-size: 11px;
+    color: var(--ink-muted);
+    min-width: 28px;
+    flex-shrink: 0;
+  }
+  .sticky-chip-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    background: var(--paper);
+    border: 1px solid var(--paper-border);
+    color: var(--ink-soft);
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .sticky-chip-btn:hover { border-color: var(--accent); color: var(--ink); }
+  .sticky-chip-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .sticky-date-btn {
+    flex: 1;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--paper-border);
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+  }
+  .sticky-date-btn.active { border-color: var(--accent); color: var(--accent); }
+  .sticky-date-btn.placeholder { color: var(--ink-muted); }
+  .sticky-cal-card {
+    background: var(--paper);
+    border: 1px solid var(--paper-border);
+    border-radius: 11px;
+    padding: 10px;
+    box-shadow: 0 6px 18px rgba(48, 36, 28, 0.08);
+    animation: popIn 140ms var(--ease-out);
+  }
 
   /* Left 6 Morandi Index Tabs (Fig.6 stitched thick-card look!) */
   .index-tabs {
@@ -2927,8 +2981,11 @@ const state = {
   expandedTrashIds: new Set(),
   anchorShowClosed: false,
   anchorExpandedLogs: new Set(),
+  anchorDraft: { title: "", kind: "ongoing", scope: "global", anchorDate: TODAY, expiresAt: "", dark: false },
   remindMoreOpen: false,
   remindSnoozeId: null,
+  remindDraft: { title: "", dueDate: addDays(TODAY, 1), lead: 0, rec: "", recN: 3, notes: "", dark: false },
+  stickyDatePicker: null,
   bucketActivePartId: null,
   postcardDate: null,
   postcardMode: "date",
@@ -3359,6 +3416,96 @@ function formatAnchorBadge(a) {
   return "持续挂起";
 }
 
+function getStickyDateValue(target) {
+  if (target === "ancDate") return state.anchorDraft.anchorDate || "";
+  if (target === "ancExp") return state.anchorDraft.expiresAt || "";
+  if (target === "remDate") return state.remindDraft.dueDate || "";
+  return "";
+}
+
+function renderStickyDatePickerCardHtml() {
+  const dp = state.stickyDatePicker;
+  if (!dp) return "";
+  const y = dp.year;
+  const m = dp.month;
+  const curVal = getStickyDateValue(dp.target);
+  const weeks = buildMonthWeeks(y, m);
+  const dayButtons = weeks.flatMap(w => w.days).map(d => {
+    if (!d) return `<span></span>`;
+    const isSel = d === curVal;
+    const isToday = d === TODAY;
+    return `<button class="rcal-day ${isSel ? 'selected' : ''} ${isToday && !isSel ? 'in-week' : ''}" type="button" onclick="pickStickyDate(${jsArg(d)})">${Number(d.slice(8))}</button>`;
+  }).join("");
+  const allowClear = dp.target === "ancExp" || dp.target === "remDate";
+  return `
+    <div class="sticky-cal-card">
+      <div class="rcal-head">
+        <button class="round-btn icon-only" style="height:24px;width:24px;" type="button" onclick="shiftStickyCalMonth(-1)">←</button>
+        <span class="rcal-title" style="cursor:default;">${y}年 ${m}月</span>
+        <button class="round-btn icon-only" style="height:24px;width:24px;" type="button" onclick="shiftStickyCalMonth(1)">→</button>
+      </div>
+      <div class="rcal-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+      <div class="rcal-grid">${dayButtons}</div>
+      <div style="margin-top:8px;padding-top:6px;border-top:1px dashed var(--paper-border);display:flex;justify-content:space-between;align-items:center;font-size:11px;">
+        ${allowClear ? `<button type="button" style="color:var(--ink-muted);" onclick="pickStickyDate('')">清除日期</button>` : `<span></span>`}
+        <div style="display:flex;gap:10px;">
+          <button type="button" style="color:var(--accent);font-weight:600;" onclick="pickStickyDate(${jsArg(TODAY)})">今天</button>
+          <button type="button" style="color:var(--ink-muted);" onclick="state.stickyDatePicker=null;renderStickyPopover();">关闭</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+window.toggleStickyDatePicker = target => {
+  if (state.stickyDatePicker && state.stickyDatePicker.target === target) {
+    state.stickyDatePicker = null;
+    renderStickyPopover();
+    return;
+  }
+  const cur = getStickyDateValue(target) || TODAY;
+  const [y, m] = cur.split("-").map(Number);
+  state.stickyDatePicker = {
+    target,
+    year: y || Number(TODAY.slice(0, 4)),
+    month: m || Number(TODAY.slice(5, 7)),
+  };
+  renderStickyPopover();
+};
+
+window.shiftStickyCalMonth = delta => {
+  if (!state.stickyDatePicker) return;
+  const nxt = delta > 0
+    ? nextMonth(state.stickyDatePicker.year, state.stickyDatePicker.month)
+    : prevMonth(state.stickyDatePicker.year, state.stickyDatePicker.month);
+  state.stickyDatePicker.year = nxt.year;
+  state.stickyDatePicker.month = nxt.month;
+  renderStickyPopover();
+};
+
+window.pickStickyDate = d => {
+  const dp = state.stickyDatePicker;
+  if (!dp) return;
+  if (dp.target === "ancDate") state.anchorDraft.anchorDate = d;
+  else if (dp.target === "ancExp") state.anchorDraft.expiresAt = d;
+  else if (dp.target === "remDate") state.remindDraft.dueDate = d;
+  state.stickyDatePicker = null;
+  renderStickyPopover();
+};
+
+window.setAnchorDraftKind = kind => {
+  state.anchorDraft.kind = kind;
+  if (kind === "countdown" && (!state.anchorDraft.anchorDate || state.anchorDraft.anchorDate === TODAY)) {
+    state.anchorDraft.anchorDate = addDays(TODAY, 7);
+  } else if (kind === "since" && !state.anchorDraft.anchorDate) {
+    state.anchorDraft.anchorDate = TODAY;
+  }
+  if (state.stickyDatePicker && state.stickyDatePicker.target === "ancDate" && kind === "ongoing") {
+    state.stickyDatePicker = null;
+  }
+  renderStickyPopover();
+};
+
 function renderStickyPopover() {
   const pop = document.getElementById("stickyPopover");
   if (!state.stickyOpen) { pop.classList.remove("open"); return; }
@@ -3366,32 +3513,48 @@ function renderStickyPopover() {
 
   if (state.stickyOpen === "anchor") {
     const list = state.anchorShowClosed ? cache.anchorsClosed : cache.anchors;
+    const ad = state.anchorDraft;
+    const dp = state.stickyDatePicker;
+    const kindItems = [
+      ["ongoing", "持续挂起"],
+      ["since", "天数 +1"],
+      ["countdown", "倒计时"],
+    ];
+    const scopeItems = [
+      ["global", "全局"],
+      ["talk", "日常"],
+      ["code", "代码"],
+    ];
     const newForm = state.anchorNewOpen ? `
       <div class="inline-form-card">
-        <input id="newAncTitle" class="field-input" style="height:30px;" placeholder="锚点标题（如：着凉恢复中）" />
-        <div style="display:flex;gap:6px;">
-          <select id="newAncKind" class="field-input" style="flex:1;height:30px;" onchange="syncAnchorDateVisibility()">
-            <option value="ongoing">持续挂起 (ongoing)</option>
-            <option value="since">天数累计 (since +1)</option>
-            <option value="countdown">倒计时 (countdown)</option>
-          </select>
-          <select id="newAncScope" class="field-input" style="width:104px;height:30px;" title="作用域 (scope)">
-            <option value="global">全局 global</option>
-            <option value="talk">日常 talk</option>
-            <option value="code">代码 code</option>
-          </select>
+        <input id="newAncTitle" class="field-input" style="height:30px;" placeholder="锚点标题（如：着凉恢复中）" value="${escapeAttr(ad.title)}" oninput="state.anchorDraft.title=this.value" />
+        <div class="sticky-pill-row">
+          <span class="sticky-pill-lbl">类型</span>
+          ${kindItems.map(([k, lbl]) => `<button class="sticky-chip-btn ${ad.kind === k ? 'active' : ''}" type="button" onclick="setAnchorDraftKind(${jsArg(k)})">${lbl}</button>`).join("")}
+        </div>
+        <div class="sticky-pill-row">
+          <span class="sticky-pill-lbl">范围</span>
+          ${scopeItems.map(([s, lbl]) => `<button class="sticky-chip-btn ${ad.scope === s ? 'active' : ''}" type="button" onclick="state.anchorDraft.scope=${jsArg(s)};renderStickyPopover();">${lbl}</button>`).join("")}
         </div>
         <div style="display:flex;gap:6px;">
-          <input id="newAncDate" class="field-input" style="flex:1;height:30px;" type="date" value="${escapeAttr(TODAY)}" title="起始/目标日期 (anchor_date)" />
-          <input id="newAncExp" class="field-input" style="flex:1;height:30px;" type="date" title="自动过期日期（可选）" />
+          ${ad.kind !== "ongoing" ? `
+            <button class="sticky-date-btn ${dp && dp.target === 'ancDate' ? 'active' : ''}" type="button" onclick="toggleStickyDatePicker('ancDate')">
+              <span>${ad.kind === 'countdown' ? '目标' : '起始'} ${escapeHtml((ad.anchorDate || TODAY).slice(5))}</span>
+              <span style="font-size:10px;opacity:0.7;">▾</span>
+            </button>
+          ` : ""}
+          <button class="sticky-date-btn ${dp && dp.target === 'ancExp' ? 'active' : ''} ${!ad.expiresAt ? 'placeholder' : ''}" type="button" onclick="toggleStickyDatePicker('ancExp')">
+            <span>${ad.expiresAt ? `收起 ${escapeHtml(ad.expiresAt.slice(5))}` : "自动收起日（可选）"}</span>
+            <span style="font-size:10px;opacity:0.7;">▾</span>
+          </button>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <span style="font-size:11px;color:var(--ink-muted);">左=起始/目标日 · 右=自动收起日(可选)</span>
-          ${isDarkMode() ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;"><input id="newAncDark" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区</label>` : ""}
-        </div>
-        <div style="display:flex;gap:6px;justify-content:flex-end;">
-          <button class="act-btn" style="height:26px;font-size:11.5px;" type="button" onclick="state.anchorNewOpen=false;renderStickyPopover();">取消</button>
-          <button class="act-btn primary" style="height:26px;font-size:11.5px;" type="button" onclick="submitNewAnchor()">创建锚点</button>
+        ${dp && (dp.target === "ancDate" || dp.target === "ancExp") ? renderStickyDatePickerCardHtml() : ""}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:2px;">
+          ${isDarkMode() ? `<label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;"><input id="newAncDark" type="checkbox" ${ad.dark || isDarkOnly() ? "checked" : ""} onchange="state.anchorDraft.dark=this.checked" /> 🌙 暗区</label>` : `<span></span>`}
+          <div style="display:flex;gap:6px;">
+            <button class="act-btn" style="height:26px;font-size:11.5px;" type="button" onclick="state.anchorNewOpen=false;state.stickyDatePicker=null;renderStickyPopover();">取消</button>
+            <button class="act-btn primary" style="height:26px;font-size:11.5px;" type="button" onclick="submitNewAnchor()">创建锚点</button>
+          </div>
         </div>
       </div>
     ` : "";
@@ -3401,8 +3564,8 @@ function renderStickyPopover() {
         <span class="sticky-pop-title">📌 挂起锚点</span>
         <div style="display:flex;align-items:center;gap:6px;">
           <div class="seg-toggle" style="height:24px;">
-            <button class="${!state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=false;renderStickyPopover();">进行中 (${cache.anchors.length})</button>
-            <button class="${state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=true;renderStickyPopover();">已收起 (${cache.anchorsClosed.length})</button>
+            <button class="${!state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=false;state.stickyDatePicker=null;renderStickyPopover();">进行中 (${cache.anchors.length})</button>
+            <button class="${state.anchorShowClosed ? 'active' : ''}" style="font-size:11px;padding:0 7px;" type="button" onclick="state.anchorShowClosed=true;state.stickyDatePicker=null;renderStickyPopover();">已收起 (${cache.anchorsClosed.length})</button>
           </div>
           <button type="button" onclick="closeSticky()">✕</button>
         </div>
@@ -3457,16 +3620,25 @@ function renderStickyPopover() {
       ${newForm}
       ${!state.anchorNewOpen && !state.anchorShowClosed ? `
         <div style="display:flex;gap:6px;margin-top:6px;">
-          <button class="act-btn" style="flex:1;justify-content:center;" type="button" onclick="state.anchorNewOpen=true;renderStickyPopover();">+ 新建锚点</button>
+          <button class="act-btn" style="flex:1;justify-content:center;" type="button" onclick="state.anchorNewOpen=true;state.stickyDatePicker=null;renderStickyPopover();">+ 新建锚点</button>
         </div>
       ` : ""}
     `;
   } else if (state.stickyOpen === "remind") {
     const list = cache.reminders;
-    const defaultDue = addDays(TODAY, 1);
+    const rd = state.remindDraft;
+    const dp = state.stickyDatePicker;
+    const recItems = [
+      ["", "不重复"],
+      ["daily", "每天"],
+      ["weekly", "每周"],
+      ["monthly", "每月"],
+      ["yearly", "每年"],
+      ["every_n_days", "每 N 天"],
+    ];
     pop.innerHTML = `
       <div class="sticky-pop-head">
-        <span class="sticky-pop-title">🔔 提醒事项（支持周期与提前预告）</span>
+        <span class="sticky-pop-title">🔔 提醒事项</span>
         <button type="button" onclick="closeSticky()">✕</button>
       </div>
       <div class="sticky-scroll">
@@ -3507,29 +3679,27 @@ function renderStickyPopover() {
         }).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);padding:10px 0;">暂无提醒事项</div>`}
       </div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper-border);">
-        <input id="newRemTitle" class="field-input" style="height:30px;" placeholder="新提醒标题…" onkeydown="if(event.key==='Enter') addQuickReminder()" />
+        <input id="newRemTitle" class="field-input" style="height:30px;" placeholder="新提醒标题…" value="${escapeAttr(rd.title)}" oninput="state.remindDraft.title=this.value" onkeydown="if(event.key==='Enter') addQuickReminder()" />
         <div style="display:flex;gap:6px;align-items:center;">
-          <input id="newRemDate" class="field-input" style="flex:1;height:30px;" type="date" value="${escapeAttr(defaultDue)}" title="到期日期" />
-          <input id="newRemLead" class="field-input" style="width:62px;height:30px;" type="number" min="0" max="60" value="0" title="提前几天预告 (lead_days)" />
+          <button class="sticky-date-btn ${dp && dp.target === 'remDate' ? 'active' : ''} ${!rd.dueDate ? 'placeholder' : ''}" type="button" onclick="toggleStickyDatePicker('remDate')">
+            <span>📅 ${rd.dueDate ? escapeHtml(rd.dueDate) : "无到期日"}</span>
+            <span style="font-size:10px;opacity:0.7;">▾</span>
+          </button>
+          <input id="newRemLead" class="field-input" style="width:54px;height:30px;text-align:center;" type="number" min="0" max="60" value="${Number(rd.lead || 0)}" oninput="state.remindDraft.lead=Number(this.value)||0" title="提前几天预告 (lead_days)" />
           <button class="act-btn primary" type="button" onclick="addQuickReminder()">+ 加提醒</button>
         </div>
+        ${dp && dp.target === "remDate" ? renderStickyDatePickerCardHtml() : ""}
         ${state.remindMoreOpen ? `
-          <div style="display:flex;gap:6px;align-items:center;">
-            <select id="newRemRec" class="field-input" style="flex:1;height:28px;font-size:12px;" onchange="const n=document.getElementById('newRemRecN');if(n)n.style.display=this.value==='every_n_days'?'':'none';">
-              <option value="">不重复（一次性）</option>
-              <option value="daily">每天重复</option>
-              <option value="weekly">每周重复</option>
-              <option value="monthly">每月重复</option>
-              <option value="yearly">每年重复</option>
-              <option value="every_n_days">每 N 天重复</option>
-            </select>
-            <input id="newRemRecN" class="field-input" style="width:62px;height:28px;font-size:12px;display:none;" type="number" min="1" max="365" value="3" title="间隔天数" />
+          <div class="sticky-pill-row">
+            <span class="sticky-pill-lbl">周期</span>
+            ${recItems.map(([rv, lbl]) => `<button class="sticky-chip-btn ${rd.rec === rv ? 'active' : ''}" type="button" onclick="state.remindDraft.rec=${jsArg(rv)};renderStickyPopover();">${lbl}</button>`).join("")}
+            ${rd.rec === "every_n_days" ? `<input id="newRemRecN" class="field-input" style="width:54px;height:24px;font-size:11.5px;text-align:center;" type="number" min="1" max="365" value="${Number(rd.recN || 3)}" oninput="state.remindDraft.recN=Math.max(1,Number(this.value)||1)" title="每隔几天" />` : ""}
           </div>
-          <input id="newRemNotes" class="field-input" style="height:28px;font-size:12px;" placeholder="备注（可选）…" />
+          <input id="newRemNotes" class="field-input" style="height:28px;font-size:12px;" placeholder="备注（可选）…" value="${escapeAttr(rd.notes)}" oninput="state.remindDraft.notes=this.value" />
         ` : ""}
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--ink-muted);">
           <button type="button" style="color:var(--accent);font-size:11.5px;" onclick="state.remindMoreOpen=!state.remindMoreOpen;renderStickyPopover();">${state.remindMoreOpen ? "收起更多 ▴" : "更多（周期/备注）▾"}</button>
-          ${isDarkMode() ? `<label style="display:inline-flex;align-items:center;gap:4px;"><input id="newRemDark" type="checkbox" ${isDarkOnly() ? "checked" : ""} /> 🌙 暗区</label>` : `<span>数字 = 提前预告天数</span>`}
+          ${isDarkMode() ? `<label style="display:inline-flex;align-items:center;gap:4px;"><input id="newRemDark" type="checkbox" ${rd.dark || isDarkOnly() ? "checked" : ""} onchange="state.remindDraft.dark=this.checked" /> 🌙 暗区</label>` : `<span>数字 = 提前预告天数</span>`}
         </div>
       </div>
     `;
@@ -3568,6 +3738,7 @@ window.closeSticky = () => {
   state.stickyOpen = null;
   state.anchorNewOpen = false;
   state.anchorAppendId = null;
+  state.stickyDatePicker = null;
   renderStickyPopover();
 };
 
@@ -3641,13 +3812,14 @@ window.toggleAnchorAllLogs = async id => {
 };
 
 window.submitNewAnchor = async () => {
-  const title = (document.getElementById("newAncTitle")?.value || "").trim();
+  const ad = state.anchorDraft;
+  const title = (document.getElementById("newAncTitle")?.value ?? ad.title ?? "").trim();
   if (!title) { showToast("请输入锚点标题"); return; }
-  const kind = document.getElementById("newAncKind")?.value || "ongoing";
-  const scope = document.getElementById("newAncScope")?.value || "global";
-  const anchorDate = (document.getElementById("newAncDate")?.value || "").trim();
-  const expiresAt = (document.getElementById("newAncExp")?.value || "").trim();
-  const darkChecked = Boolean(document.getElementById("newAncDark")?.checked);
+  const kind = ad.kind || "ongoing";
+  const scope = ad.scope || "global";
+  const anchorDate = (ad.anchorDate || "").trim();
+  const expiresAt = (ad.expiresAt || "").trim();
+  const darkChecked = Boolean(ad.dark || document.getElementById("newAncDark")?.checked);
   const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
 
   const body = { action: "upsert", title, kind, scope, sensitivity, include_dark: isDarkMode() };
@@ -3656,6 +3828,8 @@ window.submitNewAnchor = async () => {
   try {
     await apiFetch("/api/v1/bookmark", { method: "POST", body });
     state.anchorNewOpen = false;
+    state.stickyDatePicker = null;
+    state.anchorDraft = { title: "", kind: "ongoing", scope: "global", anchorDate: TODAY, expiresAt: "", dark: false };
     await loadAnchors();
     showToast("已新建锚点");
   } catch (e) {
@@ -3726,14 +3900,15 @@ window.deleteReminder = async id => {
 };
 
 window.addQuickReminder = async () => {
-  const title = (document.getElementById("newRemTitle")?.value || "").trim();
+  const rd = state.remindDraft;
+  const title = (document.getElementById("newRemTitle")?.value ?? rd.title ?? "").trim();
   if (!title) { showToast("请输入提醒标题"); return; }
-  const dueDate = (document.getElementById("newRemDate")?.value || "").trim();
-  const lead = Math.max(0, Number(document.getElementById("newRemLead")?.value) || 0);
-  const rec = (document.getElementById("newRemRec")?.value || "").trim();
-  const recN = Math.max(1, Number(document.getElementById("newRemRecN")?.value) || 1);
-  const notes = (document.getElementById("newRemNotes")?.value || "").trim();
-  const darkChecked = Boolean(document.getElementById("newRemDark")?.checked);
+  const dueDate = (rd.dueDate || "").trim();
+  const lead = Math.max(0, Number(document.getElementById("newRemLead")?.value ?? rd.lead) || 0);
+  const rec = (rd.rec || "").trim();
+  const recN = Math.max(1, Number(document.getElementById("newRemRecN")?.value ?? rd.recN) || 1);
+  const notes = (document.getElementById("newRemNotes")?.value ?? rd.notes ?? "").trim();
+  const darkChecked = Boolean(rd.dark || document.getElementById("newRemDark")?.checked);
   const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
   const body = { action: "upsert", title, lead_days: lead, sensitivity, include_dark: isDarkMode() };
   if (dueDate) body.due_at = `${dueDate}T09:00:00`;
@@ -3745,6 +3920,8 @@ window.addQuickReminder = async () => {
   try {
     await apiFetch("/api/v1/remind", { method: "POST", body });
     state.remindMoreOpen = false;
+    state.stickyDatePicker = null;
+    state.remindDraft = { title: "", dueDate: addDays(TODAY, 1), lead: 0, rec: "", recN: 3, notes: "", dark: false };
     await loadReminders();
     if (state.tab === "daily") {
       cache.calendars = {};
