@@ -433,7 +433,52 @@ class RosemaryService:
         self.embed_provider: EmbeddingProvider | None = embed_provider
         self._confirm_tokens_lock = threading.Lock()
         self._confirm_tokens: dict[str, dict[str, Any]] = {}
+        self._cross_day_lock = threading.Lock()
+        self._last_wake_diary_state: dict[str, Any] | None = None
+        self._reminded_cross_day_pairs: set[tuple[str, str]] = set()
         self.sync_light_boot_tokenizer()
+
+    def _record_wake_business_day(self, *, business_date: str, wake_dt: datetime) -> None:
+        with self._cross_day_lock:
+            self._last_wake_diary_state = {
+                "business_date": business_date,
+                "wake_dt": wake_dt,
+            }
+
+    def _check_cross_day_reminder(
+        self,
+        *,
+        diary_date: str,
+        today_business_date: str,
+        server_now_dt: datetime,
+    ) -> str | None:
+        with self._cross_day_lock:
+            if diary_date < today_business_date:
+                # Caller already backfilled an earlier business day; suppress redundant reminder on today's write.
+                self._reminded_cross_day_pairs.add((diary_date, today_business_date))
+                return None
+            if diary_date != today_business_date:
+                return None
+            state = self._last_wake_diary_state
+            if state is None:
+                return None
+            last_date = str(state["business_date"])
+            last_dt: datetime = state["wake_dt"]
+            if last_date >= today_business_date:
+                return None
+            delta_sec = (server_now_dt - last_dt).total_seconds()
+            if delta_sec < 0 or delta_sec > 48 * 3600:
+                return None
+            pair = (last_date, today_business_date)
+            if pair in self._reminded_cross_day_pairs:
+                return None
+            self._reminded_cross_day_pairs.add(pair)
+            return (
+                f"提示：距离上次开机业务日（{last_date}）已跨过切天点（{self.config.day_cutoff}），"
+                f"当前归档已按今日（{today_business_date}）落盘。"
+                f"若本窗口同时包含 {last_date} 发生的内容，建议拆成两笔，将昨天的部分显式传 "
+                f"occurred_start（落在 {last_date}）归回昨天；如有误归可用 mend 调整。"
+            )
 
     @property
     def gate_llm_provider(self) -> LLMProvider | None:
@@ -2151,6 +2196,19 @@ class RosemaryService:
         quote_reminder = _build_segments_quote_reminder(final_segments, author=author)
         if quote_reminder is not None:
             result["quote_reminder"] = quote_reminder
+        if target_type == "diary" and diary_date is not None:
+            today_business_date = compute_diary_date(
+                server_now,
+                self.config.user_tz,
+                self.config.day_cutoff,
+            )
+            cross_day_rem = self._check_cross_day_reminder(
+                diary_date=diary_date,
+                today_business_date=today_business_date,
+                server_now_dt=server_now_dt,
+            )
+            if cross_day_rem is not None:
+                result["cross_day_reminder"] = cross_day_rem
         return result
 
     # ------------------------------------------------------------------
@@ -5526,6 +5584,9 @@ class RosemaryService:
                 flashback=flashback,
                 alert_messages=alert_messages,
                 current_time=now_str,
+                day_cutoff=self.config.day_cutoff,
+                current_business_date=today_str,
+                user_tz=self.config.user_tz,
                 truncated=truncated,
                 over_budget_notice=over_budget_notice,
                 response_seal=response_seal,
@@ -5568,6 +5629,9 @@ class RosemaryService:
                 )
                 static_text, dynamic_text, rendered_text = _render()
 
+        if mode != "code":
+            self._record_wake_business_day(business_date=today_str, wake_dt=now_dt)
+
         # Prompt-Cache-friendly key ordering: static/rendered text MUST precede dynamic timestamps.
         return {
             "mode": mode,
@@ -5581,6 +5645,7 @@ class RosemaryService:
             "estimated_tokens": _estimate_tokens(rendered_text),
             "token_budget": token_budget,
             "current_business_date": today_str,
+            "day_cutoff": self.config.day_cutoff,
             "current_time": now_str,
             "windows": (
                 None
@@ -6438,6 +6503,9 @@ class RosemaryService:
         flashback: dict[str, Any] | None = None,
         alert_messages: list[str],
         current_time: str,
+        day_cutoff: str | None = None,
+        current_business_date: str | None = None,
+        user_tz: str | None = None,
         truncated: list[str],
         over_budget_notice: str | None = None,
         response_seal: str | None = None,
@@ -6509,6 +6577,12 @@ class RosemaryService:
 
         # 8. Alerts, pending conflicts, optional flashback, metadata, current time, and truncated IDs
         meta_lines: list[str] = [f"- 当前时间: {current_time}"]
+        if day_cutoff is not None:
+            tz_tail = f"，时区: {user_tz}" if user_tz else ""
+            bday_tail = f"当前业务日: {current_business_date}" if current_business_date else ""
+            detail_parts = [p for p in (bday_tail, tz_tail.lstrip("，")) if p]
+            suffix = f"（{'，'.join(detail_parts)}）" if detail_parts else ""
+            meta_lines.append(f"- 切天点: {day_cutoff}{suffix}")
         for msg in alert_messages:
             meta_lines.append(f"- {msg}")
         listed_conflicts = list(pending_conflicts or ())

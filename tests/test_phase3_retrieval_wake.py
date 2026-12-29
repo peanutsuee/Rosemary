@@ -1137,3 +1137,98 @@ def test_recall_vector_model_isolation_rrf_degradation_and_context_window(tmp_pa
 
     res_excl = svc.recall("coffee", mode="exact", exclude_entry_ids=[e1["entry_id"]])
     assert res_excl["total"] == 0
+
+
+def test_wake_surfaces_day_cutoff_and_ink_emits_cross_day_reminder(tmp_path: Path) -> None:
+    """wake() dynamic section exposes day_cutoff/business_date; ink() emits a one-shot cross_day_reminder across cutoff."""
+    # 1. Default 00:00 cutoff: wake on 2026-12-28 22:00 -> ink on 2026-12-29 08:00
+    svc = _make_service(tmp_path)
+    w1 = svc.wake(mode="day", now="2026-12-28T22:00:00+08:00", lazy_seal=False)
+    assert w1["day_cutoff"] == "00:00"
+    assert "切天点: 00:00（当前业务日: 2026-12-28，时区: Asia/Shanghai）" in w1["dynamic_text"]
+    assert "切天点:" not in w1["static_text"]
+
+    # Same-day ink -> no cross_day_reminder
+    same_day = svc.ink(
+        "diary",
+        [{"content": "当晚十一点的正常记录", "sensitivity": "light"}],
+        server_received_at="2026-12-28T23:00:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert "cross_day_reminder" not in same_day
+
+    # Cross-midnight ink landing on today -> one-shot cross_day_reminder
+    crossed = svc.ink(
+        "diary",
+        [{"content": "隔天早上八点直接归档", "sensitivity": "light"}],
+        server_received_at="2026-12-29T08:00:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert "cross_day_reminder" in crossed
+    assert "2026-12-28" in crossed["cross_day_reminder"]
+    assert "00:00" in crossed["cross_day_reminder"]
+
+    # Second write on same cross-day pair does NOT spam reminder again
+    crossed_2 = svc.ink(
+        "diary",
+        [{"content": "早上九点再写一条", "sensitivity": "light"}],
+        server_received_at="2026-12-29T09:00:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert "cross_day_reminder" not in crossed_2
+
+    # 2. If AI proactively backfills yesterday first, subsequent today write stays silent
+    svc.wake(mode="night", now="2026-12-29T22:00:00+08:00", lazy_seal=False)
+    backfill_yest = svc.ink(
+        "diary",
+        [{"content": "主动先补昨晚 12-29 的记录", "sensitivity": "light"}],
+        occurred_start="2026-12-29T23:30:00+08:00",
+        server_received_at="2026-12-30T08:00:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert "cross_day_reminder" not in backfill_yest
+    then_today = svc.ink(
+        "diary",
+        [{"content": "接着写今天 12-30 早上的记录", "sensitivity": "light"}],
+        server_received_at="2026-12-30T08:05:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert "cross_day_reminder" not in then_today
+
+    # 3. Custom 04:00 cutoff: 02:30 still belongs to previous business day (no false positive!)
+    cfg4 = RosemaryConfig(
+        db_path=tmp_path / "cross_day_04.db",
+        user_tz="Asia/Shanghai",
+        day_cutoff="04:00",
+        auth_tokens=["test-token"],
+    )
+    svc4 = RosemaryService(cfg4, tokenizer=ChineseTokenizer(isolated=True))
+    w4 = svc4.wake(mode="day", now="2026-12-28T23:00:00+08:00", lazy_seal=False)
+    assert "切天点: 04:00（当前业务日: 2026-12-28，时区: Asia/Shanghai）" in w4["dynamic_text"]
+
+    late_night = svc4.ink(
+        "diary",
+        [{"content": "凌晨两点半睡前归档，按 04:00 切天点仍属 12-28", "sensitivity": "light"}],
+        server_received_at="2026-12-29T02:30:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert late_night["diary_date"] == "2026-12-28"
+    assert "cross_day_reminder" not in late_night
+
+    after_cutoff = svc4.ink(
+        "diary",
+        [{"content": "早上八点已经跨过 04:00 切天点", "sensitivity": "light"}],
+        server_received_at="2026-12-29T08:00:00+08:00",
+        enqueue_summary=False,
+        enqueue_derive=False,
+    )
+    assert after_cutoff["diary_date"] == "2026-12-29"
+    assert "cross_day_reminder" in after_cutoff
+    assert "04:00" in after_cutoff["cross_day_reminder"]
+
