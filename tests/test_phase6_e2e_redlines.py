@@ -487,17 +487,23 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
                 ]
 
             if day_offset % 2 == 0:
-                resp = client.post(
-                    "/api/v1/ink",
-                    headers=auth_headers,
-                    json={
-                        "target_type": "diary",
-                        "occurred_start": occ,
-                        "server_received_at": occ,
-                        "author": "mixed",
-                        "segments": segments,
-                    },
+                _prev_resolve_now = service._resolve_now
+                service._resolve_now = lambda now=None, _occ=occ, _orig=_prev_resolve_now: _orig(
+                    _occ if now in (None, "") else now
                 )
+                try:
+                    resp = client.post(
+                        "/api/v1/ink",
+                        headers=auth_headers,
+                        json={
+                            "target_type": "diary",
+                            "occurred_start": occ,
+                            "author": "mixed",
+                            "segments": segments,
+                        },
+                    )
+                finally:
+                    service._resolve_now = _prev_resolve_now
                 assert resp.status_code == 200, resp.text
                 ink_data = resp.json()
             else:
@@ -546,22 +552,28 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
             assert int(pre_backfill_row["entry_count"]) == 1
 
         # 5. Overnight backfill on 2026-12-16 09:30 with explicit occurred_start from 2026-12-15 23:15
-        r_backfill = client.post(
-            "/api/v1/ink",
-            headers=auth_headers,
-            json={
-                "target_type": "diary",
-                "occurred_start": "2026-12-15T23:15:00+08:00",
-                "server_received_at": "2026-12-16T09:30:00+08:00",
-                "author": "mixed",
-                "segments": [
-                    {
-                        "content": backfill_text,
-                        "sensitivity": "light",
-                    }
-                ],
-            },
+        _prev_resolve_now = service._resolve_now
+        service._resolve_now = lambda now=None, _orig=_prev_resolve_now: _orig(
+            "2026-12-16T09:30:00+08:00" if now in (None, "") else now
         )
+        try:
+            r_backfill = client.post(
+                "/api/v1/ink",
+                headers=auth_headers,
+                json={
+                    "target_type": "diary",
+                    "occurred_start": "2026-12-15T23:15:00+08:00",
+                    "author": "mixed",
+                    "segments": [
+                        {
+                            "content": backfill_text,
+                            "sensitivity": "light",
+                        }
+                    ],
+                },
+            )
+        finally:
+            service._resolve_now = _prev_resolve_now
         assert r_backfill.status_code == 200
         backfill_data = r_backfill.json()
         assert backfill_data["diary_date"] == "2026-12-15"
@@ -747,21 +759,27 @@ async def test_scenario1_40day_lifecycle_timezone_lock_and_natural_week_ladder(
         service.config.user_tz = "America/Los_Angeles"
         # 2026-12-16 22:00 PST (-08:00) is already 2026-12-17 14:00 in Asia/Shanghai,
         # but under America/Los_Angeles it belongs to diary_date 2026-12-16.
-        r_la = client.post(
-            "/api/v1/ink",
-            headers=auth_headers,
-            json={
-                "target_type": "diary",
-                "server_received_at": "2026-12-16T22:00:00-08:00",
-                "author": "mixed",
-                "segments": [
-                    {
-                        "content": "抵达洛杉矶后的第一条日记，按美西时区记录。",
-                        "sensitivity": "light",
-                    }
-                ],
-            },
+        _prev_resolve_now = service._resolve_now
+        service._resolve_now = lambda now=None, _orig=_prev_resolve_now: _orig(
+            "2026-12-16T22:00:00-08:00" if now in (None, "") else now
         )
+        try:
+            r_la = client.post(
+                "/api/v1/ink",
+                headers=auth_headers,
+                json={
+                    "target_type": "diary",
+                    "author": "mixed",
+                    "segments": [
+                        {
+                            "content": "抵达洛杉矶后的第一条日记，按美西时区记录。",
+                            "sensitivity": "light",
+                        }
+                    ],
+                },
+            )
+        finally:
+            service._resolve_now = _prev_resolve_now
         assert r_la.status_code == 200
         la_data = r_la.json()
         assert la_data["recorded_tz"] == "America/Los_Angeles"

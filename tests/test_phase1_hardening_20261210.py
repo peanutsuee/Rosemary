@@ -573,50 +573,55 @@ async def test_ink_dedup_reason_and_allow_duplicate_across_service_mcp_rest(tmp_
     assert mcp_d3["entry_id"] != mcp_d1["entry_id"]
 
     # 7) REST POST /api/v1/ink exposes `allow_duplicate` and returns `dedup_reason`
-    with TestClient(app) as client:
-        r1 = client.post(
-            "/api/v1/ink",
-            json={
-                "target_type": "diary",
-                "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
-                "occurred_start": "2026-12-12T10:00:00+08:00",
-                "server_received_at": "2026-12-12T10:00:00+08:00",
-            },
-            headers=headers,
-        )
-        assert r1.status_code == 200
-        assert r1.json()["deduplicated"] is False
-        assert r1.json()["dedup_reason"] is None
+    orig_resolve_now = svc._resolve_now
+    clock = {"now": "2026-12-12T10:00:00+08:00"}
+    svc._resolve_now = lambda now=None: orig_resolve_now(clock["now"] if now in (None, "") else now)
+    try:
+        with TestClient(app) as client:
+            r1 = client.post(
+                "/api/v1/ink",
+                json={
+                    "target_type": "diary",
+                    "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
+                    "occurred_start": "2026-12-12T10:00:00+08:00",
+                },
+                headers=headers,
+            )
+            assert r1.status_code == 200
+            assert r1.json()["deduplicated"] is False
+            assert r1.json()["dedup_reason"] is None
 
-        r2 = client.post(
-            "/api/v1/ink",
-            json={
-                "target_type": "diary",
-                "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
-                "occurred_start": "2026-12-12T10:01:00+08:00",
-                "server_received_at": "2026-12-12T10:01:00+08:00",
-            },
-            headers=headers,
-        )
-        assert r2.status_code == 200
-        assert r2.json()["deduplicated"] is True
-        assert r2.json()["dedup_reason"] == "recent_window"
+            clock["now"] = "2026-12-12T10:01:00+08:00"
+            r2 = client.post(
+                "/api/v1/ink",
+                json={
+                    "target_type": "diary",
+                    "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
+                    "occurred_start": "2026-12-12T10:01:00+08:00",
+                },
+                headers=headers,
+            )
+            assert r2.status_code == 200
+            assert r2.json()["deduplicated"] is True
+            assert r2.json()["dedup_reason"] == "recent_window"
 
-        r3 = client.post(
-            "/api/v1/ink",
-            json={
-                "target_type": "diary",
-                "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
-                "occurred_start": "2026-12-12T10:01:30+08:00",
-                "server_received_at": "2026-12-12T10:01:30+08:00",
-                "allow_duplicate": True,
-            },
-            headers=headers,
-        )
-        assert r3.status_code == 200
-        assert r3.json()["deduplicated"] is False
-        assert r3.json()["dedup_reason"] is None
-        assert r3.json()["entry_id"] != r1.json()["entry_id"]
+            clock["now"] = "2026-12-12T10:01:30+08:00"
+            r3 = client.post(
+                "/api/v1/ink",
+                json={
+                    "target_type": "diary",
+                    "segments": [{"content": "REST强写测试", "sensitivity": "light"}],
+                    "occurred_start": "2026-12-12T10:01:30+08:00",
+                    "allow_duplicate": True,
+                },
+                headers=headers,
+            )
+            assert r3.status_code == 200
+            assert r3.json()["deduplicated"] is False
+            assert r3.json()["dedup_reason"] is None
+            assert r3.json()["entry_id"] != r1.json()["entry_id"]
+    finally:
+        svc._resolve_now = orig_resolve_now
 
 
 # ---------------------------------------------------------------------------

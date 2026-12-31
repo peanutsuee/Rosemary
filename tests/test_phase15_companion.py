@@ -341,7 +341,7 @@ def test_remind_todos_due_at_cutoff_and_wake_ordering(tmp_path: Path) -> None:
     iso_rem = svc.remind("upsert", title="下午开会", due_at="2026-12-11T15:00:00+09:00", now="2026-12-10T10:00:00+08:00")
 
     assert date_rem["reminder"]["due_at"] == "2026-12-12T03:00:00+08:00"
-    assert iso_rem["reminder"]["due_at"] == "2026-12-11T15:00:00+09:00"
+    assert iso_rem["reminder"]["due_at"] == "2026-12-11T14:00:00+08:00"
 
     # At 2026-12-10 10:00: only undated todo is due; hidden in wake(code)
     w_day_1 = svc.wake(mode="day", now="2026-12-10T10:00:00+08:00", lazy_seal=False)

@@ -1718,6 +1718,18 @@ def _replace_with_rule_parts(
     parts_created: list[tuple[str, str]] = []
 
     with service.db.write_tx() as conn:
+        date_row = conn.execute(
+            """
+            SELECT d.diary_date, e.occurred_start
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.id = ?
+            """,
+            (entry_id,),
+        ).fetchone()
+        fts_diary_date = date_row["diary_date"] if date_row is not None else None
+        fts_occurred_start = date_row["occurred_start"] if date_row is not None else None
+
         old_part_ids = [
             row["id"]
             for row in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (entry_id,)).fetchall()
@@ -1771,7 +1783,11 @@ def _replace_with_rule_parts(
                         now_str,
                     ),
                 )
-                tokens = service.tokenizer.tokenize_for_fts(piece)
+                tokens = service.build_part_fts_tokens(
+                    piece,
+                    diary_date=fts_diary_date,
+                    occurred_start=fts_occurred_start,
+                )
                 conn.execute(
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part_id, tokens),

@@ -1120,8 +1120,9 @@ def test_recall_hook_notice_and_explicit_past_date_supplement(tmp_path: Path) ->
     assert extract_explicit_past_date("看下 2026-11-20 的记录", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) == "2026-11-20"
     assert extract_explicit_past_date("11月5号发生了啥", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) == "2026-11-05"
     assert extract_explicit_past_date("上周三去哪了", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) == "2026-12-02"
-    # Date >= cutoff_date returns None
-    assert extract_explicit_past_date("2026-12-09 的事", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) is None
+    # Date <= cutoff_date (and < ref) matches; date > cutoff_date returns None
+    assert extract_explicit_past_date("2026-12-09 的事", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) == "2026-12-09"
+    assert extract_explicit_past_date("2026-12-10 的事", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) is None
     assert extract_explicit_past_date("2026-12-12 的事", reference_date=date(2026, 12, 13), cutoff_date=date(2026, 12, 9)) is None
 
     # /recall-hook integration: supplements <= 1 legal snippet obeying light/dark & exclude_entry_ids without hard-filtering main results

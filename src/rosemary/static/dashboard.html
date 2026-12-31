@@ -2393,6 +2393,42 @@
   .ver-row.previewing { border-color: var(--accent); background: var(--accent-soft); }
 
   /* Recall */
+  .recall-stats-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+    margin-bottom: 12px;
+  }
+  .recall-stat-card {
+    padding: 10px 12px; border-radius: 12px; border: 1px solid var(--paper-border);
+    background: var(--paper-soft); display: flex; flex-direction: column; gap: 7px; min-width: 0;
+  }
+  .recall-stat-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 12px; font-weight: 600; color: var(--ink-soft);
+  }
+  .recall-zero-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .recall-zero-chip {
+    display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+    padding: 3px 8px; border-radius: 8px; border: 1px solid var(--paper-border);
+    background: var(--paper); color: var(--ink); font-size: 12px; cursor: pointer; text-align: left;
+  }
+  .recall-zero-chip:hover { border-color: var(--accent); color: var(--accent); }
+  .recall-zero-q { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+  .recall-zero-cnt { font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .recall-top-list { display: flex; flex-direction: column; gap: 6px; }
+  .recall-top-item {
+    padding: 7px 9px; border-radius: 9px; border: 1px solid var(--paper-border);
+    background: var(--paper); display: flex; flex-direction: column; gap: 5px; font-size: 12px;
+  }
+  .recall-top-text {
+    color: var(--ink); line-height: 1.45;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word;
+  }
+  .recall-top-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    flex-wrap: wrap; font-size: 11px; color: var(--ink-muted);
+  }
+  .recall-stat-empty { font-size: 12px; color: var(--ink-muted); padding: 4px 0; }
   .recall-toolbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     margin-bottom: 12px; padding: 8px 10px; border-radius: 11px;
@@ -2626,6 +2662,8 @@
     .boot-doc-head { padding: 8px 11px; }
     .boot-doc-body { padding: 10px 11px; }
     .ver-row { padding: 6px 8px; font-size: var(--fs-meta); }
+    .recall-stats-grid { grid-template-columns: 1fr; gap: 8px; margin-bottom: 10px; }
+    .recall-stat-card { padding: 9px 10px; }
     .recall-toolbar { padding: 7px 8px; gap: 6px; margin-bottom: 10px; }
     .time-nav { font-size: var(--fs-meta); }
     .recall-card { padding: 10px 11px; gap: 6px; margin-bottom: 8px; }
@@ -3026,6 +3064,7 @@ const cache = {
   boot: null,                 // { sections, profile_char_counts }
   bootRevisions: {},          // entry_id -> { current_version, revisions }
   recallLogs: null,           // recall-logs response
+  recallStats: null,          // recall-logs embedded stats
   simResult: null,            // /recall-hook response
   trash: null,                // trash items array
   queue: null,                // queue status object
@@ -3052,6 +3091,7 @@ function resetDataCaches(keepMeta = false) {
   cache.boot = null;
   cache.bootRevisions = {};
   cache.recallLogs = null;
+  cache.recallStats = null;
   cache.simResult = null;
   cache.trash = null;
   cache.queue = null;
@@ -4593,7 +4633,10 @@ function renderDayDrawer(dateStr) {
   const linkedBuckets = Array.isArray(dayData.linked_buckets) ? dayData.linked_buckets : [];
   const activeBuckets = cache.activeBuckets || [];
   const mountableBuckets = activeBuckets.filter(b => !linkedBuckets.some(lb => lb.doc_id === b.doc_id));
-  const mountEntryId = (entries.find(e => (e.parts || []).some(p => p.part_id === state.activePartId)) || entries[0]).entry_id;
+  const activeMountEntry = state.activePartId
+    ? (entries.find(e => (e.parts || []).some(p => p.part_id === state.activePartId)) || null)
+    : null;
+  const mountEntryId = activeMountEntry ? activeMountEntry.entry_id : "";
 
   const newEntryComposerHtml = state.creatingDayEntry ? `
     <div class="inline-form-card" style="margin:0;">
@@ -4792,6 +4835,26 @@ window.startCreateDayEntry = dateStr => {
   });
 };
 
+function computeSafeDiaryOccurredStart(dateStr, dayCutoff) {
+  let cutoffMin = 4 * 60;
+  if (typeof dayCutoff === "string") {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(dayCutoff.trim());
+    if (m) {
+      const hh = Number(m[1]);
+      const mm = Number(m[2]);
+      if (Number.isInteger(hh) && Number.isInteger(mm) && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        cutoffMin = hh * 60 + mm;
+      }
+    }
+  }
+  const targetMin = cutoffMin <= 22 * 60
+    ? Math.min(Math.max(cutoffMin + 60, 12 * 60), 23 * 60)
+    : Math.min(cutoffMin + 1, 23 * 60 + 59);
+  const hh = Math.floor(targetMin / 60);
+  const mm = targetMin % 60;
+  return `${dateStr}T${pad2(hh)}:${pad2(mm)}:00`;
+}
+
 window.submitNewDayEntry = async dateStr => {
   const content = (document.getElementById("newDayEntryArea")?.value || "").trim();
   if (!content) { showToast("先写点内容吧"); return; }
@@ -4802,7 +4865,7 @@ window.submitNewDayEntry = async dateStr => {
       method: "POST",
       body: {
         target_type: "diary",
-        occurred_start: `${dateStr}T21:00:00`,
+        occurred_start: computeSafeDiaryOccurredStart(dateStr, cache.meta?.day_cutoff),
         author: "human_edit",
         segments: [{ content, sensitivity }],
       },
@@ -4971,17 +5034,45 @@ window.resliceDayEntry = async (dateStr, entryId) => {
 };
 
 window.linkDayBucket = async (dateStr, entryId, topicDocId) => {
+  const dayData = cache.days[dateStr];
+  const entries = (dayData && Array.isArray(dayData.entries)) ? dayData.entries : [];
+  const isSingleTarget = Boolean(entryId);
+  let targets = [];
+  if (isSingleTarget) {
+    const matched = entries.find(e => e.entry_id === entryId);
+    if (matched && (matched.linked_buckets || []).some(lb => lb.doc_id === topicDocId)) {
+      showToast("该条记录已挂载到此专题桶");
+      return;
+    }
+    targets = [entryId];
+  } else {
+    targets = entries
+      .filter(e => !(e.linked_buckets || []).some(lb => lb.doc_id === topicDocId))
+      .map(e => e.entry_id);
+    if (!targets.length) {
+      showToast("该天所有记录均已挂载到此专题桶");
+      return;
+    }
+  }
   try {
-    await apiFetch("/api/v1/dashboard/links", {
-      method: "POST",
-      body: { topic_doc_id: topicDocId, entry_id: entryId, include_dark: isDarkMode() },
-    });
+    for (const targetEntryId of targets) {
+      await apiFetch("/api/v1/dashboard/links", {
+        method: "POST",
+        body: { topic_doc_id: topicDocId, entry_id: targetEntryId, include_dark: isDarkMode() },
+      });
+    }
     delete cache.days[dateStr];
     delete cache.bucketDetails[topicDocId];
     cache.buckets = null;
     await loadDayDetail(dateStr, true);
-    showToast("已将该天记录挂载到专题桶");
+    showToast(isSingleTarget || targets.length === 1
+      ? "已将该条记录挂载到专题桶"
+      : `已将该天 ${targets.length} 条记录挂载到专题桶`);
   } catch (e) {
+    delete cache.days[dateStr];
+    delete cache.bucketDetails[topicDocId];
+    cache.buckets = null;
+    await loadDayDetail(dateStr, true).catch(() => {});
     showToast("挂载失败：" + e.message);
   }
 };
@@ -7330,7 +7421,7 @@ window.openWakePreviewDrawer = async (modeArg = null) => {
 
   const ver = cache.scopeVersion;
   try {
-    const res = await apiFetch("/api/v1/wake", {
+    const res = await apiFetch("/api/v1/dashboard/wake-preview", {
       method: "POST",
       body: {
         mode,
@@ -7567,6 +7658,7 @@ async function loadRecallLogs(force = false) {
     if (ver !== cache.scopeVersion) return;
     data._key = reqKey;
     cache.recallLogs = data;
+    cache.recallStats = data?.stats || { window_days: 14, top_zero_hit_queries: [], top_surfaced_parts: [] };
     if (state.tab === "recall") renderRecallPagesSync(false);
   } catch (e) {
     if (e.status !== 401) showToast("加载召回记录失败：" + e.message);
@@ -7681,12 +7773,75 @@ function formatZeroReason(code) {
 function renderRecallPagesSync(loading = false) {
   const compact = isCompactView();
   const logs = (cache.recallLogs && Array.isArray(cache.recallLogs.logs)) ? cache.recallLogs.logs : [];
+  const stats = cache.recallStats || (cache.recallLogs && cache.recallLogs.stats) || {
+    window_days: 14,
+    top_zero_hit_queries: [],
+    top_surfaced_parts: [],
+  };
+  const statDays = Number(stats.window_days || 14);
+  const topZeroQueries = Array.isArray(stats.top_zero_hit_queries) ? stats.top_zero_hit_queries : [];
+  const topSurfacedParts = Array.isArray(stats.top_surfaced_parts) ? stats.top_surfaced_parts : [];
+
+  const recallStatsHtml = `
+    <div class="recall-stats-grid">
+      <div class="recall-stat-card">
+        <div class="recall-stat-head">
+          <span>近 ${statDays} 天高频零命中词</span>
+          <span class="badge">${topZeroQueries.length}</span>
+        </div>
+        ${topZeroQueries.length ? `
+          <div class="recall-zero-list">
+            ${topZeroQueries.map(item => `
+              <button class="recall-zero-chip" type="button" title="点击填入右侧试测框：${escapeAttr(item.query || "")}" onclick="fillSimQueryFromStat(${jsArg(item.query || "")})">
+                <span class="recall-zero-q">${escapeHtml(item.query || "")}</span>
+                <span class="recall-zero-cnt">×${Number(item.count || 0)}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : `<div class="recall-stat-empty">近 ${statDays} 天暂无高频零命中词</div>`}
+      </div>
+      <div class="recall-stat-card">
+        <div class="recall-stat-head">
+          <span>近 ${statDays} 天高频浮现 Top 条目</span>
+          <span class="badge">${topSurfacedParts.length}</span>
+        </div>
+        ${topSurfacedParts.length ? `
+          <div class="recall-top-list">
+            ${topSurfacedParts.map(item => {
+              const muted = !item.allow_resurface;
+              const locLabel = item.diary_date || item.title || "";
+              const locBtn = item.doc_type === "topic" && item.doc_id
+                ? `<button style="font-size:11px;color:var(--accent);" type="button" onclick="openBucketFromChronicle(${jsArg(item.doc_id)})">${escapeHtml(locLabel || "主题桶")} ›</button>`
+                : (item.diary_date
+                  ? `<button style="font-size:11px;color:var(--accent);" type="button" onclick="jumpToDiaryPart(${jsArg(item.diary_date)}, ${jsArg(item.part_id)}, {tab:'recall', label:'召回统计', recallAnchorDate:${jsArg(state.recallAnchorDate)}, recallGranularity:${jsArg(state.recallGranularity)}})">${escapeHtml(locLabel)} ›</button>`
+                  : `<span>${escapeHtml(locLabel)}</span>`);
+              return `
+                <div class="recall-top-item">
+                  <div class="recall-top-text">${escapeHtml(item.text || "")}</div>
+                  <div class="recall-top-foot">
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+                      ${locBtn}
+                      ${item.sensitivity === "dark" ? `<span class="badge dark">🌙</span>` : ""}
+                      <span class="badge ok">${Number(item.count || 0)} 次</span>
+                    </div>
+                    <button class="fb-btn" type="button" onclick="quickToggleResurfaceFromRecall(${jsArg(item.part_id)}, ${Boolean(muted)})">${muted ? "🔊 恢复浮现" : "🔇 静音"}</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<div class="recall-stat-empty">近 ${statDays} 天暂无高频浮现条目</div>`}
+      </div>
+    </div>
+  `;
 
   const logsHtml = `
     <div class="page-heading" style="margin-bottom:12px;">
       <span>召回记录<button class="info-hint" type="button" data-tip="推歪了直接改联想词或关掉自动浮现，不做黑盒冷却">?</button></span>
       <span class="badge ok">${logs.length} 条</span>
     </div>
+
+    ${recallStatsHtml}
 
     <div class="recall-toolbar">
       <div class="seg-toggle">
@@ -7819,6 +7974,19 @@ function renderRecallPagesSync(loading = false) {
   }
 }
 
+window.fillSimQueryFromStat = query => {
+  state.simQuery = String(query || "").trim();
+  if (isCompactView()) state.recallMobilePane = "sim";
+  renderRecallPagesSync();
+  requestAnimationFrame(() => {
+    const inp = document.getElementById("simInput");
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  });
+};
+
 window.quickToggleResurfaceFromRecall = async (partId, nextAllow) => {
   try {
     await apiFetch(`/api/v1/dashboard/parts/${encodeURIComponent(partId)}`, {
@@ -7830,6 +7998,16 @@ window.quickToggleResurfaceFromRecall = async (partId, nextAllow) => {
         (log.pushed || []).forEach(hit => {
           if (hit.part_id === partId) hit.allow_resurface = Boolean(nextAllow);
         });
+      });
+    }
+    if (cache.recallStats && Array.isArray(cache.recallStats.top_surfaced_parts)) {
+      cache.recallStats.top_surfaced_parts.forEach(item => {
+        if (item.part_id === partId) item.allow_resurface = Boolean(nextAllow);
+      });
+    }
+    if (cache.recallLogs && cache.recallLogs.stats && Array.isArray(cache.recallLogs.stats.top_surfaced_parts)) {
+      cache.recallLogs.stats.top_surfaced_parts.forEach(item => {
+        if (item.part_id === partId) item.allow_resurface = Boolean(nextAllow);
       });
     }
     cache.days = {};
@@ -8619,8 +8797,7 @@ window.submitTrashTransfer = async destination => {
     if (!state.trashRestoreTopicId) { showToast("请先选择一个目标主题桶"); return; }
     body.topic_doc_id = state.trashRestoreTopicId;
   }
-  try {
-    await apiFetch("/api/v1/dashboard/trash/transfer", { method: "POST", body });
+  const finishTransfer = async () => {
     state.trashDrawerDetail = null;
     state.trashRestoreOpen = false;
     closeDrawer(true);
@@ -8630,7 +8807,33 @@ window.submitTrashTransfer = async destination => {
     cache.activeBuckets = null;
     await loadSettingsData(true);
     showToast(destination === "postcard" ? `已转入「留话 · ${body.channel}」` : "已转入目标主题桶");
+  };
+  try {
+    await apiFetch("/api/v1/dashboard/trash/transfer", { method: "POST", body });
+    await finishTransfer();
   } catch (e) {
+    const errCode = e?.data?.error?.code || e?.data?.code || e?.data?.detail?.code || "";
+    if (e.status === 403 && errCode === "dark_topic_upgrade_confirmation_required") {
+      const backendMsg = e?.data?.error?.message
+        || (typeof e?.data?.detail === "string" ? e.data.detail : e?.data?.detail?.message)
+        || e.message
+        || "";
+      const confirmText =
+        `高危操作二次确认：\n\n` +
+        (backendMsg ? `${backendMsg}\n\n` : "") +
+        `该回收站条目包含暗区内容，转入明区主题桶会把整个目标主题桶永久升级锁入暗区（不可逆）。\n确定继续转入并升级该主题桶为暗区吗？`;
+      if (!window.confirm(confirmText)) return;
+      try {
+        await apiFetch("/api/v1/dashboard/trash/transfer", {
+          method: "POST",
+          body: { ...body, confirm_upgrade_dark: true },
+        });
+        await finishTransfer();
+      } catch (retryErr) {
+        showToast("转存失败：" + retryErr.message);
+      }
+      return;
+    }
     showToast("转存失败：" + e.message);
   }
 };

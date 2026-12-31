@@ -50,6 +50,6 @@ def extract_explicit_past_date(
         candidates.append((m.start(), last_mon + timedelta(days=_CN_WEEKDAY[m.group(1)])))
 
     for _, d in sorted(candidates, key=lambda item: item[0]):
-        if d < limit:
+        if d <= limit and d < ref:
             return d.isoformat()
     return None

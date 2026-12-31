@@ -640,7 +640,7 @@ class DerivationWorker:
                 }
 
             current_doc = conn.execute(
-                "SELECT deleted_at, fixed_sensitivity FROM documents WHERE id = ?",
+                "SELECT deleted_at, fixed_sensitivity, diary_date FROM documents WHERE id = ?",
                 (entry["doc_id"],),
             ).fetchone()
             if current_doc is None or current_doc["deleted_at"] is not None:
@@ -783,8 +783,12 @@ class DerivationWorker:
                         now_str,
                     ),
                 )
-                fts_text = _build_part_fts_text(spec["content"], cues)
-                tokens = self.service.tokenizer.tokenize_for_fts(fts_text)
+                tokens = self.service.build_part_fts_tokens(
+                    spec["content"],
+                    cues=cues,
+                    diary_date=current_doc["diary_date"],
+                    occurred_start=entry["occurred_start"],
+                )
                 conn.execute(
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part_id, tokens),
