@@ -2926,8 +2926,11 @@ const state = {
   baseMonth: Number(TODAY.slice(5, 7)),
   selectedDate: null,
   selectedWeekKey: null,
+  selectedWeekContext: null,
   selectedBucketId: null,
   bucketEditing: false,
+  bucketEditingEntryId: null,
+  bucketEditingEntrySegments: null,
   bucketNewOpen: false,
   selectedPersonId: null,
   personEditing: false,
@@ -2955,6 +2958,9 @@ const state = {
   brushEntryId: null,
   brushRawText: "",
   brushRanges: [],
+  brushSegments: [],
+  brushRangesBySeg: {},
+  brushHistory: [],
   bucketFilter: "all",
   showArchivedBuckets: false,
   stickyOpen: null,           // "anchor" | "remind" | "inbox" | null
@@ -3064,11 +3070,23 @@ function resetDataCaches(keepMeta = false) {
   state.creatingDayEntry = false;
   state.brushMode = false;
   state.brushEntryId = null;
+  state.brushRawText = "";
+  state.brushRanges = [];
+  state.brushSegments = [];
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
   state.activePartId = null;
   state.bucketEditing = false;
+  state.bucketEditingEntryId = null;
+  state.bucketEditingEntrySegments = null;
   state.personEditing = false;
   state.anchorAppendId = null;
   state.anchorNewOpen = false;
+  state.wakePreviewText = "";
+  state.trashDrawerDetail = null;
+  state.trashRestoreOpen = false;
+  state.returnContext = null;
+  state.selectedWeekContext = null;
 }
 
 /* =========================================================
@@ -3918,7 +3936,7 @@ window.addQuickReminder = async () => {
   const darkChecked = Boolean(rd.dark || document.getElementById("newRemDark")?.checked);
   const sensitivity = (isDarkMode() && (darkChecked || isDarkOnly())) ? "dark" : "light";
   const body = { action: "upsert", title, lead_days: lead, sensitivity, include_dark: isDarkMode() };
-  if (dueDate) body.due_at = `${dueDate}T09:00:00`;
+  if (dueDate) body.due_at = dueDate;
   if (rec) {
     body.recurrence = rec;
     if (rec === "every_n_days") body.recurrence_interval = recN;
@@ -4283,8 +4301,7 @@ window.openStarChronicle = async () => {
 
 window.openBucketFromChronicle = docId => {
   closeDrawer(true);
-  switchTab("buckets");
-  openBucket(docId);
+  navigateToBucket(docId);
 };
 
 function positionDrawerBelowRow(side, rowIdx) {
@@ -4371,6 +4388,7 @@ window.openDay = (dateStr, side = "left", rowIdx = 1) => {
 
 window.openWeek = (mondayKey, calKey, side, rowIdx) => {
   state.selectedWeekKey = mondayKey;
+  state.selectedWeekContext = { mondayKey, calKey, side, rowIdx };
   state.selectedDate = null;
   state.selectedBucketId = null;
   state.editingEntryId = null;
@@ -4409,13 +4427,19 @@ window.openWeek = (mondayKey, calKey, side, rowIdx) => {
 window.closeDrawer = (silent = false) => {
   state.selectedDate = null;
   state.selectedWeekKey = null;
+  state.selectedWeekContext = null;
   if (state.tab !== "buckets") state.selectedBucketId = null;
   state.editingEntryId = null;
   state.editingEntrySegments = null;
   state.creatingDayEntry = false;
   state.brushMode = false;
   state.brushEntryId = null;
+  state.brushSegments = [];
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
   state.activePartId = null;
+  state.trashDrawerDetail = null;
+  state.trashRestoreOpen = false;
   const drawer = document.getElementById("entryDrawer");
   if (drawer) {
     drawer.classList.remove("open");
@@ -4424,9 +4448,10 @@ window.closeDrawer = (silent = false) => {
   if (!silent && state.tab === "daily") renderDailyPagesSync();
 };
 
-function renderBrushCanvasHtml() {
-  const raw = state.brushRawText;
-  const sorted = [...state.brushRanges].sort((a, b) => a.start - b.start);
+function renderBrushSegmentHtml(seg) {
+  const raw = String(seg.content || "");
+  const ranges = state.brushRangesBySeg[seg.seg_id] || [];
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
   let out = "", pos = 0;
   sorted.forEach((r, idx) => {
     if (r.start > pos) out += escapeHtml(raw.slice(pos, r.start));
@@ -4521,19 +4546,37 @@ function renderDayDrawer(dateStr) {
     <div class="drawer-actions">${headerActions.join("")}</div>
   `;
 
-  // Manual Brush Slice Mode (for specific entry)
+  // Manual Brush Slice Mode (for specific entry, per raw_segment)
   if (state.brushMode && state.brushEntryId) {
+    const segs = Array.isArray(state.brushSegments) ? state.brushSegments : [];
+    const totalMarks = state.brushHistory.length;
     body.innerHTML = `
       <div class="brush-banner">
-        <div><strong>🖍 手画荧光笔切段</strong>：拖选一段松手就是第 1 个 part，再拖下一段就是第 2 个 part（已画 <b>${state.brushRanges.length}</b> 段）。</div>
+        <div><strong>🖍 手画荧光笔切段</strong>：在单段原文内拖选切分（不可跨明暗段合并），未涂选段落将原样保留其切片与线索（已画 <b>${totalMarks}</b> 笔）。</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="act-btn" type="button" ${state.brushRanges.length ? "" : "disabled"} onclick="undoBrushRange()">撤销上一笔</button>
-          <button class="act-btn" type="button" ${state.brushRanges.length ? "" : "disabled"} onclick="clearBrushRanges()">清空</button>
-          <button class="act-btn primary" type="button" ${state.brushRanges.length ? "" : "disabled"} onclick="applyBrushSlices(${jsArg(dateStr)}, ${jsArg(state.brushEntryId)})">保存切片</button>
+          <button class="act-btn" type="button" ${totalMarks ? "" : "disabled"} onclick="undoBrushRange()">撤销上一笔</button>
+          <button class="act-btn" type="button" ${totalMarks ? "" : "disabled"} onclick="clearBrushRanges()">清空</button>
+          <button class="act-btn primary" type="button" ${totalMarks ? "" : "disabled"} onclick="applyBrushSlices(${jsArg(dateStr)}, ${jsArg(state.brushEntryId)})">保存切片</button>
           <button class="act-btn" type="button" onclick="exitBrushMode(${jsArg(dateStr)})">取消</button>
         </div>
       </div>
-      <div id="brushCanvas" class="brush-canvas" onmouseup="captureBrushSelection(${jsArg(dateStr)})" ontouchend="captureBrushSelection(${jsArg(dateStr)})">${renderBrushCanvasHtml()}</div>
+      ${segs.map((seg, si) => {
+        const segMarks = (state.brushRangesBySeg[seg.seg_id] || []).length;
+        return `
+          <div class="entry-section" style="margin-top:8px;">
+            <div class="prose-header" style="margin-bottom:6px;">
+              <span class="prose-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span>${seg.sensitivity === "dark" ? "🌙 暗区原文" : "☀ 明区原文"} #${si + 1}</span>
+                ${seg.keep_longer ? `<span class="badge">★ 记牢</span>` : ""}
+                ${seg.verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                ${seg.playful ? `<span class="badge">☺ 玩笑</span>` : ""}
+                ${segMarks ? `<span class="badge ok">已画 ${segMarks} 笔</span>` : `<span class="badge">未修改 · 将保留原切片</span>`}
+              </span>
+            </div>
+            <div class="brush-canvas" data-brush-seg-id="${escapeAttr(seg.seg_id)}" onmouseup="captureBrushSelection(${jsArg(dateStr)}, ${jsArg(seg.seg_id)})" ontouchend="captureBrushSelection(${jsArg(dateStr)}, ${jsArg(seg.seg_id)})">${renderBrushSegmentHtml(seg)}</div>
+          </div>
+        `;
+      }).join("")}
     `;
     return;
   }
@@ -4573,8 +4616,7 @@ function renderDayDrawer(dateStr) {
     if (isEditingThis) {
       const segs = state.editingEntrySegments || entry.raw_segments || [];
       const visSegs = segs.filter(s => !s._hidden);
-      const distinctSens = new Set(visSegs.map(s => s.sensitivity || "light"));
-      const multiSensMode = distinctSens.size > 1;
+      const multiSegMode = visSegs.length > 1;
       return `
         <div class="entry-section">
           <div class="prose-header">
@@ -4586,14 +4628,19 @@ function renderDayDrawer(dateStr) {
               </div>
             ` : ""}
           </div>
-          <div style="font-size:12.5px;color:var(--ink-muted);margin-bottom:8px;">修改原文会自动保留修订历史（可随时点「回退」）。</div>
-          ${multiSensMode ? visSegs.map((s, si) => `
+          <div style="font-size:12.5px;color:var(--ink-muted);margin-bottom:8px;">修改原文会自动保留修订历史（可随时点「回退」），各段原标记与明/暗属性将完整保留。</div>
+          ${multiSegMode ? visSegs.map((s, si) => `
             <div class="field-row">
-              <label>${s.sensitivity === "dark" ? "🌙 暗区段落" : "☀ 明区段落"} #${si + 1}</label>
+              <label style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span>${s.sensitivity === "dark" ? "🌙 暗区段落" : "☀ 明区段落"} #${si + 1}</span>
+                ${s.keep_longer ? `<span class="badge">★</span>` : ""}
+                ${s.verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                ${s.playful ? `<span class="badge">☺ 玩笑</span>` : ""}
+              </label>
               <textarea class="edit-textarea edit-seg-area" data-seg-idx="${si}" style="min-height:95px;">${escapeHtml(s.content || "")}</textarea>
             </div>
           `).join("") : `
-            <textarea id="editEntryArea" class="edit-textarea">${escapeHtml(visSegs.map(s => s.content || "").join("\n\n"))}</textarea>
+            <textarea id="editEntryArea" class="edit-textarea">${escapeHtml((visSegs[0] && visSegs[0].content) || "")}</textarea>
           `}
         </div>
       `;
@@ -4807,24 +4854,30 @@ window.saveDayEdit = async (dateStr, entryId) => {
   let editedVis = [];
   const multiAreas = document.querySelectorAll(".edit-seg-area");
   if (multiAreas.length > 0) {
-    multiAreas.forEach(ta => {
+    for (const ta of multiAreas) {
       const idx = Number(ta.dataset.segIdx);
       const val = (ta.value || "").trim();
       const base = visSegs[idx] || {};
-      if (val) {
-        editedVis.push({
-          ...base,
-          content: val,
-          sensitivity: base.sensitivity || (isDarkOnly() ? "dark" : "light"),
-        });
+      if (!val) {
+        showToast(`第 ${idx + 1} 段内容不能为空；如需删除整条日记请点「删除」`);
+        return;
       }
-    });
+      editedVis.push({
+        ...base,
+        content: val,
+        sensitivity: base.sensitivity || (isDarkOnly() ? "dark" : "light"),
+      });
+    }
   } else {
     const val = (document.getElementById("editEntryArea")?.value || "").trim();
     if (!val) { showToast("内容不能为空"); return; }
-    const defaultSens = (visSegs[0] && visSegs[0].sensitivity) || (isDarkOnly() ? "dark" : "light");
-    const keepLonger = visSegs.some(s => s.keep_longer);
-    editedVis = [{ content: val, sensitivity: defaultSens, keep_longer: keepLonger }];
+    const base = visSegs[0] || {};
+    const defaultSens = base.sensitivity || (isDarkOnly() ? "dark" : "light");
+    editedVis = [{
+      ...base,
+      content: val,
+      sensitivity: defaultSens,
+    }];
   }
 
   if (!editedVis.length && !hiddenSegs.length) {
@@ -4977,35 +5030,52 @@ window.requestDeclassify = async (dateStr, entryId, segId) => {
   }
 };
 
-/* Manual Brush Reslicing */
+/* Manual Brush Reslicing (strictly per raw_segment) */
 window.enterBrushMode = (dateStr, entryId) => {
   const entry = findDayEntry(dateStr, entryId);
   if (!entry) return;
-  const parts = entry.parts || [];
-  const text = parts.length
-    ? parts.map(p => p.text).join("\n")
-    : (entry.raw_segments || []).map(s => s.content || "").join("\n");
+  const rawSegs = Array.isArray(entry.raw_segments) ? entry.raw_segments : [];
+  if (!rawSegs.length) {
+    showToast("该条目没有可切分的原文段落");
+    return;
+  }
   state.brushMode = true;
   state.brushEntryId = entryId;
-  state.brushRawText = text;
-  state.brushRanges = [];
+  state.brushSegments = rawSegs.map((s, i) => ({
+    seg_id: s.seg_id || `seg_${i + 1}`,
+    content: String(s.content || ""),
+    sensitivity: s.sensitivity || "light",
+    verbatim: Boolean(s.verbatim),
+    playful: Boolean(s.playful),
+    keep_longer: Boolean(s.keep_longer),
+    allow_resurface: s.allow_resurface !== false,
+  }));
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
   renderDayDrawer(dateStr);
 };
 
 window.exitBrushMode = dateStr => {
   state.brushMode = false;
   state.brushEntryId = null;
-  state.brushRanges = [];
+  state.brushSegments = [];
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
   renderDayDrawer(dateStr);
 };
 
 window.undoBrushRange = () => {
-  state.brushRanges.pop();
+  const segId = state.brushHistory.pop();
+  if (segId && Array.isArray(state.brushRangesBySeg[segId])) {
+    state.brushRangesBySeg[segId].pop();
+    if (!state.brushRangesBySeg[segId].length) delete state.brushRangesBySeg[segId];
+  }
   renderDayDrawer(state.selectedDate);
 };
 
 window.clearBrushRanges = () => {
-  state.brushRanges = [];
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
   renderDayDrawer(state.selectedDate);
 };
 
@@ -5016,67 +5086,101 @@ function getOffsetWithin(root, node, offset) {
   return r.toString().length;
 }
 
-window.captureBrushSelection = dateStr => {
+window.captureBrushSelection = (dateStr, segId) => {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed) return;
-  const canvas = document.getElementById("brushCanvas");
-  if (!canvas || !canvas.contains(sel.anchorNode) || !canvas.contains(sel.focusNode)) return;
+  const canvases = document.querySelectorAll(".brush-canvas[data-brush-seg-id]");
+  let canvas = null;
+  for (const el of canvases) {
+    if (el.dataset.brushSegId === segId) { canvas = el; break; }
+  }
+  if (!canvas) return;
+  if (!canvas.contains(sel.anchorNode) || !canvas.contains(sel.focusNode)) {
+    sel.removeAllRanges();
+    showToast("不支持跨段涂选，请在单段原文内划选");
+    return;
+  }
   const r = sel.getRangeAt(0);
   const start = getOffsetWithin(canvas, r.startContainer, r.startOffset);
   const end = getOffsetWithin(canvas, r.endContainer, r.endOffset);
   sel.removeAllRanges();
   if (end - start < 2) return;
-  if (state.brushRanges.some(x => !(end <= x.start || start >= x.end))) {
+  const existing = state.brushRangesBySeg[segId] || [];
+  if (existing.some(x => !(end <= x.start || start >= x.end))) {
     showToast("与已画段落重叠，请选未涂色文字");
     return;
   }
-  state.brushRanges.push({ start, end });
+  existing.push({ start, end });
+  state.brushRangesBySeg[segId] = existing;
+  state.brushHistory.push(segId);
   renderDayDrawer(dateStr);
-  showToast(`已涂出第 ${state.brushRanges.length} 个 part`);
+  showToast(`已涂出第 ${state.brushHistory.length} 笔切分`);
 };
+
+function buildBrushSegmentSlices(segments, rangesBySeg) {
+  const segmentSlices = [];
+  for (const seg of (segments || [])) {
+    const ranges = rangesBySeg && rangesBySeg[seg.seg_id];
+    if (!Array.isArray(ranges) || !ranges.length) continue;
+    const raw = String(seg.content || "");
+    const sorted = [...ranges].sort((a, b) => a.start - b.start);
+    let pos = 0;
+    sorted.forEach(r => {
+      const gap = raw.slice(pos, r.start).trim();
+      if (gap) segmentSlices.push({ seg_id: seg.seg_id, text: gap });
+      const chosen = raw.slice(r.start, r.end).trim();
+      if (chosen) segmentSlices.push({ seg_id: seg.seg_id, text: chosen });
+      pos = r.end;
+    });
+    const tail = raw.slice(pos).trim();
+    if (tail) segmentSlices.push({ seg_id: seg.seg_id, text: tail });
+  }
+  return segmentSlices;
+}
 
 window.applyBrushSlices = async (dateStr, entryId) => {
   const entry = findDayEntry(dateStr, entryId);
   if (!entry) return;
-  const raw = state.brushRawText;
-  const sorted = [...state.brushRanges].sort((a, b) => a.start - b.start);
-  const slices = [];
-  let pos = 0;
-  sorted.forEach(r => {
-    const gap = raw.slice(pos, r.start).trim();
-    if (gap) slices.push(gap);
-    const chosen = raw.slice(r.start, r.end).trim();
-    if (chosen) slices.push(chosen);
-    pos = r.end;
-  });
-  const tail = raw.slice(pos).trim();
-  if (tail) slices.push(tail);
-  if (!slices.length) return;
+  const segmentSlices = buildBrushSegmentSlices(state.brushSegments, state.brushRangesBySeg);
+  if (!segmentSlices.length) {
+    showToast("请先在至少一段原文内用荧光笔涂选有效切分范围");
+    return;
+  }
 
   try {
     const res = await apiFetch(`/api/v1/dashboard/entries/${encodeURIComponent(entryId)}/manual-slice`, {
       method: "POST",
       body: {
-        slices,
+        segment_slices: segmentSlices,
         expected_version: entry.version,
         include_dark: isDarkMode(),
         dark_only: isDarkOnly(),
       },
     });
+    if (res && typeof res.version === "number") entry.version = res.version;
     state.brushMode = false;
     state.brushEntryId = null;
-    state.brushRanges = [];
+    state.brushSegments = [];
+    state.brushRangesBySeg = {};
+    state.brushHistory = [];
     state.activePartId = (res?.parts && res.parts[0]) ? res.parts[0].part_id : null;
     delete cache.days[dateStr];
     delete cache.calendars[dateStr.slice(0, 7)];
     await Promise.all([loadDayDetail(dateStr, true), loadCalendarSpread(true)]);
-    showToast(`已按荧光笔保存为 ${slices.length} 个切片`);
+    showToast(`已按荧光笔保存 ${segmentSlices.length} 个切片`);
   } catch (e) {
     showToast("保存切片失败：" + e.message);
   }
 };
 
 /* Part Inspector Actions */
+function syncPartPatchResult(entry, part, updated) {
+  if (part && updated) Object.assign(part, updated);
+  if (entry && updated && typeof updated.entry_version === "number") {
+    entry.version = updated.entry_version;
+  }
+}
+
 window.toggleHighlight = () => {
   state.highlightOn = !state.highlightOn;
   if (state.selectedDate) renderDayDrawer(state.selectedDate);
@@ -5097,7 +5201,7 @@ window.togglePartStar = async (dateStr, pid) => {
       method: "PATCH",
       body: { keep_longer: nextVal, include_dark: isDarkMode() },
     });
-    Object.assign(found.part, updated);
+    syncPartPatchResult(found.entry, found.part, updated);
     renderDayDrawer(dateStr);
     delete cache.calendars[dateStr.slice(0, 7)];
     loadCalendarSpread(true);
@@ -5116,7 +5220,7 @@ window.togglePartResurface = async (dateStr, pid) => {
       method: "PATCH",
       body: { allow_resurface: nextVal, include_dark: isDarkMode() },
     });
-    Object.assign(found.part, updated);
+    syncPartPatchResult(found.entry, found.part, updated);
     renderDayDrawer(dateStr);
     showToast(nextVal ? "已恢复自动浮现" : "已静默：不再自动浮现，仍可主动搜");
   } catch (e) {
@@ -5133,7 +5237,7 @@ window.togglePartFlag = async (dateStr, pid, flagName) => {
       method: "PATCH",
       body: { [flagName]: nextVal, include_dark: isDarkMode() },
     });
-    Object.assign(found.part, updated);
+    syncPartPatchResult(found.entry, found.part, updated);
     renderDayDrawer(dateStr);
     if (flagName === "is_verbatim") showToast(nextVal ? "已标 ❝ 关键原话" : "已取消原话标记");
     else if (flagName === "is_playful") showToast(nextVal ? "已标 ☺ 玩笑" : "已取消玩笑标记");
@@ -5151,7 +5255,7 @@ window.removeCue = async (dateStr, pid, idx) => {
       method: "PATCH",
       body: { cues: nextCues, include_dark: isDarkMode() },
     });
-    Object.assign(found.part, updated);
+    syncPartPatchResult(found.entry, found.part, updated);
     renderDayDrawer(dateStr);
   } catch (e) {
     showToast("移除线索失败：" + e.message);
@@ -5169,7 +5273,7 @@ window.addCue = async (dateStr, pid, val) => {
       method: "PATCH",
       body: { cues: nextCues, include_dark: isDarkMode() },
     });
-    Object.assign(found.part, updated);
+    syncPartPatchResult(found.entry, found.part, updated);
     renderDayDrawer(dateStr);
     showToast("已添加联想线索：" + v);
   } catch (e) {
@@ -5180,21 +5284,28 @@ window.addCue = async (dateStr, pid, val) => {
 /* =========================================================
    3. Tab 2: Topic Buckets
    ========================================================= */
-async function loadBuckets(force = false) {
+let bucketDetailSeq = 0;
+
+async function loadBuckets(force = false, opts = {}) {
+  const fetchOnly = Boolean(opts && opts.fetchOnly);
   const ver = cache.scopeVersion;
   if (!force && cache.buckets !== null) {
+    if (fetchOnly) return;
     renderBucketsPagesSync();
     if (!isCompactView() && state.selectedBucketId && !cache.bucketDetails[state.selectedBucketId]) {
       await loadBucketDetail(state.selectedBucketId);
     }
     return;
   }
-  document.getElementById("pageLeft").innerHTML = `<div class="page-heading"><span>主题桶</span></div><div class="loading-hint">正在加载主题桶…</div>`;
+  if (!fetchOnly) {
+    document.getElementById("pageLeft").innerHTML = `<div class="page-heading"><span>主题桶</span></div><div class="loading-hint">正在加载主题桶…</div>`;
+  }
   try {
     const res = await apiFetch(`/api/v1/dashboard/buckets?${scopeQuery()}&include_archived=${state.showArchivedBuckets}`);
     if (ver !== cache.scopeVersion) return;
     cache.buckets = Array.isArray(res?.buckets) ? res.buckets : [];
     if (!state.showArchivedBuckets) cache.activeBuckets = cache.buckets;
+    if (fetchOnly) return;
     if (cache.buckets.length && !cache.buckets.some(b => b.doc_id === state.selectedBucketId)) {
       state.selectedBucketId = cache.buckets[0].doc_id;
     } else if (!cache.buckets.length) {
@@ -5212,17 +5323,19 @@ async function loadBuckets(force = false) {
 async function loadBucketDetail(docId, force = false) {
   if (!docId) return null;
   const ver = cache.scopeVersion;
+  const mySeq = ++bucketDetailSeq;
   if (!force && cache.bucketDetails[docId]) {
-    refreshBucketViewSync();
+    if (state.selectedBucketId === docId) refreshBucketViewSync();
     return cache.bucketDetails[docId];
   }
   try {
     const detail = await apiFetch(`/api/v1/dashboard/buckets/${encodeURIComponent(docId)}?${scopeQuery()}`);
-    if (ver !== cache.scopeVersion) return null;
+    if (ver !== cache.scopeVersion || mySeq !== bucketDetailSeq || state.selectedBucketId !== docId) return null;
     cache.bucketDetails[docId] = detail;
     refreshBucketViewSync();
     return detail;
   } catch (e) {
+    if (ver !== cache.scopeVersion || mySeq !== bucketDetailSeq) return null;
     if (e.status === 404) {
       delete cache.bucketDetails[docId];
       if (state.selectedBucketId === docId) {
@@ -5250,15 +5363,11 @@ function renderBucketDetailInner(detail, isDrawer = false) {
   const linkedDays = Array.isArray(detail.linked_days) ? detail.linked_days : [];
   const allParts = entries.flatMap(e => (e.parts || []).map(p => ({ ...p, _entry_id: e.entry_id })));
   const undoEntry = [...entries].reverse().find(e => e.has_history && e.prev_version != null) || null;
-  const editTargetEntry = entries.length ? entries[entries.length - 1] : null;
 
   if (state.bucketEditing) {
-    const bodyText = editTargetEntry
-      ? (editTargetEntry.raw_segments || []).map(s => s.content || "").join("\n\n")
-      : "";
     return `
       <div class="page-heading">
-        <span>编辑主题桶</span>
+        <span>编辑主题桶信息</span>
         <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(doc.slug || doc.doc_id)})" title="复制桶 ID：${escapeAttr(doc.slug || doc.doc_id)}">#</button>
       </div>
       <div class="field-row"><label>标题</label><input id="bkEditTitle" class="field-input" value="${escapeAttr(doc.title)}" /></div>
@@ -5271,16 +5380,94 @@ function renderBucketDetailInner(detail, isDrawer = false) {
         </select>
       </div>
       <div class="field-row"><label>一句话简介</label><input id="bkEditSummary" class="field-input" value="${escapeAttr(doc.summary_hint || "")}" /></div>
-      <div class="field-row">
-        <label>${entries.length > 1 ? `最新条目正文（条目 #${entries.length}，v${editTargetEntry.version}）` : "正文"}</label>
-        <textarea id="bkEditBody" class="edit-textarea">${escapeHtml(bodyText)}</textarea>
-      </div>
+      ${entries.length === 0 ? `
+        <div class="field-row">
+          <label>首条正文（可选）</label>
+          <textarea id="bkEditFirstBody" class="edit-textarea" placeholder="该主题桶还没有正文，可在此写下首条记录…"></textarea>
+        </div>
+      ` : `<div style="font-size:12px;color:var(--ink-muted);margin:6px 0;">正文内容请在下方各条记录卡片上单独点「修改」编辑。</div>`}
       <div style="display:flex;gap:8px;margin-top:8px;">
         <button class="act-btn primary" type="button" onclick="saveBucketEdit(${jsArg(doc.doc_id)})">保存修改</button>
         <button class="act-btn" type="button" onclick="state.bucketEditing=false;refreshBucketViewSync();">取消</button>
       </div>
     `;
   }
+
+  const entriesHtml = entries.length ? entries.map((entry, eIdx) => {
+    const parts = Array.isArray(entry.parts) ? entry.parts : [];
+    const isEditingThis = state.bucketEditingEntryId === entry.entry_id;
+
+    if (isEditingThis) {
+      const segs = state.bucketEditingEntrySegments || entry.raw_segments || [];
+      const visSegs = segs.filter(s => !s._hidden);
+      const multiSegMode = visSegs.length > 1;
+      return `
+        <div class="entry-section" style="margin-top:8px;">
+          <div class="prose-header">
+            <span class="prose-title">修改条目 #${eIdx + 1} · ${escapeHtml(String(entry.occurred_start || "").slice(0, 16).replace("T", " "))} (v${entry.version})</span>
+            <div style="display:flex;gap:6px;">
+              <button class="act-btn primary" type="button" onclick="saveBucketEntryEdit(${jsArg(doc.doc_id)}, ${jsArg(entry.entry_id)})">保存修改</button>
+              <button class="act-btn" type="button" onclick="cancelBucketEntryEdit()">取消</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--ink-muted);margin-bottom:8px;">修改正文会自动保留修订历史（可点「回退」），各段标记与明/暗属性将完整保留。</div>
+          ${multiSegMode ? visSegs.map((s, si) => `
+            <div class="field-row">
+              <label style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span>${s.sensitivity === "dark" ? "🌙 暗区段落" : "☀ 明区段落"} #${si + 1}</span>
+                ${s.keep_longer ? `<span class="badge">★</span>` : ""}
+                ${s.verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                ${s.playful ? `<span class="badge">☺ 玩笑</span>` : ""}
+              </label>
+              <textarea class="edit-textarea bk-edit-seg-area" data-seg-idx="${si}" style="min-height:95px;">${escapeHtml(s.content || "")}</textarea>
+            </div>
+          `).join("") : `
+            <textarea id="bkEditEntryArea" class="edit-textarea">${escapeHtml((visSegs[0] && visSegs[0].content) || "")}</textarea>
+          `}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="entry-section" style="margin-top:8px;">
+        <div class="prose-header">
+          <span class="prose-title" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span>${escapeHtml(String(entry.occurred_start || "").slice(0, 16).replace("T", " "))} · ${parts.length} 段 (v${entry.version})</span>
+            <button class="id-icon-btn" type="button" onclick="copyId(${jsArg(entry.entry_id)})" title="复制此条归档 ID：${escapeAttr(entry.entry_id)}">#</button>
+          </span>
+          <div class="prose-tools">
+            <button class="mini-tool" type="button" onclick="startBucketEntryEdit(${jsArg(doc.doc_id)}, ${jsArg(entry.entry_id)})">修改</button>
+            ${entry.has_history && entry.prev_version != null ? `<button class="mini-tool" type="button" onclick="undoBucketEntry(${jsArg(doc.doc_id)}, ${jsArg(entry.entry_id)})">回退 v${entry.prev_version}</button>` : ""}
+            ${eIdx === 0 ? `<button class="mini-tool ${state.highlightOn ? 'active' : ''}" type="button" onclick="toggleHighlight()">${state.highlightOn ? "荧光笔：开" : "荧光笔：关"}</button>` : ""}
+          </div>
+        </div>
+        <div class="prose-flow ${state.highlightOn ? '' : 'plain-mode'}">
+          ${parts.length ? parts.map((p, idx) => `
+            <div class="part-block" onclick="selectBucketPart(${jsArg(p.part_id)})">
+              <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${state.bucketActivePartId === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star" title="记牢一点">★</span>` : ""}${p.is_verbatim ? `<span class="inline-verbatim" title="关键原话">❝</span>` : ""}${p.is_playful ? `<span class="inline-playful" title="玩笑 / 非字面事实">☺</span>` : ""}${escapeHtml(p.text)}</span>
+            </div>
+            ${state.bucketActivePartId === p.part_id ? `
+              <div class="part-inspector">
+                <div class="inspector-row">
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    ${p.sensitivity === "dark" ? `<span class="badge dark">🌙 暗区</span>` : `<span class="badge ok">☀ 明区</span>`}
+                    ${p.is_verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
+                    ${p.is_playful ? `<span class="badge">☺ 玩笑</span>` : ""}
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="act-btn ${p.keep_longer ? 'starred' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'keep_longer')">${p.keep_longer ? "★ 已记牢" : "☆ 记牢"}</button>
+                    <button class="act-btn ${p.is_verbatim ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_verbatim')">${p.is_verbatim ? "❝ 已标原话" : "❝ 原话"}</button>
+                    <button class="act-btn ${p.is_playful ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_playful')">${p.is_playful ? "☺ 已标玩笑" : "☺ 玩笑"}</button>
+                    <button class="act-btn" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'allow_resurface')">${p.allow_resurface ? "关浮现" : "开浮现"}</button>
+                  </div>
+                </div>
+              </div>
+            ` : ""}
+          `).join("") : `<div style="font-size:12.5px;color:var(--ink-muted);">该条目暂无切片，点上方「修改」编辑原文。</div>`}
+        </div>
+      </div>
+    `;
+  }).join("") : `<div style="font-size:13px;color:var(--ink-muted);padding:10px 0;">桶内还没有正文切片，点上方「修改」添加内容。</div>`;
 
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
@@ -5293,7 +5480,7 @@ function renderBucketDetailInner(detail, isDrawer = false) {
     </div>
 
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-      <button class="act-btn" type="button" onclick="state.bucketEditing=true;refreshBucketViewSync();">修改</button>
+      <button class="act-btn" type="button" onclick="state.bucketEditing=true;state.bucketEditingEntryId=null;state.bucketEditingEntrySegments=null;refreshBucketViewSync();">修改</button>
       <button class="act-btn" type="button" ${undoEntry ? "" : "disabled"} onclick="undoBucketEdit(${jsArg(doc.doc_id)})">回退${undoEntry ? ` (v${undoEntry.prev_version})` : ""}</button>
       <button class="act-btn" type="button" onclick="toggleBucketArchive(${jsArg(doc.doc_id)})">${doc.status === 'archived' ? '重新激活' : '标为已结项'}</button>
       <button class="act-btn danger" type="button" onclick="deleteBucket(${jsArg(doc.doc_id)})">删除</button>
@@ -5317,46 +5504,26 @@ function renderBucketDetailInner(detail, isDrawer = false) {
 
     <div>
       <div class="prose-header">
-        <span class="prose-title">桶内时间线 · ${allParts.length} 个切片（点某段可标 ★ / ❝ / ☺）</span>
-        <button class="mini-tool ${state.highlightOn ? 'active' : ''}" type="button" onclick="toggleHighlight()">${state.highlightOn ? "荧光笔：开" : "荧光笔：关"}</button>
+        <span class="prose-title">桶内时间线 · ${entries.length} 条记录 · ${allParts.length} 个切片（点某段可标 ★ / ❝ / ☺）</span>
+        ${!entries.length ? `<button class="mini-tool ${state.highlightOn ? 'active' : ''}" type="button" onclick="toggleHighlight()">${state.highlightOn ? "荧光笔：开" : "荧光笔：关"}</button>` : ""}
       </div>
-      <div class="prose-flow ${state.highlightOn ? '' : 'plain-mode'}">
-        ${allParts.length ? allParts.map((p, idx) => `
-          <div class="part-block" onclick="selectBucketPart(${jsArg(p.part_id)})">
-            <span class="part-span hl-${idx % 5} ${p.sensitivity === 'dark' ? 'dark-part' : ''} ${!p.allow_resurface ? 'muted-resurface' : ''} ${state.bucketActivePartId === p.part_id ? 'active-part' : ''}">${p.keep_longer ? `<span class="inline-star" title="记牢一点">★</span>` : ""}${p.is_verbatim ? `<span class="inline-verbatim" title="关键原话">❝</span>` : ""}${p.is_playful ? `<span class="inline-playful" title="玩笑 / 非字面事实">☺</span>` : ""}${escapeHtml(p.text)}</span>
-          </div>
-          ${state.bucketActivePartId === p.part_id ? `
-            <div class="part-inspector">
-              <div class="inspector-row">
-                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                  ${p.sensitivity === "dark" ? `<span class="badge dark">🌙 暗区</span>` : `<span class="badge ok">☀ 明区</span>`}
-                  ${p.is_verbatim ? `<span class="badge rose">❝ 原话</span>` : ""}
-                  ${p.is_playful ? `<span class="badge">☺ 玩笑</span>` : ""}
-                </div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="act-btn ${p.keep_longer ? 'starred' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'keep_longer')">${p.keep_longer ? "★ 已记牢" : "☆ 记牢"}</button>
-                  <button class="act-btn ${p.is_verbatim ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_verbatim')">${p.is_verbatim ? "❝ 已标原话" : "❝ 原话"}</button>
-                  <button class="act-btn ${p.is_playful ? 'primary' : ''}" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'is_playful')">${p.is_playful ? "☺ 已标玩笑" : "☺ 玩笑"}</button>
-                  <button class="act-btn" type="button" onclick="toggleBucketPartFlag(${jsArg(doc.doc_id)}, ${jsArg(p.part_id)}, 'allow_resurface')">${p.allow_resurface ? "关浮现" : "开浮现"}</button>
-                </div>
-              </div>
-            </div>
-          ` : ""}
-        `).join("") : `<div style="font-size:13px;color:var(--ink-muted);">桶内还没有正文切片，点上方「修改」添加内容。</div>`}
-      </div>
+      ${entriesHtml}
     </div>
   `;
 }
 
 function renderBucketsPagesSync() {
+  const bucketsLoaded = cache.buckets !== null;
   const list = cache.buckets || [];
   const dynamicCats = [...new Set(list.map(b => b.category).filter(Boolean))];
-  if (state.bucketFilter !== "all" && !dynamicCats.includes(state.bucketFilter)) state.bucketFilter = "all";
+  if (bucketsLoaded && state.bucketFilter !== "all" && !dynamicCats.includes(state.bucketFilter)) state.bucketFilter = "all";
   const filtered = list.filter(b => state.bucketFilter === "all" || b.category === state.bucketFilter);
-  if (filtered.length && !filtered.some(b => b.doc_id === state.selectedBucketId)) {
-    state.selectedBucketId = filtered[0].doc_id;
-  } else if (!filtered.length) {
-    state.selectedBucketId = null;
+  if (bucketsLoaded) {
+    if (filtered.length && !filtered.some(b => b.doc_id === state.selectedBucketId)) {
+      state.selectedBucketId = filtered[0].doc_id;
+    } else if (!filtered.length) {
+      state.selectedBucketId = null;
+    }
   }
   const compact = isCompactView();
   const detail = state.selectedBucketId ? cache.bucketDetails[state.selectedBucketId] : null;
@@ -5445,6 +5612,8 @@ window.openBucket = async docId => {
   state.selectedBucketId = docId;
   state.selectedDate = null;
   state.bucketEditing = false;
+  state.bucketEditingEntryId = null;
+  state.bucketEditingEntrySegments = null;
   if (isCompactView()) {
     const drawer = document.getElementById("entryDrawer");
     const spread = document.getElementById("bookSpread");
@@ -5456,6 +5625,31 @@ window.openBucket = async docId => {
     renderBucketsPagesSync();
   }
   await loadBucketDetail(docId, true);
+};
+
+window.navigateToBucket = async docId => {
+  if (!docId) return;
+  switchTab("buckets", false, true);
+  state.selectedBucketId = docId;
+  state.selectedDate = null;
+  state.bucketEditing = false;
+  state.bucketEditingEntryId = null;
+  state.bucketEditingEntrySegments = null;
+  state.bucketActivePartId = null;
+
+  await loadBuckets(false, { fetchOnly: true });
+  let found = (cache.buckets || []).find(b => b.doc_id === docId);
+  if (!found && !state.showArchivedBuckets) {
+    state.showArchivedBuckets = true;
+    cache.buckets = null;
+    await loadBuckets(true, { fetchOnly: true });
+    found = (cache.buckets || []).find(b => b.doc_id === docId);
+  }
+  if (found && state.bucketFilter !== "all" && found.category !== state.bucketFilter) {
+    state.bucketFilter = "all";
+  }
+  state.selectedBucketId = docId;
+  await openBucket(docId);
 };
 
 function renderBucketDrawer(docId) {
@@ -5511,10 +5705,13 @@ window.saveBucketEdit = async docId => {
   const detail = cache.bucketDetails[docId];
   if (!detail) return;
   const doc = detail.doc;
-  const newTitle = (document.getElementById("bkEditTitle")?.value || "").trim() || doc.title;
+  const newTitle = (document.getElementById("bkEditTitle")?.value || "").trim();
+  if (!newTitle) { showToast("主题桶标题不能为空"); return; }
   const newCat = document.getElementById("bkEditCat")?.value || doc.category;
   const newSummary = (document.getElementById("bkEditSummary")?.value || "").trim();
-  const newBody = (document.getElementById("bkEditBody")?.value || "").trim();
+  const entries = detail.entries || [];
+  const firstBodyEl = document.getElementById("bkEditFirstBody");
+  const firstBody = firstBodyEl ? (firstBodyEl.value || "").trim() : "";
 
   try {
     await apiFetch(`/api/v1/dashboard/docs/${encodeURIComponent(docId)}`, {
@@ -5527,36 +5724,18 @@ window.saveBucketEdit = async docId => {
       },
     });
 
-    const entries = detail.entries || [];
-    const targetEntry = entries.length ? entries[entries.length - 1] : null;
-    const oldBody = targetEntry
-      ? (targetEntry.raw_segments || []).map(s => s.content || "").join("\n\n").trim()
-      : "";
-
-    if (newBody && newBody !== oldBody) {
+    if (entries.length === 0 && firstBody) {
       const sens = doc.sensitivity === "dark" ? "dark" : "light";
-      if (targetEntry) {
-        const res = await callMendWithConfirm({
-          action: "edit_entry",
-          entry_id: targetEntry.entry_id,
-          expected_version: targetEntry.version,
-          segments: [{ content: newBody, sensitivity: sens }],
-          include_dark: isDarkMode(),
-          reason: "dashboard_bucket_edit",
-        });
-        if (res && res.cancelled) return;
-      } else {
-        await apiFetch("/api/v1/ink", {
-          method: "POST",
-          body: {
-            target_type: "topic",
-            target_id: doc.slug,
-            fixed_sensitivity: sens,
-            author: "human_edit",
-            segments: [{ content: newBody, sensitivity: sens }],
-          },
-        });
-      }
+      await apiFetch("/api/v1/ink", {
+        method: "POST",
+        body: {
+          target_type: "topic",
+          target_id: doc.slug,
+          fixed_sensitivity: sens,
+          author: "human_edit",
+          segments: [{ content: firstBody, sensitivity: sens }],
+        },
+      });
     }
 
     state.bucketEditing = false;
@@ -5565,17 +5744,121 @@ window.saveBucketEdit = async docId => {
     cache.activeBuckets = null;
     await loadBuckets(true);
     await loadBucketDetail(docId, true);
-    showToast("主题桶修改已保存");
+    showToast("主题桶信息已保存");
   } catch (e) {
     showToast("保存失败：" + e.message);
   }
 };
 
-window.undoBucketEdit = async docId => {
+window.startBucketEntryEdit = async (docId, entryId) => {
   const detail = cache.bucketDetails[docId];
   if (!detail) return;
-  const target = [...(detail.entries || [])].reverse().find(e => e.has_history && e.prev_version != null);
-  if (!target) return;
+  const entry = (detail.entries || []).find(e => e.entry_id === entryId);
+  if (!entry) return;
+  let segs = (entry.raw_segments || []).map(s => ({ ...s, _hidden: false }));
+  if (isDarkOnly()) {
+    try {
+      const fullDetail = await apiFetch(`/api/v1/dashboard/buckets/${encodeURIComponent(docId)}?include_dark=true&dark_only=false`);
+      const fullEntry = (fullDetail?.entries || []).find(e => e.entry_id === entryId);
+      if (fullEntry && Array.isArray(fullEntry.raw_segments)) {
+        segs = fullEntry.raw_segments.map(s => ({ ...s, _hidden: s.sensitivity !== "dark" }));
+      }
+    } catch (_) {}
+  }
+  state.bucketEditing = false;
+  state.bucketEditingEntryId = entryId;
+  state.bucketEditingEntrySegments = segs;
+  refreshBucketViewSync();
+};
+
+window.cancelBucketEntryEdit = () => {
+  state.bucketEditingEntryId = null;
+  state.bucketEditingEntrySegments = null;
+  refreshBucketViewSync();
+};
+
+window.saveBucketEntryEdit = async (docId, entryId) => {
+  const detail = cache.bucketDetails[docId];
+  if (!detail) return;
+  const doc = detail.doc;
+  const entry = (detail.entries || []).find(e => e.entry_id === entryId);
+  if (!entry) return;
+  const origSegs = state.bucketEditingEntrySegments || entry.raw_segments || [];
+  const hiddenSegs = origSegs.filter(s => s._hidden).map(({ _hidden, ...rest }) => rest);
+  const visSegs = origSegs.filter(s => !s._hidden);
+  const fallbackSens = doc.sensitivity === "dark" ? "dark" : (isDarkOnly() ? "dark" : "light");
+
+  let editedVis = [];
+  const multiAreas = document.querySelectorAll(".bk-edit-seg-area");
+  if (multiAreas.length > 0) {
+    for (const ta of multiAreas) {
+      const idx = Number(ta.dataset.segIdx);
+      const val = (ta.value || "").trim();
+      const base = visSegs[idx] || {};
+      if (!val) {
+        showToast(`第 ${idx + 1} 段正文不能为空`);
+        return;
+      }
+      editedVis.push({
+        ...base,
+        content: val,
+        sensitivity: base.sensitivity || fallbackSens,
+      });
+    }
+  } else {
+    const val = (document.getElementById("bkEditEntryArea")?.value || "").trim();
+    if (!val) {
+      showToast("正文内容不能为空");
+      return;
+    }
+    const base = visSegs[0] || {};
+    editedVis = [{
+      ...base,
+      content: val,
+      sensitivity: base.sensitivity || fallbackSens,
+    }];
+  }
+
+  if (!editedVis.length && !hiddenSegs.length) {
+    showToast("正文内容不能为空");
+    return;
+  }
+
+  const finalSegments = [...editedVis, ...hiddenSegs].map(({ _hidden, ...rest }) => rest);
+  const origHadDark = origSegs.some(s => s.sensitivity === "dark");
+  const newHasDark = finalSegments.some(s => s.sensitivity === "dark");
+  const payload = {
+    action: "edit_entry",
+    entry_id: entryId,
+    expected_version: entry.version,
+    segments: finalSegments,
+    include_dark: isDarkMode(),
+    reason: "dashboard_bucket_entry_edit",
+  };
+  if (origHadDark && !newHasDark) payload.confirm_remove_dark = true;
+
+  try {
+    const res = await callMendWithConfirm(payload);
+    if (res && res.cancelled) return;
+    state.bucketEditingEntryId = null;
+    state.bucketEditingEntrySegments = null;
+    state.bucketActivePartId = null;
+    delete cache.bucketDetails[docId];
+    cache.buckets = null;
+    cache.activeBuckets = null;
+    await loadBuckets(true);
+    await loadBucketDetail(docId, true);
+    showToast(`已保存为 v${res?.version || (entry.version + 1)}`);
+  } catch (e) {
+    showToast("保存修改失败：" + e.message);
+  }
+};
+
+window.undoBucketEntry = async (docId, entryId) => {
+  const detail = cache.bucketDetails[docId];
+  if (!detail) return;
+  const target = (detail.entries || []).find(e => e.entry_id === entryId);
+  if (!target || !target.has_history || target.prev_version == null) return;
   try {
     const res = await callMendWithConfirm({
       action: "undo_entry",
@@ -5586,12 +5869,22 @@ window.undoBucketEdit = async docId => {
       reason: "dashboard_bucket_undo",
     });
     if (res && res.cancelled) return;
+    state.bucketEditingEntryId = null;
+    state.bucketEditingEntrySegments = null;
     delete cache.bucketDetails[docId];
     await loadBucketDetail(docId, true);
     showToast(`已回退至 v${target.prev_version}`);
   } catch (e) {
     showToast("回退失败：" + e.message);
   }
+};
+
+window.undoBucketEdit = async docId => {
+  const detail = cache.bucketDetails[docId];
+  if (!detail) return;
+  const target = [...(detail.entries || [])].reverse().find(e => e.has_history && e.prev_version != null);
+  if (!target) return;
+  await undoBucketEntry(docId, target.entry_id);
 };
 
 window.selectBucketPart = partId => {
@@ -5603,9 +5896,10 @@ window.toggleBucketPartFlag = async (docId, partId, flagName) => {
   const detail = cache.bucketDetails[docId];
   if (!detail) return;
   let part = null;
+  let ownerEntry = null;
   for (const e of detail.entries || []) {
     part = (e.parts || []).find(p => p.part_id === partId);
-    if (part) break;
+    if (part) { ownerEntry = e; break; }
   }
   if (!part) return;
   const nextVal = !part[flagName];
@@ -5614,7 +5908,7 @@ window.toggleBucketPartFlag = async (docId, partId, flagName) => {
       method: "PATCH",
       body: { [flagName]: nextVal, include_dark: isDarkMode() },
     });
-    Object.assign(part, updated);
+    syncPartPatchResult(ownerEntry, part, updated);
     refreshBucketViewSync();
     if (flagName === "keep_longer") showToast(nextVal ? "已标 ★ 记牢" : "已取消 ★");
     else if (flagName === "is_verbatim") showToast(nextVal ? "已标 ❝ 关键原话" : "已取消原话标记");
@@ -5664,6 +5958,8 @@ window.deleteBucket = async docId => {
       reason: "Dashboard 删除主题桶",
     });
     if (res && res.cancelled) return;
+    state.bucketEditingEntryId = null;
+    state.bucketEditingEntrySegments = null;
     delete cache.bucketDetails[docId];
     cache.buckets = null;
     cache.activeBuckets = null;
@@ -8517,8 +8813,9 @@ window.openSearchHit = async idx => {
     const dt = hit.diary_date || hit.date;
     if (dt) jumpToDiaryPart(dt, hit.part_id || null);
   } else if (hit.kind === "bucket") {
-    switchTab("buckets");
-    if (hit.bucket_id || hit.doc_id) openBucket(hit.bucket_id || hit.doc_id);
+    const targetId = hit.bucket_id || hit.doc_id;
+    if (targetId) await navigateToBucket(targetId);
+    else switchTab("buckets");
   } else if (hit.kind === "boot") {
     switchTab("boot");
     await loadBoot(false);
@@ -8556,7 +8853,7 @@ function renderCurrentTabSync() {
   else if (state.tab === "settings") renderSettingsPagesSync();
 }
 
-function switchTab(tab, keepReturn = false) {
+function switchTab(tab, keepReturn = false, skipLoad = false) {
   if (!keepReturn) state.returnContext = null;
   state.tab = tab;
   state.ymOpenSide = null;
@@ -8567,20 +8864,43 @@ function switchTab(tab, keepReturn = false) {
   state.creatingDayEntry = false;
   state.brushMode = false;
   state.brushEntryId = null;
+  state.brushSegments = [];
+  state.brushRangesBySeg = {};
+  state.brushHistory = [];
+  state.bucketEditing = false;
+  state.bucketEditingEntryId = null;
+  state.bucketEditingEntrySegments = null;
   closeDrawer(true);
   document.querySelectorAll(".index-tab").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === tab));
-  loadCurrentTab(false);
+  if (!skipLoad) loadCurrentTab(false);
 }
 
 document.querySelectorAll(".index-tab").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
 async function refreshAfterModeOrScope() {
   const prevDate = state.selectedDate;
-  const prevWeek = state.selectedWeekKey;
+  const prevWeekCtx = state.selectedWeekContext ? { ...state.selectedWeekContext } : null;
   const prevBucket = state.selectedBucketId;
   const drawerWasOpen = document.getElementById("entryDrawer").classList.contains("open");
+  const stickyWasOpen = Boolean(state.stickyOpen);
+
+  // Immediately close drawer and clear DOM before async fetches to prevent dark-content residue
+  closeDrawer(true);
+  const drawerHeader = document.getElementById("drawerHeader");
+  const drawerBody = document.getElementById("drawerBody");
+  if (drawerHeader) drawerHeader.innerHTML = "";
+  if (drawerBody) drawerBody.innerHTML = "";
+  if (stickyWasOpen) {
+    const pop = document.getElementById("stickyPopover");
+    if (pop) pop.innerHTML = `<div class="loading-hint">正在切换视图…</div>`;
+  }
 
   resetDataCaches(true);
+  if (!isDarkMode()) {
+    state.wakePreviewMode = "day";
+    state.anchorDraft.dark = false;
+    state.remindDraft.dark = false;
+  }
   document.getElementById("searchDropdown").classList.remove("open");
 
   if (!state.unlocked) return;
@@ -8592,13 +8912,15 @@ async function refreshAfterModeOrScope() {
   await Promise.allSettled(tasks);
 
   if (drawerWasOpen) {
-    if (prevDate) {
-      state.selectedDate = prevDate;
-      await loadDayDetail(prevDate, true);
-    } else if (prevWeek) {
-      closeDrawer();
-    } else if (state.tab === "buckets" && prevBucket) {
-      await loadBucketDetail(prevBucket, true);
+    if (prevDate && state.tab === "daily") {
+      openDay(prevDate);
+    } else if (prevWeekCtx && state.tab === "daily") {
+      const cal = cache.calendars[prevWeekCtx.calKey];
+      if (cal && cal.weeks && cal.weeks[prevWeekCtx.mondayKey]) {
+        openWeek(prevWeekCtx.mondayKey, prevWeekCtx.calKey, prevWeekCtx.side, prevWeekCtx.rowIdx);
+      }
+    } else if (prevBucket && state.tab === "buckets" && (cache.buckets || []).some(b => b.doc_id === prevBucket)) {
+      await openBucket(prevBucket);
     }
   }
 }

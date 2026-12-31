@@ -1171,7 +1171,7 @@ def test_p1_4_set_resurface_updates_sha256_and_preserves_mute_across_rebuild_and
     svc.mend(
         "patch_entry",
         entry_id=e_two_seg["entry_id"],
-        expected_version=1,
+        expected_version=2,
         patches=[{"old_text": "待修补的另一段落原文", "new_text": "已修补的另一段落新文"}],
         now="2026-12-21T18:15:00+08:00",
     )

@@ -752,16 +752,111 @@ class RosemaryService:
         *,
         doc_id: str,
         now_str: str,
+        skip_version_bump_entry_id: str | None = None,
     ) -> dict[str, list[str]]:
-        """Ratchet all auxiliary items linked to any entry of a topic transitioning to dark."""
+        """Ratchet all entries, parts, external vectors, and auxiliary items of a topic transitioning to dark."""
         combined = self._empty_ratcheted()
-        entry_rows = conn.execute("SELECT id FROM entries WHERE doc_id = ?", (doc_id,)).fetchall()
+        doc_row = conn.execute("SELECT doc_type, slug FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        doc_type = str(doc_row["doc_type"]) if doc_row is not None else "topic"
+        doc_slug = str(doc_row["slug"]) if doc_row is not None else ""
+
+        entry_rows = conn.execute(
+            """
+            SELECT id, version, has_dark, raw_segments_json, author, derivation_status, deleted_at
+            FROM entries
+            WHERE doc_id = ?
+            """,
+            (doc_id,),
+        ).fetchall()
         for entry_row in entry_rows:
-            eid = entry_row["id"]
-            part_ids = [
-                r["id"]
-                for r in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (eid,)).fetchall()
-            ]
+            eid = str(entry_row["id"])
+            part_rows = conn.execute(
+                "SELECT id, sensitivity FROM parts WHERE entry_id = ?",
+                (eid,),
+            ).fetchall()
+            part_ids = [str(r["id"]) for r in part_rows]
+            light_part_ids = [str(r["id"]) for r in part_rows if str(r["sensitivity"]) != "dark"]
+
+            if light_part_ids:
+                conn.execute(
+                    "UPDATE parts SET sensitivity = 'dark' WHERE entry_id = ? AND sensitivity != 'dark'",
+                    (eid,),
+                )
+                for pid in light_part_ids:
+                    if pid not in combined["parts"]:
+                        combined["parts"].append(pid)
+
+            if not self.config.allow_external_dark_derivation and part_ids:
+                part_ph = ",".join("?" for _ in part_ids)
+                conn.execute(
+                    f"DELETE FROM part_cue_embeddings WHERE part_id IN ({part_ph})",
+                    part_ids,
+                )
+                conn.execute(
+                    f"DELETE FROM part_embeddings WHERE part_id IN ({part_ph})",
+                    part_ids,
+                )
+
+            segments = json.loads(entry_row["raw_segments_json"])
+            seg_changed = False
+            for seg in segments:
+                if isinstance(seg, dict) and seg.get("sensitivity") != "dark":
+                    seg["sensitivity"] = "dark"
+                    seg_changed = True
+
+            if seg_changed or int(entry_row["has_dark"]) != 1:
+                cur_version = int(entry_row["version"])
+                bump_version = eid != skip_version_bump_entry_id
+                new_version = cur_version + 1 if bump_version else cur_version
+                new_raw_json = json.dumps(segments, ensure_ascii=False)
+                new_sha = self._compute_content_sha256(
+                    target_type=doc_type,
+                    slug=doc_slug,
+                    author=str(entry_row["author"]),
+                    segments=segments,
+                )
+                requeue_derive = (
+                    bump_version
+                    and entry_row["deleted_at"] is None
+                    and str(entry_row["derivation_status"]) in ("pending", "running")
+                )
+                if requeue_derive:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET raw_segments_json   = ?,
+                            content_sha256      = ?,
+                            has_dark            = 1,
+                            version             = ?,
+                            derivation_status   = 'pending',
+                            derivation_attempts = 0,
+                            updated_at          = ?
+                        WHERE id = ?
+                        """,
+                        (new_raw_json, new_sha, new_version, now_str, eid),
+                    )
+                    self._enqueue_job(
+                        conn,
+                        job_type="derive_entry",
+                        dedup_key=f"derive_entry:{eid}",
+                        payload={"entry_id": eid, "expected_version": new_version},
+                        priority=10,
+                        now_str=now_str,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET raw_segments_json = ?,
+                            content_sha256    = ?,
+                            has_dark          = 1,
+                            version           = ?,
+                            updated_at        = ?
+                        WHERE id = ?
+                        """,
+                        (new_raw_json, new_sha, new_version, now_str, eid),
+                    )
+
             sub = self._ratchet_sensitivity_dark(
                 conn,
                 entry_id=eid,
@@ -778,6 +873,7 @@ class RosemaryService:
         doc: sqlite3.Row | None = None,
         doc_id: str | None = None,
         now_str: str,
+        skip_version_bump_entry_id: str | None = None,
     ) -> dict[str, list[str]] | None:
         """One-way ratchet: atomically upgrade a topic document to fixed_sensitivity='dark'
         and ratchet all existing entries of that topic via _ratchet_sensitivity_dark.
@@ -803,7 +899,12 @@ class RosemaryService:
         )
         if cur.rowcount <= 0:
             return None
-        return self._ratchet_topic_entries_dark(conn, doc_id=target_doc_id, now_str=now_str)
+        return self._ratchet_topic_entries_dark(
+            conn,
+            doc_id=target_doc_id,
+            now_str=now_str,
+            skip_version_bump_entry_id=skip_version_bump_entry_id,
+        )
 
     @staticmethod
     def _normalize_slug(doc_type: str, target_id: str | None) -> str:
@@ -2552,7 +2653,12 @@ class RosemaryService:
                 entry_allow_resurface=bool(int(entry["allow_resurface"])),
             )
             if doc["doc_type"] == "topic" and new_has_dark:
-                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(
+                    conn,
+                    doc=doc,
+                    now_str=now_str,
+                    skip_version_bump_entry_id=entry_id,
+                )
                 if topic_ratcheted:
                     self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
@@ -2836,7 +2942,12 @@ class RosemaryService:
                 skip_resurface_snapshot_seg_ids=skip_resurface_snapshot_seg_ids,
             )
             if doc["doc_type"] == "topic" and new_has_dark:
-                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(
+                    conn,
+                    doc=doc,
+                    now_str=now_str,
+                    skip_version_bump_entry_id=entry_id,
+                )
                 if topic_ratcheted:
                     self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
@@ -3155,7 +3266,12 @@ class RosemaryService:
                 now_str=now_str,
             )
             if doc["doc_type"] == "topic" and restored_has_dark:
-                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(
+                    conn,
+                    doc=doc,
+                    now_str=now_str,
+                    skip_version_bump_entry_id=entry_id,
+                )
                 if topic_ratcheted:
                     self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
@@ -3375,18 +3491,43 @@ class RosemaryService:
                 segments=segments,
             )
 
-            conn.execute(
-                """
-                UPDATE entries
-                SET raw_segments_json = ?,
-                    content_sha256    = ?,
-                    has_dark          = ?,
-                    version           = ?,
-                    updated_at        = ?
-                WHERE id = ?
-                """,
-                (new_raw_json, new_sha, new_has_dark, new_version, now_str, entry_id),
-            )
+            requeue_derive = str(entry["derivation_status"]) in ("pending", "running")
+            if requeue_derive:
+                conn.execute(
+                    """
+                    UPDATE entries
+                    SET raw_segments_json   = ?,
+                        content_sha256      = ?,
+                        has_dark            = ?,
+                        version             = ?,
+                        derivation_status   = 'pending',
+                        derivation_attempts = 0,
+                        updated_at          = ?
+                    WHERE id = ?
+                    """,
+                    (new_raw_json, new_sha, new_has_dark, new_version, now_str, entry_id),
+                )
+                self._enqueue_job(
+                    conn,
+                    job_type="derive_entry",
+                    dedup_key=f"derive_entry:{entry_id}",
+                    payload={"entry_id": entry_id, "expected_version": new_version},
+                    priority=10,
+                    now_str=now_str,
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE entries
+                    SET raw_segments_json = ?,
+                        content_sha256    = ?,
+                        has_dark          = ?,
+                        version           = ?,
+                        updated_at        = ?
+                    WHERE id = ?
+                    """,
+                    (new_raw_json, new_sha, new_has_dark, new_version, now_str, entry_id),
+                )
             self._record_and_prune_revisions(
                 conn,
                 entry_id=entry_id,
@@ -3412,7 +3553,12 @@ class RosemaryService:
             )
             ratcheted = self._empty_ratcheted()
             if doc["doc_type"] == "topic" and (sensitivity == "dark" or new_has_dark):
-                topic_ratcheted = self._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+                topic_ratcheted = self._upgrade_topic_dark_if_needed(
+                    conn,
+                    doc=doc,
+                    now_str=now_str,
+                    skip_version_bump_entry_id=entry_id,
+                )
                 if topic_ratcheted:
                     self._merge_ratcheted(ratcheted, topic_ratcheted)
             conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
@@ -3576,14 +3722,44 @@ class RosemaryService:
                     author=entry["author"],
                     segments=segments,
                 )
-                conn.execute(
-                    """
-                    UPDATE entries
-                    SET allow_resurface = ?, raw_segments_json = ?, content_sha256 = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_entry_allow, new_raw_json, new_sha, now_str, target_entry_id),
-                )
+                new_version = int(entry["version"]) + 1
+                requeue_derive = str(entry["derivation_status"]) in ("pending", "running")
+                if requeue_derive:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET allow_resurface     = ?,
+                            raw_segments_json   = ?,
+                            content_sha256      = ?,
+                            version             = ?,
+                            derivation_status   = 'pending',
+                            derivation_attempts = 0,
+                            updated_at          = ?
+                        WHERE id = ?
+                        """,
+                        (new_entry_allow, new_raw_json, new_sha, new_version, now_str, target_entry_id),
+                    )
+                    self._enqueue_job(
+                        conn,
+                        job_type="derive_entry",
+                        dedup_key=f"derive_entry:{target_entry_id}",
+                        payload={"entry_id": target_entry_id, "expected_version": new_version},
+                        priority=10,
+                        now_str=now_str,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET allow_resurface   = ?,
+                            raw_segments_json = ?,
+                            content_sha256    = ?,
+                            version           = ?,
+                            updated_at        = ?
+                        WHERE id = ?
+                        """,
+                        (new_entry_allow, new_raw_json, new_sha, new_version, now_str, target_entry_id),
+                    )
             else:
                 assert cleaned_entry_id is not None
                 target_entry_id = cleaned_entry_id
@@ -3615,15 +3791,45 @@ class RosemaryService:
                     segments=segments,
                 )
                 new_entry_allow = flag_int
+                new_version = int(entry["version"]) + 1
+                requeue_derive = str(entry["derivation_status"]) in ("pending", "running")
 
-                conn.execute(
-                    """
-                    UPDATE entries
-                    SET allow_resurface = ?, raw_segments_json = ?, content_sha256 = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (flag_int, new_raw_json, new_sha, now_str, target_entry_id),
-                )
+                if requeue_derive:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET allow_resurface     = ?,
+                            raw_segments_json   = ?,
+                            content_sha256      = ?,
+                            version             = ?,
+                            derivation_status   = 'pending',
+                            derivation_attempts = 0,
+                            updated_at          = ?
+                        WHERE id = ?
+                        """,
+                        (flag_int, new_raw_json, new_sha, new_version, now_str, target_entry_id),
+                    )
+                    self._enqueue_job(
+                        conn,
+                        job_type="derive_entry",
+                        dedup_key=f"derive_entry:{target_entry_id}",
+                        payload={"entry_id": target_entry_id, "expected_version": new_version},
+                        priority=10,
+                        now_str=now_str,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET allow_resurface   = ?,
+                            raw_segments_json = ?,
+                            content_sha256    = ?,
+                            version           = ?,
+                            updated_at        = ?
+                        WHERE id = ?
+                        """,
+                        (flag_int, new_raw_json, new_sha, new_version, now_str, target_entry_id),
+                    )
                 updated_part_ids = [
                     str(r["id"])
                     for r in conn.execute(
@@ -3640,6 +3846,7 @@ class RosemaryService:
             "action": "set_resurface",
             "entry_id": target_entry_id,
             "doc_id": doc["id"],
+            "version": new_version,
             "part_id": cleaned_part_id,
             "allow_resurface": allow_resurface,
             "entry_allow_resurface": bool(new_entry_allow),
@@ -8834,7 +9041,8 @@ class RosemaryService:
         self,
         *,
         entry_id: str,
-        slices: list[str],
+        slices: list[str] | None = None,
+        segment_slices: list[dict[str, Any]] | None = None,
         sensitivity: str | None = None,
         include_dark: bool = False,
         dark_only: bool = False,
@@ -8844,6 +9052,7 @@ class RosemaryService:
             self,
             entry_id=entry_id,
             slices=slices,
+            segment_slices=segment_slices,
             sensitivity=sensitivity,
             include_dark=include_dark,
             dark_only=dark_only,

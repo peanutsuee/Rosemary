@@ -446,6 +446,7 @@ class DerivationWorker:
                 return {"action": "stale_discarded", "reason": "doc_missing_or_deleted", "entry_id": entry_id}
 
         segments = json.loads(entry["raw_segments_json"])
+        expected_sha256 = str(entry["content_sha256"] or "")
         context_hint = f"{doc['slug']} ({entry['occurred_start']})"
         entry_allow_resurface = bool(entry["allow_resurface"])
 
@@ -577,19 +578,65 @@ class DerivationWorker:
                     for (part_idx, cue_idx, _), vec in zip(cue_jobs, cue_vecs):
                         cue_vectors_by_key[(part_idx, cue_idx)] = vec
 
-        # Stale Write Guard inside BEGIN IMMEDIATE: verify version & deleted_at before committing!
+        # Stale Write Guard inside BEGIN IMMEDIATE: verify (version, content_sha256) & deleted_at before committing!
         with self.service.db.write_tx() as conn:
             current = conn.execute(
-                "SELECT version, deleted_at FROM entries WHERE id = ?",
+                "SELECT version, content_sha256, derivation_status, deleted_at FROM entries WHERE id = ?",
                 (entry_id,),
             ).fetchone()
-            if current is None or current["deleted_at"] is not None or int(current["version"]) != expected_version:
+            if current is None or current["deleted_at"] is not None:
                 return {
                     "action": "stale_discarded",
                     "reason": "version_changed_during_compute",
                     "entry_id": entry_id,
                     "expected_version": expected_version,
                     "actual_version": int(current["version"]) if current is not None else None,
+                }
+            actual_version = int(current["version"])
+            actual_sha256 = str(current["content_sha256"] or "")
+            if actual_version != expected_version or actual_sha256 != expected_sha256:
+                requeued = False
+                if str(current["derivation_status"]) == "running":
+                    dedup_key = f"derive_entry:{entry_id}"
+                    existing_job = conn.execute(
+                        "SELECT status, payload_json FROM jobs WHERE dedup_key = ?",
+                        (dedup_key,),
+                    ).fetchone()
+                    has_pending_for_actual = False
+                    if existing_job is not None and str(existing_job["status"]) == "pending":
+                        try:
+                            ex_payload = json.loads(existing_job["payload_json"])
+                            has_pending_for_actual = int(ex_payload.get("expected_version", -1)) == actual_version
+                        except (TypeError, ValueError):
+                            has_pending_for_actual = False
+                    if not has_pending_for_actual:
+                        conn.execute(
+                            """
+                            UPDATE entries
+                            SET derivation_status   = 'pending',
+                                derivation_attempts = 0,
+                                updated_at          = ?
+                            WHERE id = ? AND version = ? AND deleted_at IS NULL
+                            """,
+                            (now_str, entry_id, actual_version),
+                        )
+                        self.service._enqueue_job(
+                            conn,
+                            job_type="derive_entry",
+                            dedup_key=dedup_key,
+                            payload={"entry_id": entry_id, "expected_version": actual_version},
+                            priority=10,
+                            now_str=now_str,
+                        )
+                        requeued = True
+                return {
+                    "action": "stale_discarded",
+                    "stale_discarded": True,
+                    "requeued": requeued,
+                    "reason": "version_changed_during_compute",
+                    "entry_id": entry_id,
+                    "expected_version": expected_version,
+                    "actual_version": actual_version,
                 }
 
             current_doc = conn.execute(
@@ -610,18 +657,40 @@ class DerivationWorker:
             by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, entry_id)
 
             resurface_by_seg_content: dict[tuple[str, str], int] = {}
+            resurface_values_by_seg: dict[str, set[int]] = {}
+            cues_by_seg_content: dict[tuple[str, str], list[str]] = {}
+            raw_fallback_cues_by_seg: dict[str, list[str]] = {}
             for prev_row in conn.execute(
                 """
-                SELECT seg_id, content, allow_resurface
+                SELECT seg_id, source, content, allow_resurface, cues_json
                 FROM parts
                 WHERE entry_id = ?
                 ORDER BY part_index ASC, id ASC
                 """,
                 (entry_id,),
             ).fetchall():
-                resurface_by_seg_content[(str(prev_row["seg_id"]), str(prev_row["content"]).strip())] = int(
-                    prev_row["allow_resurface"]
-                )
+                prev_sid = str(prev_row["seg_id"])
+                prev_content = str(prev_row["content"]).strip()
+                prev_allow = int(prev_row["allow_resurface"])
+                prev_key = (prev_sid, prev_content)
+                resurface_by_seg_content[prev_key] = prev_allow
+                resurface_values_by_seg.setdefault(prev_sid, set()).add(prev_allow)
+                raw_cues_json = prev_row["cues_json"]
+                if raw_cues_json:
+                    try:
+                        parsed_cues = normalize_cues(json.loads(raw_cues_json))
+                    except (TypeError, ValueError):
+                        parsed_cues = []
+                    if parsed_cues:
+                        cues_by_seg_content.setdefault(prev_key, []).extend(parsed_cues)
+                        if str(prev_row["source"]) == "raw_fallback":
+                            raw_fallback_cues_by_seg.setdefault(prev_sid, []).extend(parsed_cues)
+
+            uniform_resurface_by_seg: dict[str, int] = {
+                sid: next(iter(vals))
+                for sid, vals in resurface_values_by_seg.items()
+                if len(vals) == 1
+            }
 
             old_part_ids = [
                 r["id"]
@@ -647,6 +716,11 @@ class DerivationWorker:
                 conn.execute("DELETE FROM parts WHERE entry_id = ?", (entry_id,))
 
             new_part_ids: list[str] = []
+            need_cue_backfill = False
+            has_embed_provider = (
+                self.embed_provider is not None
+                and bool(getattr(self.embed_provider, "model_name", "").strip())
+            )
             for part_index, spec in enumerate(derived_specs):
                 part_id = _new_part_id()
                 sup_at, sup_by, sup_reason = resolve_preserved_supersession(
@@ -655,11 +729,28 @@ class DerivationWorker:
                     by_seg_content=by_seg_content,
                     uniform_by_seg=uniform_by_seg,
                 )
-                part_allow_resurface = resurface_by_seg_content.get(
-                    (str(spec["seg_id"]), str(spec["content"]).strip()),
-                    spec["allow_resurface"],
-                )
-                cues = spec["cues"]
+                spec_sid = str(spec["seg_id"])
+                spec_key = (spec_sid, str(spec["content"]).strip())
+                if spec_key in resurface_by_seg_content:
+                    part_allow_resurface = resurface_by_seg_content[spec_key]
+                elif uniform_resurface_by_seg.get(spec_sid) == 0:
+                    part_allow_resurface = 0
+                else:
+                    part_allow_resurface = spec["allow_resurface"]
+
+                orig_cues = list(spec["cues"])
+                orig_cue_vec_by_text: dict[str, list[float]] = {}
+                for orig_idx, orig_text in enumerate(orig_cues):
+                    vec = cue_vectors_by_key.get((part_index, orig_idx))
+                    if vec is not None:
+                        orig_cue_vec_by_text[orig_text] = vec
+
+                preserved_cues: list[str] = []
+                if spec_key in cues_by_seg_content:
+                    preserved_cues.extend(cues_by_seg_content[spec_key])
+                if spec_sid in raw_fallback_cues_by_seg:
+                    preserved_cues.extend(raw_fallback_cues_by_seg[spec_sid])
+                cues = normalize_cues(preserved_cues + orig_cues) if preserved_cues else orig_cues
                 cues_json = json.dumps(cues, ensure_ascii=False) if cues else None
                 conn.execute(
                     """
@@ -707,10 +798,13 @@ class DerivationWorker:
                         """,
                         (part_id, embed_model_name, len(vec), pack_vector(vec)),
                     )
-                if embed_model_name is not None and cues:
-                    for cue_idx in range(len(cues)):
-                        c_vec = cue_vectors_by_key.get((part_index, cue_idx))
-                        if c_vec is not None:
+                if cues:
+                    part_embed_allowed = allow_ext_dark or (
+                        spec["sensitivity"] == "light" and current_doc["fixed_sensitivity"] != "dark"
+                    )
+                    for cue_idx, cue_text in enumerate(cues):
+                        c_vec = orig_cue_vec_by_text.get(cue_text) if embed_model_name is not None else None
+                        if c_vec is not None and embed_model_name is not None:
                             conn.execute(
                                 """
                                 INSERT INTO part_cue_embeddings (part_id, cue_index, model_name, dim, vector)
@@ -718,7 +812,24 @@ class DerivationWorker:
                                 """,
                                 (part_id, cue_idx, embed_model_name, len(c_vec), pack_vector(c_vec)),
                             )
+                        elif has_embed_provider and part_embed_allowed:
+                            need_cue_backfill = True
                 new_part_ids.append(part_id)
+
+            if need_cue_backfill:
+                existing_bf = conn.execute(
+                    "SELECT status FROM jobs WHERE dedup_key = ?",
+                    ("backfill_embeddings:all",),
+                ).fetchone()
+                if existing_bf is None or str(existing_bf["status"]) not in ("pending", "running"):
+                    self.service._enqueue_job(
+                        conn,
+                        job_type="backfill_embeddings",
+                        dedup_key="backfill_embeddings:all",
+                        payload={"batch_size": 32, "max_parts_per_job": 128},
+                        priority=0,
+                        now_str=now_str,
+                    )
 
             conn.execute(
                 """
