@@ -858,19 +858,32 @@ def test_ops_script_prompt_env_dockerfile_and_readme_templates() -> None:
     assert "ROSEMARY_DB_PATH=/data/rosemary.db" in docker_text
     assert ".db" not in docker_text.replace("/data/rosemary.db", "")
 
-    # README.md
+    # README.md (Simplified Chinese default) & README_EN.md (English)
     readme = REPO_ROOT / "README.md"
     assert readme.exists()
     readme_text = readme.read_text(encoding="utf-8")
     for token in (
         "age",
         "scripts/backup.sh",
-        "at least 2",
-        "monthly",
+        "至少 2 处",
+        "每月一次",
         "ROSEMARY_BACKUP_ENDPOINT_ENABLED=false",
         "dark",
     ):
         assert token in readme_text
+
+    readme_en = REPO_ROOT / "README_EN.md"
+    assert readme_en.exists()
+    readme_en_lower = readme_en.read_text(encoding="utf-8").lower()
+    for token in (
+        "age",
+        "scripts/backup.sh",
+        "at least two",
+        "monthly",
+        "rosemary_backup_endpoint_enabled=false",
+        "dark",
+    ):
+        assert token in readme_en_lower
 
 
 def test_ob_plain_tar_duplicate_ob_id_disambiguation_boot_isolation_and_idempotent_rerun(

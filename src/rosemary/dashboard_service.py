@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from rosemary.conflicts import resolve_preserved_supersession, snapshot_part_supersessions
 from rosemary.errors import ConflictError, NotFoundError, PermissionDeniedError, ValidationError
 from rosemary.exporter import export_markdown
 from rosemary.migrate_ob import dry_run_ob_migration, run_ob_migration
@@ -952,7 +953,9 @@ def dashboard_patch_part(
         row = conn.execute(
             """
             SELECT p.*,
-                   e.raw_segments_json, e.author, e.deleted_at AS entry_deleted_at,
+                   e.raw_segments_json, e.author, e.version AS entry_version,
+                   e.derivation_status AS entry_derivation_status,
+                   e.deleted_at AS entry_deleted_at,
                    d.doc_type, d.slug, d.diary_date, d.fixed_sensitivity, d.deleted_at AS doc_deleted_at
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
@@ -976,6 +979,7 @@ def dashboard_patch_part(
         part_content = str(row["content"])
         part_sens = str(row["sensitivity"])
         doc_fixed_sens = row["fixed_sensitivity"]
+        part_mutated = False
 
         if cues is not UNSET:
             norm_cues = normalize_cues(cues)
@@ -997,6 +1001,7 @@ def dashboard_patch_part(
                 embed_allowed = bool(service.config.allow_external_dark_derivation) or (
                     part_sens == "light" and doc_fixed_sens != "dark"
                 )
+            part_mutated = True
 
         seg_flag_updates: dict[str, bool] = {}
         if keep_longer is not UNSET:
@@ -1007,6 +1012,7 @@ def dashboard_patch_part(
                 (1 if keep_longer else 0, cleaned_pid),
             )
             seg_flag_updates["keep_longer"] = bool(keep_longer)
+            part_mutated = True
 
         if is_verbatim is not UNSET:
             if not isinstance(is_verbatim, bool):
@@ -1016,6 +1022,7 @@ def dashboard_patch_part(
                 (1 if is_verbatim else 0, cleaned_pid),
             )
             seg_flag_updates["verbatim"] = bool(is_verbatim)
+            part_mutated = True
 
         if is_playful is not UNSET:
             if not isinstance(is_playful, bool):
@@ -1025,10 +1032,13 @@ def dashboard_patch_part(
                 (1 if is_playful else 0, cleaned_pid),
             )
             seg_flag_updates["playful"] = bool(is_playful)
+            part_mutated = True
 
+        seg_updated = False
+        new_raw: str | None = None
+        new_sha: str | None = None
         if seg_flag_updates:
             segments = _parse_json_list(row["raw_segments_json"])
-            seg_updated = False
             for seg in segments:
                 if isinstance(seg, dict) and seg.get("seg_id") == row["seg_id"]:
                     for fk, fv in seg_flag_updates.items():
@@ -1042,20 +1052,76 @@ def dashboard_patch_part(
                     author=str(row["author"]),
                     segments=segments,
                 )
-                conn.execute(
-                    """
-                    UPDATE entries
-                    SET raw_segments_json = ?, content_sha256 = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_raw, new_sha, now_str, row["entry_id"]),
-                )
             if keep_longer is not UNSET and row["doc_type"] == "diary" and row["diary_date"]:
                 tracks: tuple[str, ...] = ("light", "full") if part_sens == "light" else ("full",)
                 service._mark_summary_dirty_on_write(
                     conn,
                     diary_date=str(row["diary_date"]),
                     tracks=tracks,
+                    now_str=now_str,
+                )
+
+        if part_mutated:
+            new_version = int(row["entry_version"]) + 1
+            was_pending_or_running = str(row["entry_derivation_status"]) in ("pending", "running")
+            if seg_updated and new_raw is not None and new_sha is not None:
+                if was_pending_or_running:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET raw_segments_json = ?,
+                            content_sha256 = ?,
+                            version = ?,
+                            derivation_status = 'pending',
+                            derivation_attempts = 0,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_raw, new_sha, new_version, now_str, row["entry_id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET raw_segments_json = ?,
+                            content_sha256 = ?,
+                            version = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_raw, new_sha, new_version, now_str, row["entry_id"]),
+                    )
+            else:
+                if was_pending_or_running:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET version = ?,
+                            derivation_status = 'pending',
+                            derivation_attempts = 0,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_version, now_str, row["entry_id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE entries
+                        SET version = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_version, now_str, row["entry_id"]),
+                    )
+
+            if was_pending_or_running:
+                service._enqueue_job(
+                    conn,
+                    job_type="derive_entry",
+                    dedup_key=f"derive_entry:{row['entry_id']}",
+                    payload={"entry_id": str(row["entry_id"]), "expected_version": new_version},
+                    priority=10,
                     now_str=now_str,
                 )
 
@@ -1095,10 +1161,20 @@ def dashboard_patch_part(
             logger.warning("Failed to refresh cue embeddings for part %s (non-blocking)", cleaned_pid, exc_info=True)
 
     with service.db.read_conn() as conn:
-        updated = conn.execute("SELECT * FROM parts WHERE id = ?", (cleaned_pid,)).fetchone()
+        updated = conn.execute(
+            """
+            SELECT p.*, e.version AS entry_version
+            FROM parts p
+            JOIN entries e ON e.id = p.entry_id
+            WHERE p.id = ?
+            """,
+            (cleaned_pid,),
+        ).fetchone()
         if updated is None:
             raise NotFoundError(f"Part not found: {part_id}", code="part_not_found")
-        return _serialize_dashboard_part(updated)
+        out = _serialize_dashboard_part(updated)
+        out["entry_version"] = int(updated["entry_version"])
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1110,7 +1186,8 @@ def dashboard_manual_slice(
     service: RosemaryService,
     *,
     entry_id: str,
-    slices: list[str],
+    slices: list[str] | None = None,
+    segment_slices: list[dict[str, Any]] | None = None,
     sensitivity: str | None = None,
     include_dark: bool = False,
     dark_only: bool = False,
@@ -1119,11 +1196,43 @@ def dashboard_manual_slice(
     cleaned_eid = entry_id.strip() if isinstance(entry_id, str) else ""
     if not cleaned_eid:
         raise ValidationError("entry_id is required", code="missing_entry_id")
-    if not isinstance(slices, list):
-        raise ValidationError("slices must be a non-empty list of strings", code="invalid_slices")
-    cleaned_slices = [str(s).strip() for s in slices if isinstance(s, str) and str(s).strip()]
-    if not cleaned_slices:
-        raise ValidationError("slices must contain at least one non-empty string", code="invalid_slices")
+
+    cleaned_seg_slices: list[tuple[str, str]] | None = None
+    cleaned_slices: list[str] | None = None
+    if segment_slices is not None:
+        if not isinstance(segment_slices, list) or not segment_slices:
+            raise ValidationError(
+                "segment_slices must be a non-empty list of {seg_id, text}",
+                code="invalid_slices",
+            )
+        parsed_items: list[tuple[str, str]] = []
+        for item in segment_slices:
+            if not isinstance(item, dict):
+                raise ValidationError(
+                    "Each segment_slices item must be an object with seg_id and text",
+                    code="invalid_slices",
+                )
+            sid = str(item.get("seg_id") or "").strip()
+            txt = str(item.get("text") or "").strip()
+            if not sid or not txt:
+                raise ValidationError(
+                    "Each segment_slices item must have non-empty seg_id and text",
+                    code="invalid_slices",
+                )
+            parsed_items.append((sid, txt))
+        cleaned_seg_slices = parsed_items
+    elif slices is not None:
+        if not isinstance(slices, list):
+            raise ValidationError("slices must be a non-empty list of strings", code="invalid_slices")
+        cleaned_slices = [str(s).strip() for s in slices if isinstance(s, str) and str(s).strip()]
+        if not cleaned_slices:
+            raise ValidationError("slices must contain at least one non-empty string", code="invalid_slices")
+    else:
+        raise ValidationError(
+            "Either segment_slices or slices must be provided",
+            code="invalid_slices",
+        )
+
     if sensitivity is not None and sensitivity not in ("light", "dark"):
         raise ValidationError(
             f"sensitivity must be 'light' or 'dark', got {sensitivity!r}",
@@ -1132,7 +1241,7 @@ def dashboard_manual_slice(
     if not include_dark and dark_only:
         raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
 
-    now_dt, now_str = service._resolve_now(None)
+    _, now_str = service._resolve_now(None)
 
     with service.db.write_tx() as conn:
         entry, doc = service._find_entry_with_doc(conn, cleaned_eid)
@@ -1142,7 +1251,8 @@ def dashboard_manual_slice(
         old_segments, _ = service._check_entry_dark_visibility(
             entry, doc, include_dark=include_dark, entry_id=cleaned_eid
         )
-        if dark_only and not any(s.get("sensitivity") == "dark" for s in old_segments):
+        doc_is_dark = doc["fixed_sensitivity"] == "dark"
+        if dark_only and not doc_is_dark and not any(s.get("sensitivity") == "dark" for s in old_segments):
             raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
 
         cur_version = int(entry["version"])
@@ -1153,71 +1263,155 @@ def dashboard_manual_slice(
                 details={"expected_version": expected_version, "actual_version": cur_version},
             )
 
-        # Partition old_segments into replaced (visible) vs preserved (hidden in current scope)
+        # Determine segments visible in the current (include_dark, dark_only) scope
         if not include_dark:
-            preserved_segments = [copy.deepcopy(s) for s in old_segments if s.get("sensitivity") == "dark"]
-            replaced_segments = [s for s in old_segments if s.get("sensitivity") == "light"]
+            visible_segments = [
+                s for s in old_segments if isinstance(s, dict) and s.get("sensitivity") == "light"
+            ]
         elif dark_only:
-            preserved_segments = [copy.deepcopy(s) for s in old_segments if s.get("sensitivity") == "light"]
-            replaced_segments = [s for s in old_segments if s.get("sensitivity") == "dark"]
+            visible_segments = [
+                s
+                for s in old_segments
+                if isinstance(s, dict) and (doc_is_dark or s.get("sensitivity") == "dark")
+            ]
         else:
-            preserved_segments = []
-            replaced_segments = list(old_segments)
+            visible_segments = [s for s in old_segments if isinstance(s, dict)]
 
-        old_had_light = any(s.get("sensitivity") == "light" for s in old_segments)
-        old_had_dark = any(s.get("sensitivity") == "dark" for s in old_segments)
-        replaced_had_dark = any(s.get("sensitivity") == "dark" for s in replaced_segments)
+        if not visible_segments:
+            raise NotFoundError(f"Entry not found: {entry_id}", code="entry_not_found")
 
-        # Determine target sensitivity for new slices
-        if dark_only or doc["fixed_sensitivity"] == "dark":
-            if sensitivity == "light":
-                raise PermissionDeniedError(
-                    "Cannot declassify dark segments to light via manual-slice; use mend(action='set_sensitivity').",
-                    code="declassify_confirmation_required",
-                )
-            target_sens = "dark"
-        elif sensitivity is not None:
-            if sensitivity == "light" and replaced_had_dark:
-                raise PermissionDeniedError(
-                    "Cannot declassify dark segments to light via manual-slice; use mend(action='set_sensitivity').",
-                    code="declassify_confirmation_required",
-                )
-            target_sens = sensitivity
+        all_seg_ids = {str(s.get("seg_id")) for s in old_segments if isinstance(s, dict) and s.get("seg_id")}
+        visible_by_id = {
+            str(s.get("seg_id")): s
+            for s in visible_segments
+            if isinstance(s, dict) and s.get("seg_id")
+        }
+
+        slices_by_seg: dict[str, list[str]] = {}
+        target_seg_ids: set[str] = set()
+
+        if cleaned_seg_slices is not None:
+            for sid, txt in cleaned_seg_slices:
+                if sid not in visible_by_id:
+                    if not include_dark and sid in all_seg_ids:
+                        raise NotFoundError(f"Segment not found: {sid}", code="segment_not_found")
+                    raise ValidationError(
+                        f"Segment {sid!r} is not in scope for entry {cleaned_eid}",
+                        code="invalid_seg_id",
+                    )
+                slices_by_seg.setdefault(sid, []).append(txt)
+                target_seg_ids.add(sid)
         else:
-            target_sens = "dark" if replaced_had_dark else "light"
-
-        preserved_ids = {str(s.get("seg_id")) for s in preserved_segments}
-        new_slice_segments: list[dict[str, Any]] = []
-        seg_num = 1
-        entry_allow_resurface = bool(entry["allow_resurface"])
-        for text in cleaned_slices:
-            while f"seg_{seg_num}" in preserved_ids:
-                seg_num += 1
-            sid = f"seg_{seg_num}"
-            preserved_ids.add(sid)
-            seg_num += 1
-            new_slice_segments.append(
-                {
-                    "seg_id": sid,
-                    "content": text,
-                    "sensitivity": target_sens,
-                    "verbatim": False,
-                    "playful": False,
-                    "keep_longer": False,
-                    "allow_resurface": entry_allow_resurface,
+            assert cleaned_slices is not None
+            if len(visible_segments) == 1:
+                only_sid = str(visible_segments[0]["seg_id"])
+                slices_by_seg[only_sid] = list(cleaned_slices)
+                target_seg_ids.add(only_sid)
+            else:
+                distinct_sens = {
+                    ("dark" if (doc_is_dark or s.get("sensitivity") == "dark") else "light")
+                    for s in visible_segments
                 }
+                if len(distinct_sens) == 1:
+                    fallback_sid = str(visible_segments[-1]["seg_id"])
+                    for txt in cleaned_slices:
+                        matched_sid: str | None = None
+                        for seg in visible_segments:
+                            if txt in str(seg.get("content") or ""):
+                                matched_sid = str(seg["seg_id"])
+                                break
+                        chosen_sid = matched_sid or fallback_sid
+                        slices_by_seg.setdefault(chosen_sid, []).append(txt)
+                    target_seg_ids = set(visible_by_id.keys())
+                else:
+                    # Mixed light + dark in legacy slices mode: only accept unambiguous per-segment attribution
+                    for txt in cleaned_slices:
+                        matches = [
+                            str(seg["seg_id"])
+                            for seg in visible_segments
+                            if txt in str(seg.get("content") or "")
+                        ]
+                        if len(matches) != 1:
+                            raise ValidationError(
+                                "Ambiguous slice across mixed light/dark segments; pass segment_slices with explicit seg_id.",
+                                code="ambiguous_mixed_slice",
+                            )
+                        chosen_sid = matches[0]
+                        slices_by_seg.setdefault(chosen_sid, []).append(txt)
+                        target_seg_ids.add(chosen_sid)
+
+        old_had_light = any(
+            not doc_is_dark and s.get("sensitivity") == "light" for s in old_segments if isinstance(s, dict)
+        )
+        old_had_dark = doc_is_dark or any(
+            s.get("sensitivity") == "dark" for s in old_segments if isinstance(s, dict)
+        )
+        target_had_dark = any(
+            doc_is_dark or visible_by_id[sid].get("sensitivity") == "dark"
+            for sid in target_seg_ids
+            if sid in visible_by_id
+        )
+
+        if sensitivity == "light" and (dark_only or doc_is_dark or target_had_dark):
+            raise PermissionDeniedError(
+                "Cannot declassify dark segments to light via manual-slice; use mend(action='set_sensitivity').",
+                code="declassify_confirmation_required",
             )
+
+        # Build candidate new parts per target segment and run sensitivity guard
+        candidate_new_parts: list[dict[str, Any]] = []
+        for seg in old_segments:
+            if not isinstance(seg, dict):
+                continue
+            sid = str(seg.get("seg_id") or "")
+            if sid not in target_seg_ids:
+                continue
+            seg_base_sens = (
+                "dark"
+                if (doc_is_dark or sensitivity == "dark" or seg.get("sensitivity") == "dark")
+                else "light"
+            )
+            for txt in slices_by_seg.get(sid, []):
+                candidate_new_parts.append(
+                    {
+                        "seg_id": sid,
+                        "content": txt,
+                        "sensitivity": seg_base_sens,
+                        "verbatim": bool(seg.get("verbatim", False)),
+                        "playful": bool(seg.get("playful", False)),
+                        "keep_longer": bool(seg.get("keep_longer", False)),
+                        "allow_resurface": seg.get("allow_resurface", bool(entry["allow_resurface"])),
+                    }
+                )
 
         checked_new, auto_upgraded = service._apply_sensitivity_guard(
             doc_type=str(doc["doc_type"]),
             doc_slug=str(doc["slug"]),
             fixed_sensitivity=doc["fixed_sensitivity"],
-            segments=new_slice_segments,
+            segments=candidate_new_parts,
         )
-        final_segments = checked_new + preserved_segments
 
-        new_has_dark = 1 if any(s.get("sensitivity") == "dark" for s in final_segments) else 0
-        new_has_light = any(s.get("sensitivity") == "light" for s in final_segments)
+        # Snapshot supersessions and allow_resurface BEFORE deleting target segments' old parts
+        by_seg_content, uniform_by_seg = snapshot_part_supersessions(conn, cleaned_eid)
+        resurface_by_seg_content: dict[tuple[str, str], int] = {}
+        seg_resurface_vals: dict[str, list[int]] = {}
+        for prev_row in conn.execute(
+            """
+            SELECT seg_id, content, allow_resurface
+            FROM parts
+            WHERE entry_id = ? AND deleted_at IS NULL
+            ORDER BY part_index ASC, id ASC
+            """,
+            (cleaned_eid,),
+        ).fetchall():
+            psid = str(prev_row["seg_id"])
+            val = int(prev_row["allow_resurface"])
+            resurface_by_seg_content[(psid, str(prev_row["content"]).strip())] = val
+            seg_resurface_vals.setdefault(psid, []).append(val)
+
+        # Determine if any light content became dark
+        any_new_dark = any(p.get("sensitivity") == "dark" for p in checked_new)
+        new_has_dark = 1 if (int(entry["has_dark"]) == 1 or any_new_dark) else 0
         light_became_dark = bool(auto_upgraded) or (not old_had_dark and bool(new_has_dark))
 
         if light_became_dark:
@@ -1235,71 +1429,24 @@ def dashboard_manual_slice(
                 now_str=now_str,
             )
 
-        # Ensure current version snapshot exists before recording new version
-        has_cur_rev = conn.execute(
-            "SELECT 1 FROM entry_revisions WHERE entry_id = ? AND version = ? LIMIT 1",
-            (cleaned_eid, cur_version),
-        ).fetchone()
-        if has_cur_rev is None:
-            service._record_and_prune_revisions(
-                conn,
-                entry_id=cleaned_eid,
-                doc_type=str(doc["doc_type"]),
-                version=cur_version,
-                raw_segments_json=str(entry["raw_segments_json"]),
-                reason="pre_manual_slice",
-                now_dt=now_dt,
-                now_str=now_str,
-            )
-
-        new_version = cur_version + 1
-        new_raw_json = json.dumps(final_segments, ensure_ascii=False)
-        new_sha = service._compute_content_sha256(
-            target_type=str(doc["doc_type"]),
-            slug=str(doc["slug"]),
-            author=str(entry["author"]),
-            segments=final_segments,
-        )
-
-        conn.execute(
-            """
-            UPDATE entries
-            SET raw_segments_json   = ?,
-                content_sha256      = ?,
-                has_dark            = ?,
-                version             = ?,
-                derivation_status   = 'ready',
-                derivation_attempts = 0,
-                derivation_error    = NULL,
-                updated_at          = ?
-            WHERE id = ?
-            """,
-            (new_raw_json, new_sha, new_has_dark, new_version, now_str, cleaned_eid),
-        )
-        service._record_and_prune_revisions(
-            conn,
-            entry_id=cleaned_eid,
-            doc_type=str(doc["doc_type"]),
-            version=new_version,
-            raw_segments_json=new_raw_json,
-            reason="manual_slice",
-            now_dt=now_dt,
-            now_str=now_str,
-        )
-
-        # Replace active parts directly with source='rule_split' & rebuild FTS; cancel pending derive job
-        old_part_ids = [
+        # Only delete old parts belonging to target_seg_ids; untouched & hidden segments stay intact!
+        target_seg_list = sorted(target_seg_ids)
+        seg_ph = ",".join("?" for _ in target_seg_list)
+        old_target_part_ids = [
             str(r["id"])
-            for r in conn.execute("SELECT id FROM parts WHERE entry_id = ?", (cleaned_eid,)).fetchall()
+            for r in conn.execute(
+                f"SELECT id FROM parts WHERE entry_id = ? AND seg_id IN ({seg_ph})",
+                [cleaned_eid, *target_seg_list],
+            ).fetchall()
         ]
-        if old_part_ids:
-            ph = ",".join("?" for _ in old_part_ids)
-            conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({ph})", old_part_ids)
-            conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({ph})", old_part_ids)
-            conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({ph})", old_part_ids)
+        if old_target_part_ids:
+            ph = ",".join("?" for _ in old_target_part_ids)
+            conn.execute(f"DELETE FROM parts_fts WHERE part_id IN ({ph})", old_target_part_ids)
+            conn.execute(f"DELETE FROM part_cue_embeddings WHERE part_id IN ({ph})", old_target_part_ids)
+            conn.execute(f"DELETE FROM part_embeddings WHERE part_id IN ({ph})", old_target_part_ids)
             conn.execute(
                 f"DELETE FROM conflicts WHERE new_part_id IN ({ph}) OR existing_part_id IN ({ph})",
-                old_part_ids + old_part_ids,
+                old_target_part_ids + old_target_part_ids,
             )
             conn.execute(
                 f"""
@@ -1307,14 +1454,38 @@ def dashboard_manual_slice(
                 WHERE (source_type = 'part' AND source_id IN ({ph}))
                    OR (target_type = 'part' AND target_id IN ({ph}))
                 """,
-                old_part_ids + old_part_ids,
+                old_target_part_ids + old_target_part_ids,
             )
-            conn.execute("DELETE FROM parts WHERE entry_id = ?", (cleaned_eid,))
+            conn.execute(f"DELETE FROM parts WHERE id IN ({ph})", old_target_part_ids)
 
-        created_parts: list[dict[str, Any]] = []
-        for idx, seg in enumerate(final_segments):
+        # Insert new rule_split parts for target segments, preserving flags, allow_resurface & supersessions
+        entry_allow_resurface = bool(entry["allow_resurface"])
+        allow_ext_dark = bool(service.config.allow_external_dark_derivation)
+        has_embeddable_new_part = False
+
+        for local_idx, part_spec in enumerate(checked_new):
             pid = f"prt_{uuid.uuid4().hex[:16]}"
-            seg_allow_resurface = bool(seg.get("allow_resurface", entry_allow_resurface))
+            sid = str(part_spec["seg_id"])
+            content_str = str(part_spec["content"])
+            part_sens = str(part_spec["sensitivity"])
+
+            exact_resurf = resurface_by_seg_content.get((sid, content_str.strip()))
+            if exact_resurf is not None:
+                part_allow_resurface = exact_resurf
+            else:
+                prev_vals = seg_resurface_vals.get(sid)
+                if prev_vals and all(v == 0 for v in prev_vals):
+                    part_allow_resurface = 0
+                else:
+                    part_allow_resurface = int(bool(part_spec.get("allow_resurface", entry_allow_resurface)))
+
+            sup_at, sup_by, sup_reason = resolve_preserved_supersession(
+                seg_id=sid,
+                content=content_str,
+                by_seg_content=by_seg_content,
+                uniform_by_seg=uniform_by_seg,
+            )
+
             conn.execute(
                 """
                 INSERT INTO parts (
@@ -1324,49 +1495,74 @@ def dashboard_manual_slice(
                     superseded_at, superseded_by_part_id, supersede_reason,
                     deleted_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, 'rule_split', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, 'rule_split', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?)
                 """,
                 (
                     pid,
                     cleaned_eid,
                     doc["id"],
-                    seg["seg_id"],
-                    idx,
-                    seg["content"],
-                    seg["sensitivity"],
-                    int(bool(seg.get("verbatim", False))),
-                    int(bool(seg.get("playful", False))),
-                    int(bool(seg.get("keep_longer", False))),
-                    int(seg_allow_resurface),
+                    sid,
+                    100000 + local_idx,
+                    content_str,
+                    part_sens,
+                    int(bool(part_spec.get("verbatim", False))),
+                    int(bool(part_spec.get("playful", False))),
+                    int(bool(part_spec.get("keep_longer", False))),
+                    part_allow_resurface,
+                    sup_at,
+                    sup_by,
+                    sup_reason,
                     now_str,
                 ),
             )
-            tokens = service.tokenizer.tokenize_for_fts(str(seg["content"]))
+            tokens = service.tokenizer.tokenize_for_fts(content_str)
             conn.execute(
                 "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                 (pid, tokens),
             )
-            part_dict = {
-                "part_id": pid,
-                "seg_id": str(seg["seg_id"]),
-                "part_index": idx,
-                "text": str(seg["content"]),
-                "sensitivity": str(seg["sensitivity"]),
-                "keep_longer": bool(seg.get("keep_longer", False)),
-                "allow_resurface": seg_allow_resurface,
-                "is_verbatim": bool(seg.get("verbatim", False)),
-                "is_playful": bool(seg.get("playful", False)),
-                "cues": [],
-                "source": "rule_split",
-            }
-            if not include_dark:
-                if seg["sensitivity"] == "light":
-                    created_parts.append(part_dict)
-            elif dark_only:
-                if seg["sensitivity"] == "dark":
-                    created_parts.append(part_dict)
-            else:
-                created_parts.append(part_dict)
+            if allow_ext_dark or (part_sens == "light" and not doc_is_dark):
+                has_embeddable_new_part = True
+
+        # Re-normalize part_index across all active parts of the entry in raw_segments order (0..N-1)
+        seg_order = {
+            str(s.get("seg_id")): idx
+            for idx, s in enumerate(old_segments)
+            if isinstance(s, dict) and s.get("seg_id")
+        }
+        all_active_parts = conn.execute(
+            """
+            SELECT *
+            FROM parts
+            WHERE entry_id = ? AND deleted_at IS NULL
+            ORDER BY part_index ASC, id ASC
+            """,
+            (cleaned_eid,),
+        ).fetchall()
+        all_active_parts.sort(
+            key=lambda r: (seg_order.get(str(r["seg_id"]), 999999), int(r["part_index"]), str(r["id"]))
+        )
+        for final_idx, prow in enumerate(all_active_parts):
+            if int(prow["part_index"]) != final_idx:
+                conn.execute(
+                    "UPDATE parts SET part_index = ? WHERE id = ?",
+                    (final_idx, prow["id"]),
+                )
+
+        # Update entry version & status WITHOUT modifying raw_segments_json / content_sha256 / entry_revisions
+        new_version = cur_version + 1
+        conn.execute(
+            """
+            UPDATE entries
+            SET has_dark            = ?,
+                version             = ?,
+                derivation_status   = 'ready',
+                derivation_attempts = 0,
+                derivation_error    = NULL,
+                updated_at          = ?
+            WHERE id = ?
+            """,
+            (new_has_dark, new_version, now_str, cleaned_eid),
+        )
 
         # Do NOT enqueue derive_entry LLM split; remove any stale pending derive job
         conn.execute(
@@ -1374,11 +1570,50 @@ def dashboard_manual_slice(
             (f"derive_entry:{cleaned_eid}",),
         )
 
+        # Enqueue backfill_embeddings if embed_provider is configured and any new part is embeddable
+        embed_model_name = (
+            getattr(service.embed_provider, "model_name", None)
+            if service.embed_provider is not None
+            else None
+        )
+        if (
+            has_embeddable_new_part
+            and service.embed_provider is not None
+            and isinstance(embed_model_name, str)
+            and embed_model_name.strip()
+        ):
+            existing_bf = conn.execute(
+                "SELECT status FROM jobs WHERE dedup_key = ?",
+                ("backfill_embeddings:all",),
+            ).fetchone()
+            if existing_bf is None or str(existing_bf["status"]) not in ("pending", "running"):
+                service._enqueue_job(
+                    conn,
+                    job_type="backfill_embeddings",
+                    dedup_key="backfill_embeddings:all",
+                    payload={"batch_size": 32, "max_parts_per_job": 128},
+                    priority=0,
+                    now_str=now_str,
+                )
+            elif str(existing_bf["status"]) == "pending":
+                conn.execute(
+                    "UPDATE jobs SET priority = 0, next_run_at = ?, updated_at = ? WHERE dedup_key = ?",
+                    (now_str, now_str, "backfill_embeddings:all"),
+                )
+
         if doc["doc_type"] == "topic" and new_has_dark:
-            service._upgrade_topic_dark_if_needed(conn, doc=doc, now_str=now_str)
+            service._upgrade_topic_dark_if_needed(
+                conn,
+                doc=doc,
+                now_str=now_str,
+                skip_version_bump_entry_id=cleaned_eid,
+            )
 
         conn.execute("UPDATE documents SET updated_at = ? WHERE id = ?", (now_str, doc["id"]))
 
+        new_has_light = any(
+            not doc_is_dark and str(r["sensitivity"]) == "light" for r in all_active_parts
+        )
         if doc["doc_type"] == "diary" and doc["diary_date"]:
             if old_had_light and (light_became_dark or not new_has_light):
                 service._reconcile_summary_zero_window(
@@ -1401,6 +1636,30 @@ def dashboard_manual_slice(
                     tracks=tracks,
                     now_str=now_str,
                 )
+
+        # Fetch updated visible parts in final part_index order
+        final_rows = conn.execute(
+            """
+            SELECT *
+            FROM parts
+            WHERE entry_id = ? AND deleted_at IS NULL
+            ORDER BY part_index ASC, id ASC
+            """,
+            (cleaned_eid,),
+        ).fetchall()
+        created_parts: list[dict[str, Any]] = []
+        for prow in final_rows:
+            pdict = _serialize_dashboard_part(prow)
+            if doc_is_dark:
+                pdict["sensitivity"] = "dark"
+            if not include_dark:
+                if pdict["sensitivity"] == "light":
+                    created_parts.append(pdict)
+            elif dark_only:
+                if pdict["sensitivity"] == "dark":
+                    created_parts.append(pdict)
+            else:
+                created_parts.append(pdict)
 
     if doc["doc_type"] == "boot" and doc["fixed_sensitivity"] == "light":
         service.sync_light_boot_tokenizer()
@@ -1623,7 +1882,11 @@ def dashboard_get_bucket(
             visible_segments = (
                 [s for s in raw_segments if isinstance(s, dict) and s.get("sensitivity") == "light"]
                 if not include_dark
-                else [s for s in raw_segments if isinstance(s, dict)]
+                else [
+                    ({**s, "sensitivity": "dark"} if doc_sens == "dark" else s)
+                    for s in raw_segments
+                    if isinstance(s, dict)
+                ]
             )
             part_rows = conn.execute(
                 f"""
@@ -1641,6 +1904,12 @@ def dashboard_get_bucket(
             has_history, prev_version = _entry_revision_info(
                 conn, str(erow["id"]), int(erow["version"])
             )
+            serialized_parts = []
+            for p in part_rows:
+                pdict = _serialize_dashboard_part(p)
+                if doc_sens == "dark":
+                    pdict["sensitivity"] = "dark"
+                serialized_parts.append(pdict)
             entries_out.append(
                 {
                     "entry_id": str(erow["id"]),
@@ -1655,9 +1924,9 @@ def dashboard_get_bucket(
                     "author": str(erow["author"]),
                     "derivation_status": str(erow["derivation_status"]),
                     "allow_resurface": bool(erow["allow_resurface"]),
-                    "has_dark": bool(erow["has_dark"]) if include_dark else False,
+                    "has_dark": (doc_sens == "dark" or bool(erow["has_dark"])) if include_dark else False,
                     "raw_segments": visible_segments,
-                    "parts": [_serialize_dashboard_part(p) for p in part_rows],
+                    "parts": serialized_parts,
                 }
             )
 
@@ -3077,7 +3346,7 @@ def dashboard_search(
         part_id_rows = conn.execute(
             f"""
             SELECT p.id AS part_id, p.entry_id, p.doc_id, p.content, p.sensitivity,
-                   e.occurred_start, d.doc_type, d.slug, d.title, d.diary_date
+                   e.occurred_start, d.doc_type, d.slug, d.title, d.diary_date, d.fixed_sensitivity
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
             JOIN documents d ON d.id = p.doc_id
@@ -3092,6 +3361,11 @@ def dashboard_search(
             exact = str(r["part_id"]).casefold() == folded
             dtype = str(r["doc_type"])
             kind = "diary" if dtype == "diary" else ("bucket" if dtype == "topic" else "boot")
+            eff_part_sens = (
+                "dark"
+                if (str(r["sensitivity"]) == "dark" or r["fixed_sensitivity"] == "dark")
+                else "light"
+            )
             _add_hit(
                 0 if exact else 1,
                 (kind, str(r["part_id"])),
@@ -3102,7 +3376,7 @@ def dashboard_search(
                     "title": str(r["title"]),
                     "date": r["diary_date"] or str(r["occurred_start"])[:10],
                     "text": _compact(r["content"], 160),
-                    "sensitivity": str(r["sensitivity"]),
+                    "sensitivity": eff_part_sens,
                     "diary_date": r["diary_date"],
                     "part_id": str(r["part_id"]),
                     "entry_id": str(r["entry_id"]),
@@ -3129,11 +3403,15 @@ def dashboard_search(
         for r in entry_id_rows:
             if not include_dark and r["fixed_sensitivity"] == "dark":
                 continue
-            vis_segs = _filter_segments_by_scope(
-                _parse_json_list(r["raw_segments_json"]),
-                include_dark=include_dark,
-                dark_only=dark_only,
-            )
+            parsed_raw = _parse_json_list(r["raw_segments_json"])
+            if include_dark and r["fixed_sensitivity"] == "dark":
+                vis_segs = [s for s in parsed_raw if isinstance(s, dict)]
+            else:
+                vis_segs = _filter_segments_by_scope(
+                    parsed_raw,
+                    include_dark=include_dark,
+                    dark_only=dark_only,
+                )
             if not vis_segs:
                 continue
             exact = str(r["entry_id"]).casefold() == folded
@@ -3250,8 +3528,27 @@ def dashboard_search(
             limit=eff_limit,
             exclude_doc_types=("boot",),
         )
-        for item in recall_res.get("results") or []:
-            item_sens = str(item.get("sensitivity") or "light")
+        recall_items = recall_res.get("results") or []
+        recall_doc_ids = sorted(
+            {str(item["doc_id"]) for item in recall_items if item.get("doc_id")}
+        )
+        doc_fixed_map: dict[str, str | None] = {}
+        if recall_doc_ids:
+            with service.db.read_conn() as conn:
+                dph = ",".join("?" for _ in recall_doc_ids)
+                for drow in conn.execute(
+                    f"SELECT id, fixed_sensitivity FROM documents WHERE id IN ({dph})",
+                    recall_doc_ids,
+                ).fetchall():
+                    doc_fixed_map[str(drow["id"])] = drow["fixed_sensitivity"]
+        for item in recall_items:
+            raw_item_sens = str(item.get("sensitivity") or "light")
+            item_doc_id = str(item.get("doc_id") or "")
+            item_sens = (
+                "dark"
+                if (raw_item_sens == "dark" or doc_fixed_map.get(item_doc_id) == "dark")
+                else "light"
+            )
             if include_dark and dark_only and item_sens != "dark":
                 continue
             dtype = str(item.get("doc_type") or "diary")
@@ -3270,8 +3567,8 @@ def dashboard_search(
                     "diary_date": item.get("diary_date"),
                     "part_id": str(item["part_id"]),
                     "entry_id": str(item["entry_id"]),
-                    "doc_id": str(item["doc_id"]),
-                    "bucket_id": str(item["doc_id"]) if dtype == "topic" else None,
+                    "doc_id": item_doc_id,
+                    "bucket_id": item_doc_id if dtype == "topic" else None,
                     "boot_slug": None,
                     "person_id": None,
                 },
@@ -3284,7 +3581,7 @@ def dashboard_search(
         sub_rows = conn.execute(
             f"""
             SELECT p.id AS part_id, p.entry_id, p.doc_id, p.content, p.sensitivity,
-                   e.occurred_start, d.doc_type, d.slug, d.title, d.diary_date
+                   e.occurred_start, d.doc_type, d.slug, d.title, d.diary_date, d.fixed_sensitivity
             FROM parts p
             JOIN entries e ON e.id = p.entry_id
             JOIN documents d ON d.id = p.doc_id
@@ -3300,6 +3597,11 @@ def dashboard_search(
         for r in sub_rows:
             dtype = str(r["doc_type"])
             kind = "bucket" if dtype == "topic" else "diary"
+            eff_sub_sens = (
+                "dark"
+                if (str(r["sensitivity"]) == "dark" or r["fixed_sensitivity"] == "dark")
+                else "light"
+            )
             _add_hit(
                 3,
                 (kind, str(r["part_id"])),
@@ -3310,7 +3612,7 @@ def dashboard_search(
                     "title": str(r["title"]),
                     "date": r["diary_date"] or str(r["occurred_start"])[:10],
                     "text": _compact(r["content"], 160),
-                    "sensitivity": str(r["sensitivity"]),
+                    "sensitivity": eff_sub_sens,
                     "diary_date": r["diary_date"],
                     "part_id": str(r["part_id"]),
                     "entry_id": str(r["entry_id"]),

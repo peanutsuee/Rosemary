@@ -291,8 +291,14 @@ class DashboardPatchPartRequest(BaseModel):
     include_dark: bool = False
 
 
+class ManualSliceItem(BaseModel):
+    seg_id: str
+    text: str
+
+
 class DashboardManualSliceRequest(BaseModel):
-    slices: list[str]
+    slices: list[str] | None = None
+    segment_slices: list[ManualSliceItem] | None = None
     sensitivity: Literal["light", "dark"] | None = None
     include_dark: bool = False
     dark_only: bool = False
@@ -1484,6 +1490,11 @@ def create_app(
         return service.dashboard_manual_slice(
             entry_id=entry_id,
             slices=payload.slices,
+            segment_slices=(
+                [item.model_dump() for item in payload.segment_slices]
+                if payload.segment_slices is not None
+                else None
+            ),
             sensitivity=payload.sensitivity,
             include_dark=payload.include_dark,
             dark_only=payload.dark_only,

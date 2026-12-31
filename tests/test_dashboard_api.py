@@ -480,6 +480,23 @@ def test_manual_slice_preserves_hidden_dark_and_supports_undo_and_reslice(tmp_pa
     )
     eid = res["entry_id"]
 
+    # Attach cue & embedding to the hidden dark part to verify zero collateral deletion
+    with svc.db.write_tx() as conn:
+        dark_part = conn.execute(
+            "SELECT id, seg_id FROM parts WHERE entry_id = ? AND sensitivity = 'dark'",
+            (eid,),
+        ).fetchone()
+        assert dark_part is not None
+        dark_pid = str(dark_part["id"])
+        conn.execute(
+            "UPDATE parts SET cues_json = ? WHERE id = ?",
+            (json.dumps(["隐藏线索"], ensure_ascii=False), dark_pid),
+        )
+        conn.execute(
+            "INSERT INTO part_embeddings (part_id, model_name, dim, vector) VALUES (?, ?, ?, ?)",
+            (dark_pid, "test-embed", 2, b"\x00" * 8),
+        )
+
     # Wrong expected_version -> 409
     r_409 = client.post(
         f"/api/v1/dashboard/entries/{eid}/manual-slice",
@@ -488,7 +505,7 @@ def test_manual_slice_preserves_hidden_dark_and_supports_undo_and_reslice(tmp_pa
     )
     assert r_409.status_code == 409
 
-    # Light-mode manual slice: splits visible light segment into 2, preserves hidden dark segment!
+    # Light-mode manual slice: splits visible light segment into 2, preserves raw_segments_json & hidden dark part!
     r_slice = client.post(
         f"/api/v1/dashboard/entries/{eid}/manual-slice",
         json={
@@ -504,42 +521,42 @@ def test_manual_slice_preserves_hidden_dark_and_supports_undo_and_reslice(tmp_pa
     assert len(body["parts"]) == 2  # only light parts returned in light mode
     assert all(p["source"] == "rule_split" for p in body["parts"])
 
-    # Verify DB still holds the preserved dark segment and no derive_entry job was queued
+    # Verify raw_segments_json is immutable, hidden dark part + cues + embedding stay intact, no derive_entry job queued
     with svc.db.read_conn() as conn:
         ent = conn.execute("SELECT version, derivation_status, raw_segments_json FROM entries WHERE id = ?", (eid,)).fetchone()
         segs = json.loads(ent["raw_segments_json"])
         assert ent["derivation_status"] == "ready"
-        assert len(segs) == 3
+        assert len(segs) == 2
+        assert segs[0]["content"] == "第一件事去超市买菜，第二件事回家煮番茄牛腩"
         assert any(s["sensitivity"] == "dark" and "隐藏的暗区段落" in s["content"] for s in segs)
+
+        kept_dark = conn.execute(
+            "SELECT id, cues_json FROM parts WHERE id = ? AND deleted_at IS NULL",
+            (dark_pid,),
+        ).fetchone()
+        assert kept_dark is not None
+        assert json.loads(kept_dark["cues_json"]) == ["隐藏线索"]
+        kept_emb = conn.execute(
+            "SELECT 1 FROM part_embeddings WHERE part_id = ?",
+            (dark_pid,),
+        ).fetchone()
+        assert kept_emb is not None
+
+        revs = conn.execute("SELECT version FROM entry_revisions WHERE entry_id = ? ORDER BY version ASC", (eid,)).fetchall()
+        assert [int(rv["version"]) for rv in revs] == [1]
+
         job = conn.execute("SELECT * FROM jobs WHERE dedup_key = ?", (f"derive_entry:{eid}",)).fetchone()
         assert job is None
 
     # Declassifying dark -> light via manual-slice is blocked (403)
     r_declass = client.post(
         f"/api/v1/dashboard/entries/{eid}/manual-slice",
-        json={"slices": ["企图降敏"], "sensitivity": "light", "include_dark": True},
+        json={"slices": ["隐藏的暗区段落"], "sensitivity": "light", "include_dark": True},
         headers=_auth_headers(),
     )
     assert r_declass.status_code == 403
 
-    # Entry revisions + undo rollback to v1 works cleanly
-    r_revs = client.get(f"/api/v1/dashboard/entries/{eid}/revisions?include_dark=false", headers=_auth_headers())
-    assert r_revs.status_code == 200
-    revs = r_revs.json()["revisions"]
-    assert [rv["version"] for rv in revs] == [2, 1]
-    assert "隐藏的暗区段落" not in json.dumps(revs, ensure_ascii=False)
-
-    undo_res = svc.mend(
-        action="undo_entry",
-        entry_id=eid,
-        expected_version=2,
-        target_version=1,
-        include_dark=True,
-        reason="rollback_manual_slice",
-    )
-    assert undo_res["version"] == 3
-
-    # Forced reslice resets derivation_status='pending' & enqueues job
+    # Forced reslice resets derivation_status='pending' & enqueues job to recover LLM slicing
     r_reslice = client.post(
         f"/api/v1/dashboard/entries/{eid}/reslice",
         json={"include_dark": True},
@@ -550,7 +567,7 @@ def test_manual_slice_preserves_hidden_dark_and_supports_undo_and_reslice(tmp_pa
     with svc.db.read_conn() as conn:
         job = conn.execute("SELECT status, payload_json FROM jobs WHERE dedup_key = ?", (f"derive_entry:{eid}",)).fetchone()
         assert job is not None and job["status"] == "pending"
-        assert json.loads(job["payload_json"])["expected_version"] == 3
+        assert json.loads(job["payload_json"])["expected_version"] == 2
 
 
 # ---------------------------------------------------------------------------
