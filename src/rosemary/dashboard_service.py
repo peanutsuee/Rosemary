@@ -18,7 +18,7 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -70,6 +70,9 @@ _PERSON_DESC_NO_REL_RE = re.compile(
 _PERSON_PEER_SUFFIX_RE = re.compile(r"\s*\[关联\s*[：:]\s*(?P<peers>[^\]]*)\]\s*$")
 _PERSON_PEER_SPLIT_RE = re.compile(r"[,，、;；]+")
 _PERSON_PEER_PAREN_RE = re.compile(r"^(?P<name>[^（()）]+?)\s*[（(](?P<label>[^）)]+)[）)]\s*$")
+_INTIMATE_PREFERENCE_CATEGORIES: frozenset[str] = frozenset(
+    {"忌口", "雷区", "喜好", "偏好", "禁区"}
+)
 
 
 def _compact(text: str | None, max_chars: int = 120) -> str:
@@ -402,16 +405,19 @@ def dashboard_calendar(
                 preview = first_snippet_by_day.get(dd) or None
             info["summary_preview"] = preview
 
-        # Pending reminders due within this month
+        # Pending reminders due within this month (pad SQL window by +/-1 day to handle cross-tz offsets)
         rem_sens_clause = ""
         if not include_dark:
             rem_sens_clause = "AND sensitivity = 'light'"
         elif dark_only:
             rem_sens_clause = "AND sensitivity = 'dark'"
 
+        tz = ZoneInfo(service.config.user_tz)
+        rem_pad_start = (first_day - timedelta(days=1)).isoformat()
+        rem_pad_end = (last_day + timedelta(days=1)).isoformat()
         rem_rows = conn.execute(
             f"""
-            SELECT substr(due_at, 1, 10) AS due_day, title, sensitivity
+            SELECT due_at, title, sensitivity
             FROM reminders
             WHERE deleted_at IS NULL
               AND completed_at IS NULL
@@ -421,10 +427,16 @@ def dashboard_calendar(
               {rem_sens_clause}
             ORDER BY due_at ASC, id ASC
             """,
-            (first_str, last_str),
+            (rem_pad_start, rem_pad_end),
         ).fetchall()
         for r in rem_rows:
-            dd = str(r["due_day"])
+            raw_due = str(r["due_at"])
+            try:
+                dd = parse_iso(raw_due, default_tz=service.config.user_tz).astimezone(tz).date().isoformat()
+            except Exception:
+                dd = raw_due[:10]
+            if dd < first_str or dd > last_str:
+                continue
             if dd in days:
                 days[dd]["has_remind"] = True
                 if include_dark and r["sensitivity"] == "dark":
@@ -801,26 +813,39 @@ def dashboard_day(
                         "closing_mood": _extract_closing_mood(srow["fine_text"]),
                     }
 
-        # Reminders due on diary_date
+        # Reminders due on diary_date (pad SQL window by +/-1 day to handle cross-tz offsets)
         rem_sens_clause = ""
         if not include_dark:
             rem_sens_clause = "AND sensitivity = 'light'"
         elif dark_only:
             rem_sens_clause = "AND sensitivity = 'dark'"
 
+        tz = ZoneInfo(service.config.user_tz)
+        target_d = date.fromisoformat(cleaned_date)
+        rem_pad_start = (target_d - timedelta(days=1)).isoformat()
+        rem_pad_end = (target_d + timedelta(days=1)).isoformat()
         rem_rows = conn.execute(
             f"""
             SELECT *
             FROM reminders
             WHERE deleted_at IS NULL
               AND due_at IS NOT NULL
-              AND substr(due_at, 1, 10) = ?
+              AND substr(due_at, 1, 10) >= ?
+              AND substr(due_at, 1, 10) <= ?
               {rem_sens_clause}
             ORDER BY completed_at IS NOT NULL ASC, due_at ASC, id ASC
             """,
-            (cleaned_date,),
+            (rem_pad_start, rem_pad_end),
         ).fetchall()
-        reminders_out = [service._serialize_reminder(r, now_dt=now_dt) for r in rem_rows]
+        reminders_out = []
+        for r in rem_rows:
+            raw_due = str(r["due_at"])
+            try:
+                local_due_day = parse_iso(raw_due, default_tz=service.config.user_tz).astimezone(tz).date().isoformat()
+            except Exception:
+                local_due_day = raw_due[:10]
+            if local_due_day == cleaned_date:
+                reminders_out.append(service._serialize_reminder(r, now_dt=now_dt))
 
     return {
         "diary_date": cleaned_date,
@@ -953,7 +978,7 @@ def dashboard_patch_part(
         row = conn.execute(
             """
             SELECT p.*,
-                   e.raw_segments_json, e.author, e.version AS entry_version,
+                   e.raw_segments_json, e.author, e.occurred_start, e.version AS entry_version,
                    e.derivation_status AS entry_derivation_status,
                    e.deleted_at AS entry_deleted_at,
                    d.doc_type, d.slug, d.diary_date, d.fixed_sensitivity, d.deleted_at AS doc_deleted_at
@@ -989,8 +1014,12 @@ def dashboard_patch_part(
                 (cues_json, cleaned_pid),
             )
             conn.execute("DELETE FROM parts_fts WHERE part_id = ?", (cleaned_pid,))
-            fts_text = "\n".join([part_content, *norm_cues]) if norm_cues else part_content
-            tokens = service.tokenizer.tokenize_for_fts(fts_text)
+            tokens = service.build_part_fts_tokens(
+                part_content,
+                cues=norm_cues,
+                diary_date=row["diary_date"],
+                occurred_start=row["occurred_start"],
+            )
             conn.execute(
                 "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                 (cleaned_pid, tokens),
@@ -1515,7 +1544,12 @@ def dashboard_manual_slice(
                     now_str,
                 ),
             )
-            tokens = service.tokenizer.tokenize_for_fts(content_str)
+            tokens = service.build_part_fts_tokens(
+                content_str,
+                cues=None,
+                diary_date=doc["diary_date"],
+                occurred_start=entry["occurred_start"],
+            )
             conn.execute(
                 "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                 (pid, tokens),
@@ -2257,7 +2291,9 @@ def _parse_person_from_line(
         return None
 
     if is_intimate:
-        if not (has_rel_syntax or cat_raw == "人物" or name in known_meta_names or bool(inline_peers)):
+        if cat_raw in _INTIMATE_PREFERENCE_CATEGORIES:
+            return None
+        if not (cat_raw == "人物" or name in known_meta_names or bool(inline_peers)):
             return None
 
     circle = cat_raw or ("人物" if is_intimate else "朋友")
@@ -2464,6 +2500,31 @@ def dashboard_list_people(
     return {"people": people, "circles": circles}
 
 
+def _merge_entry_people_meta(
+    service: RosemaryService,
+    entry_id: str,
+    updater: Callable[[dict[str, Any]], None],
+) -> None:
+    """Re-read latest meta_json inside write_tx and merge people_meta safely."""
+    _, now_str = service._resolve_now(None)
+    with service.db.write_tx() as conn:
+        row = conn.execute(
+            "SELECT meta_json FROM entries WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if row is None:
+            return
+        meta = _parse_json_dict(row["meta_json"])
+        pm = meta.get("people_meta") if isinstance(meta.get("people_meta"), dict) else {}
+        pm_copy = dict(pm)
+        updater(pm_copy)
+        meta["people_meta"] = pm_copy
+        conn.execute(
+            "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), now_str, entry_id),
+        )
+
+
 def dashboard_create_person(
     service: RosemaryService,
     *,
@@ -2572,16 +2633,11 @@ def dashboard_create_person(
             include_dark=(sensitivity == "dark"),
             reason="dashboard_people_add",
         )
-        meta = _parse_json_dict(existing_row["meta_json"])
-        pm = meta.get("people_meta") if isinstance(meta.get("people_meta"), dict) else {}
-        pm[person_id] = person_meta_entry
-        meta["people_meta"] = pm
-        _, now_str = service._resolve_now(None)
-        with service.db.write_tx() as conn:
-            conn.execute(
-                "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(meta, ensure_ascii=False), now_str, existing_row["id"]),
-            )
+        _merge_entry_people_meta(
+            service,
+            str(existing_row["id"]),
+            lambda pm: pm.__setitem__(person_id, person_meta_entry),
+        )
 
     clear_preference_notes_cache()
     if sensitivity == "light":
@@ -2686,21 +2742,17 @@ def dashboard_update_person(
         reason="dashboard_people_edit",
     )
 
-    meta = _parse_json_dict(entry_row["meta_json"])
-    pm = meta.get("people_meta") if isinstance(meta.get("people_meta"), dict) else {}
-    pm[person_id] = {
+    updated_meta_entry = {
         "name": new_name,
         "peers": new_peers,
         "x": new_x,
         "y": new_y,
     }
-    meta["people_meta"] = pm
-    _, now_str = service._resolve_now(None)
-    with service.db.write_tx() as conn:
-        conn.execute(
-            "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta, ensure_ascii=False), now_str, entry_row["id"]),
-        )
+    _merge_entry_people_meta(
+        service,
+        str(entry_row["id"]),
+        lambda pm: pm.__setitem__(person_id, updated_meta_entry),
+    )
 
     clear_preference_notes_cache()
     if target["sensitivity"] == "light":
@@ -2759,16 +2811,11 @@ def dashboard_delete_person(
         reason="dashboard_people_delete",
     )
 
-    meta = _parse_json_dict(entry_row["meta_json"])
-    pm = meta.get("people_meta") if isinstance(meta.get("people_meta"), dict) else {}
-    pm.pop(person_id, None)
-    meta["people_meta"] = pm
-    _, now_str = service._resolve_now(None)
-    with service.db.write_tx() as conn:
-        conn.execute(
-            "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(meta, ensure_ascii=False), now_str, entry_row["id"]),
-        )
+    _merge_entry_people_meta(
+        service,
+        str(entry_row["id"]),
+        lambda pm: pm.pop(person_id, None),
+    )
 
     # Clean up dangling peer references pointing to the deleted person
     light_touched = target["sensitivity"] == "light"
@@ -2791,8 +2838,7 @@ def dashboard_delete_person(
             if aff_row is None:
                 continue
             aff_segments = _parse_json_list(aff_row["raw_segments_json"])
-            aff_meta = _parse_json_dict(aff_row["meta_json"])
-            aff_pm = aff_meta.get("people_meta") if isinstance(aff_meta.get("people_meta"), dict) else {}
+            aff_pm_updates: dict[str, dict[str, Any]] = {}
             aff_is_dark = any(r["sensitivity"] == "dark" for r in aff_recs)
             if not aff_is_dark:
                 light_touched = True
@@ -2819,9 +2865,7 @@ def dashboard_delete_person(
                             id_to_name=allowed_map,
                         )
                         aff_segments[s_idx] = {**aff_segments[s_idx], "content": "\n".join(s_lines)}
-                pmeta_item = aff_pm.get(rec["id"]) if isinstance(aff_pm.get(rec["id"]), dict) else {}
-                aff_pm[rec["id"]] = {
-                    **pmeta_item,
+                aff_pm_updates[rec["id"]] = {
                     "name": rec["name"],
                     "peers": cleaned_peers,
                     "x": rec["x"],
@@ -2836,13 +2880,13 @@ def dashboard_delete_person(
                 include_dark=aff_is_dark,
                 reason="dashboard_people_peer_cleanup",
             )
-            aff_meta["people_meta"] = aff_pm
-            _, now_str = service._resolve_now(None)
-            with service.db.write_tx() as conn:
-                conn.execute(
-                    "UPDATE entries SET meta_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(aff_meta, ensure_ascii=False), now_str, aff_row["id"]),
-                )
+
+            def _apply_peer_cleanup(pm: dict[str, Any], updates: dict[str, dict[str, Any]] = aff_pm_updates) -> None:
+                for rid, uvals in updates.items():
+                    prev = pm.get(rid) if isinstance(pm.get(rid), dict) else {}
+                    pm[rid] = {**prev, **uvals}
+
+            _merge_entry_people_meta(service, str(aff_row["id"]), _apply_peer_cleanup)
 
     clear_preference_notes_cache()
     if light_touched:
@@ -3174,7 +3218,18 @@ def dashboard_recall_logs(
         raise ValidationError("Invalid pagination: limit must be 1..200 and offset >= 0", code="invalid_pagination")
 
     if not include_dark and dark_only:
-        return {"logs": [], "total": 0, "log_dates": [], "limit": limit, "offset": offset}
+        return {
+            "logs": [],
+            "total": 0,
+            "log_dates": [],
+            "limit": limit,
+            "offset": offset,
+            "stats": {
+                "window_days": 14,
+                "top_zero_hit_queries": [],
+                "top_surfaced_parts": [],
+            },
+        }
 
     base_clauses = ["1 = 1"]
     base_params: list[Any] = []
@@ -3196,6 +3251,25 @@ def dashboard_recall_logs(
         clauses.append("substr(created_at, 1, 10) <= ?")
         params.append(date_to.strip())
     where_sql = " AND ".join(clauses)
+
+    _, now_str = service._resolve_now(None)
+    today_str = compute_diary_date(now_str, service.config.user_tz, service.config.day_cutoff)
+    stats_cutoff_14d = (date.fromisoformat(today_str) - timedelta(days=14)).isoformat()
+
+    stats_mode_clause = "1 = 1"
+    if not include_dark:
+        stats_mode_clause = "rl.mode = 'light'"
+    elif dark_only:
+        stats_mode_clause = "rl.mode = 'dark'"
+
+    stats_part_sens_clause = ""
+    if not include_dark:
+        stats_part_sens_clause = (
+            "AND p.sensitivity = 'light' "
+            "AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
+        )
+    elif dark_only:
+        stats_part_sens_clause = "AND (p.sensitivity = 'dark' OR d.fixed_sensitivity = 'dark')"
 
     with service.db.read_conn() as conn:
         date_rows = conn.execute(
@@ -3237,15 +3311,6 @@ def dashboard_recall_logs(
         unique_pids = list(dict.fromkeys(all_part_ids))
         if unique_pids:
             ph = ",".join("?" for _ in unique_pids)
-            part_sens_clause = ""
-            if not include_dark:
-                part_sens_clause = (
-                    "AND p.sensitivity = 'light' "
-                    "AND (d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')"
-                )
-            elif dark_only:
-                part_sens_clause = "AND (p.sensitivity = 'dark' OR d.fixed_sensitivity = 'dark')"
-
             prows = conn.execute(
                 f"""
                 SELECT p.id, p.entry_id, p.content, p.cues_json, p.allow_resurface, p.sensitivity,
@@ -3253,7 +3318,7 @@ def dashboard_recall_logs(
                 FROM parts p
                 JOIN documents d ON d.id = p.doc_id
                 WHERE p.id IN ({ph})
-                  {part_sens_clause}
+                  {stats_part_sens_clause}
                 """,
                 unique_pids,
             ).fetchall()
@@ -3268,6 +3333,87 @@ def dashboard_recall_logs(
                     "allow_resurface": bool(pr["allow_resurface"]),
                     "sensitivity": str(pr["sensitivity"]),
                 }
+
+        zero_rows = conn.execute(
+            f"""
+            SELECT
+                MIN(trim(rl.query_preview)) AS query,
+                COUNT(*) AS cnt,
+                MAX(rl.created_at) AS last_at
+            FROM recall_logs rl
+            WHERE {stats_mode_clause}
+              AND substr(rl.created_at, 1, 10) >= ?
+              AND rl.selected_count = 0
+              AND trim(rl.query_preview) != ''
+              AND (rl.zero_reason IS NULL OR rl.zero_reason != 'empty_query')
+            GROUP BY lower(trim(rl.query_preview))
+            ORDER BY cnt DESC, last_at DESC
+            LIMIT 8
+            """,
+            (stats_cutoff_14d,),
+        ).fetchall()
+        top_zero_hit_queries = [
+            {
+                "query": str(zr["query"]),
+                "count": int(zr["cnt"]),
+                "last_at": str(zr["last_at"]),
+            }
+            for zr in zero_rows
+        ]
+
+        surfaced_rows = conn.execute(
+            f"""
+            SELECT
+                p.id AS part_id,
+                p.entry_id,
+                p.doc_id,
+                d.doc_type,
+                d.diary_date,
+                d.title,
+                p.content,
+                p.sensitivity,
+                d.fixed_sensitivity,
+                p.allow_resurface,
+                COUNT(*) AS cnt,
+                MAX(rl.created_at) AS last_at
+            FROM recall_logs rl
+            JOIN json_each(rl.selected_part_ids_json) je
+            JOIN parts p ON p.id = je.value
+            JOIN documents d ON d.id = p.doc_id
+            WHERE {stats_mode_clause}
+              AND substr(rl.created_at, 1, 10) >= ?
+              AND rl.selected_count > 0
+              AND rl.selected_part_ids_json IS NOT NULL
+              AND json_valid(rl.selected_part_ids_json)
+              AND p.deleted_at IS NULL
+              AND d.deleted_at IS NULL
+              {stats_part_sens_clause}
+            GROUP BY p.id
+            ORDER BY cnt DESC, last_at DESC
+            LIMIT 8
+            """,
+            (stats_cutoff_14d,),
+        ).fetchall()
+        top_surfaced_parts = [
+            {
+                "part_id": str(sr["part_id"]),
+                "entry_id": str(sr["entry_id"]),
+                "doc_id": str(sr["doc_id"]),
+                "doc_type": str(sr["doc_type"]),
+                "diary_date": sr["diary_date"],
+                "title": str(sr["title"] or sr["diary_date"] or ""),
+                "text": _compact(sr["content"], 140),
+                "sensitivity": (
+                    "dark"
+                    if (str(sr["sensitivity"]) == "dark" or sr["fixed_sensitivity"] == "dark")
+                    else "light"
+                ),
+                "allow_resurface": bool(sr["allow_resurface"]),
+                "count": int(sr["cnt"]),
+                "last_at": str(sr["last_at"]),
+            }
+            for sr in surfaced_rows
+        ]
 
     logs: list[dict[str, Any]] = []
     for r, pids in zip(rows, row_part_ids):
@@ -3297,6 +3443,11 @@ def dashboard_recall_logs(
         "log_dates": log_dates,
         "limit": limit,
         "offset": offset,
+        "stats": {
+            "window_days": 14,
+            "top_zero_hit_queries": top_zero_hit_queries,
+            "top_surfaced_parts": top_surfaced_parts,
+        },
     }
 
 
@@ -3721,9 +3872,8 @@ def dashboard_list_postcards(
 ) -> dict[str, Any]:
     """Return postcards for the Dashboard Postcards tab with stable per-channel numbering & calendar index."""
     eff_mode = "active" if mode == "active" else "date"
-    now_dt, _ = service._resolve_now(None)
-    tz = ZoneInfo(service.config.user_tz)
-    today_str = now_dt.astimezone(tz).date().isoformat()
+    _, now_str = service._resolve_now(None)
+    today_str = compute_diary_date(now_str, service.config.user_tz, service.config.day_cutoff)
 
     cleaned_date = date_str.strip() if isinstance(date_str, str) and date_str.strip() else None
     if cleaned_date is not None:
@@ -3778,7 +3928,7 @@ def dashboard_list_postcards(
 
         created_raw = str(r["created_at"] or "")
         try:
-            local_date = parse_iso(created_raw, default_tz=service.config.user_tz).astimezone(tz).date().isoformat()
+            local_date = compute_diary_date(created_raw, service.config.user_tz, service.config.day_cutoff)
         except Exception:
             local_date = created_raw[:10] if len(created_raw) >= 10 else today_str
 
@@ -4138,6 +4288,7 @@ def dashboard_transfer_trash_item(
     archived: bool = True,
     topic_doc_id: str | None = None,
     include_dark: bool = False,
+    confirm_upgrade_dark: bool = False,
 ) -> dict[str, Any]:
     """Transfer a soft-deleted trash item into a postcard or an active topic bucket, then purge the trash copy."""
     if item_type not in ("entry", "doc"):
@@ -4221,6 +4372,24 @@ def dashboard_transfer_trash_item(
             raise NotFoundError(f"Topic bucket not found: {cleaned_topic}", code="doc_not_found")
         target_slug = str(target_doc["slug"])
         target_id = str(target_doc["id"])
+        target_fixed_sens = target_doc["fixed_sensitivity"]
+        target_title = str(target_doc["title"])
+
+    source_has_dark = eff_sens == "dark" or any(
+        s.get("sensitivity") == "dark"
+        for ent in entries
+        for s in (ent.get("segments") or [])
+        if str(s.get("content") or "").strip()
+    )
+    if source_has_dark and target_fixed_sens != "dark" and not confirm_upgrade_dark:
+        raise PermissionDeniedError(
+            (
+                f"Target topic bucket '{target_title}' is not dark-locked. "
+                "Transferring dark content will permanently lock the entire topic bucket as dark. "
+                "Pass confirm_upgrade_dark=True to confirm."
+            ),
+            code="dark_topic_upgrade_confirmation_required",
+        )
 
     created_entry_ids: list[str] = []
     for ent in entries:

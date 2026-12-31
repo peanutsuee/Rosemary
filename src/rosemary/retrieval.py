@@ -221,6 +221,59 @@ def load_light_boot_custom_terms(
     return candidates
 
 
+_FTS_CN_YM_RE = re.compile(r"(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?!\s*\d{1,2}\s*[日号])")
+_FTS_ISO_YM_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})(?!-\d|\d)")
+_FTS_CN_Y_RE = re.compile(r"(?<!\d)(\d{4})\s*年(?!\s*\d{1,2}\s*月)")
+_FTS_CN_M_RE = re.compile(r"(?<!\d)(?<!年)(?<!年\s)(\d{1,2})\s*月(?!\s*\d{1,2}\s*[日号])")
+
+
+def _build_fts_query_with_date_tokens(tokenizer: ChineseTokenizer, query: str) -> str:
+    """Build safe FTS5 MATCH query, translating year/month expressions into compact date tokens."""
+    date_tokens: list[str] = []
+    remaining = query
+
+    def _add_ym(match: re.Match[str]) -> str:
+        yyyy = match.group(1)
+        mm_int = int(match.group(2))
+        if 1 <= mm_int <= 12:
+            tok = f"ym{yyyy}{mm_int:02d}"
+            if tok not in date_tokens:
+                date_tokens.append(tok)
+            return " "
+        return match.group(0)
+
+    def _add_y(match: re.Match[str]) -> str:
+        tok = f"y{match.group(1)}"
+        if tok not in date_tokens:
+            date_tokens.append(tok)
+        return " "
+
+    def _add_m(match: re.Match[str]) -> str:
+        mm_int = int(match.group(1))
+        if 1 <= mm_int <= 12:
+            tok = f"m{mm_int:02d}"
+            if tok not in date_tokens:
+                date_tokens.append(tok)
+            return " "
+        return match.group(0)
+
+    remaining = _FTS_CN_YM_RE.sub(_add_ym, remaining)
+    remaining = _FTS_ISO_YM_RE.sub(_add_ym, remaining)
+    remaining = _FTS_CN_Y_RE.sub(_add_y, remaining)
+    remaining = _FTS_CN_M_RE.sub(_add_m, remaining)
+
+    if not date_tokens:
+        return tokenizer.escape_fts_query(query)
+
+    date_expr = " ".join(f'"{t}"' for t in date_tokens)
+    rest_expr = tokenizer.escape_fts_query(remaining)
+    if not rest_expr:
+        return date_expr
+    if " OR " in rest_expr:
+        return f"{date_expr} ({rest_expr})"
+    return f"{date_expr} {rest_expr}"
+
+
 def _escape_like_pattern(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -250,7 +303,11 @@ def _build_common_filters(
         clauses.append("(d.fixed_sensitivity IS NULL OR d.fixed_sensitivity = 'light')")
 
     if not include_superseded:
-        clauses.append("p.superseded_at IS NULL")
+        if date_to is not None and date_to.strip():
+            clauses.append("(p.superseded_at IS NULL OR substr(p.superseded_at, 1, 10) > ?)")
+            params.append(date_to.strip())
+        else:
+            clauses.append("p.superseded_at IS NULL")
 
     if not include_archived:
         clauses.append("(d.doc_type != 'topic' OR d.status = 'active')")
@@ -1204,7 +1261,7 @@ def recall_parts(
             }
 
         # 1. BM25 / FTS5 lexical channel
-        fts_query = tokenizer.escape_fts_query(trimmed_query)
+        fts_query = _build_fts_query_with_date_tokens(tokenizer, trimmed_query)
         fts_part_ids: list[str] = []
 
         if fts_query:

@@ -335,7 +335,7 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(
     app = create_app(service)
     headers = {"Authorization": "Bearer hook-tok-123"}
 
-    # Reference date D = 2026-12-09 (exclude_recent_days=3 excludes D, D-1..D-3 -> keeps <= 2026-12-05)
+    # Reference date D = 2026-12-09 (exclude_recent_days=3 excludes D, D-1, D-2 -> keeps <= 2026-12-06)
     now_str = "2026-12-09T18:00:00+08:00"
     orig_resolve_now = service._resolve_now
     monkeypatch.setattr(
@@ -377,11 +377,11 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(
         segments=[{"content": "D-7 第一次尝到星云拿铁的味道。", "sensitivity": "light"}],
     )["entry_id"]
 
-    # 4) Recent D-3 (2026-12-06) and D (2026-12-09) -> MUST be excluded!
-    e_recent_d3 = service.ink(
+    # 4) Recent D-2 (2026-12-07) and D (2026-12-09) -> MUST be excluded!
+    e_recent_d2 = service.ink(
         "diary",
-        occurred_start="2026-12-06T20:00:00+08:00",
-        segments=[{"content": "D-3 刚喝的星云拿铁在近3天内。", "sensitivity": "light"}],
+        occurred_start="2026-12-07T20:00:00+08:00",
+        segments=[{"content": "D-2 刚喝的星云拿铁在近3天内。", "sensitivity": "light"}],
     )["entry_id"]
     e_recent_d0 = service.ink(
         "diary",
@@ -436,13 +436,13 @@ def test_recall_hook_filters_boundaries_limits_and_read_only(
         body = resp.json()
         assert body["mode"] == "light"
         assert body["effective_limit"] == 3
-        assert body["cutoff_date"] == "2026-12-05"
+        assert body["cutoff_date"] == "2026-12-06"
         assert body["notice"] == RECALL_HOOK_NOTICE
         assert len(body["results"]) == 3
 
         returned_ids = {r["entry_id"] for r in body["results"]}
-        # Excluded: boot, D-3, D, dark, deleted, superseded
-        assert e_recent_d3 not in returned_ids
+        # Excluded: boot, D-2, D, dark, deleted, superseded
+        assert e_recent_d2 not in returned_ids
         assert e_recent_d0 not in returned_ids
         assert e_dark not in returned_ids
         assert e_deleted not in returned_ids

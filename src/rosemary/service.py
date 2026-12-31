@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import uuid
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,8 @@ from rosemary.time_utils import (
     to_user_tz,
 )
 from rosemary.tokenizer import ChineseTokenizer
+
+FTS_TOKENIZER_VERSION = "2"
 
 _VALID_DOC_TYPES = frozenset({"diary", "topic", "boot"})
 _VALID_AUTHORS = frozenset({"user_quote", "assistant", "human_edit", "mixed"})
@@ -289,7 +291,7 @@ _REMIND_PARAM_DEFAULTS: dict[str, Any] = {
 
 _POSTCARD_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
     "list": frozenset({"channel", "include_dark", "include_archived", "now", "limit", "offset"}),
-    "write": frozenset({"idempotency_key", "channel", "content", "sensitivity", "source_entry_id", "now"}),
+    "write": frozenset({"idempotency_key", "channel", "content", "sensitivity", "source_entry_id", "include_dark", "now"}),
     "archive": frozenset({"postcard_id", "include_dark", "now"}),
 }
 _POSTCARD_PARAM_DEFAULTS: dict[str, Any] = {
@@ -436,7 +438,126 @@ class RosemaryService:
         self._cross_day_lock = threading.Lock()
         self._last_wake_diary_state: dict[str, Any] | None = None
         self._reminded_cross_day_pairs: set[tuple[str, str]] = set()
+        self._ensure_fts_version_for_empty_index()
         self.sync_light_boot_tokenizer()
+
+    def _ensure_fts_version_for_empty_index(self) -> None:
+        """Record FTS_TOKENIZER_VERSION in system_meta on fresh/empty databases."""
+        with self.db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT value FROM system_meta WHERE key = 'fts_tokenizer_version'"
+            ).fetchone()
+            if existing is not None:
+                return
+            cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM parts_fts").fetchone()
+            if cnt_row is not None and int(cnt_row["cnt"]) == 0:
+                _, now_str = self._resolve_now(None)
+                conn.execute(
+                    """
+                    INSERT INTO system_meta (key, value, updated_at)
+                    VALUES ('fts_tokenizer_version', ?, ?)
+                    ON CONFLICT(key) DO NOTHING
+                    """,
+                    (FTS_TOKENIZER_VERSION, now_str),
+                )
+
+    @staticmethod
+    def _extract_fts_date_hints(
+        diary_date: str | None = None,
+        occurred_start: str | None = None,
+    ) -> list[str]:
+        """Extract compact FTS5 date tokens (yYYYY, ymYYYYMM, mMM) without polluting general numeric OR queries."""
+        candidate = None
+        for raw in (diary_date, occurred_start):
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if len(cleaned) >= 10 and _DATE_ONLY_RE.match(cleaned[:10]):
+                    candidate = cleaned[:10]
+                    break
+        if candidate is None:
+            return []
+        yyyy = candidate[:4]
+        mm = candidate[5:7]
+        try:
+            month_int = int(mm)
+        except ValueError:
+            return []
+        if not (1 <= month_int <= 12):
+            return []
+        return [f"y{yyyy}", f"ym{yyyy}{mm}", f"m{mm}"]
+
+    def build_part_fts_tokens(
+        self,
+        content: str,
+        *,
+        cues: Sequence[str] | None = None,
+        diary_date: str | None = None,
+        occurred_start: str | None = None,
+    ) -> str:
+        """Build FTS5 token stream combining part content, cues, and compact date tokens."""
+        pieces: list[str] = [content]
+        if cues:
+            cleaned_cues = [str(c).strip() for c in cues if isinstance(c, str) and c.strip()]
+            if cleaned_cues:
+                pieces.extend(cleaned_cues)
+        fts_text = "\n".join(pieces) if len(pieces) > 1 else pieces[0]
+        base_tokens = self.tokenizer.tokenize_for_fts(fts_text)
+        date_hints = self._extract_fts_date_hints(diary_date=diary_date, occurred_start=occurred_start)
+        if not date_hints:
+            return base_tokens
+        suffix = " ".join(date_hints)
+        return f"{base_tokens} {suffix}".strip()
+
+    _build_part_fts_tokens = build_part_fts_tokens
+
+    def rebuild_fts(self, *, now: str | datetime | None = None) -> dict[str, Any]:
+        """Rebuild parts_fts from active parts without invoking any external LLM or embedding API."""
+        _, now_str = self._resolve_now(now)
+        with self.db.write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.id, p.content, p.cues_json, d.diary_date, e.occurred_start
+                FROM parts p
+                JOIN entries e ON e.id = p.entry_id
+                JOIN documents d ON d.id = p.doc_id
+                WHERE p.deleted_at IS NULL
+                  AND e.deleted_at IS NULL
+                  AND d.deleted_at IS NULL
+                ORDER BY p.id ASC
+                """
+            ).fetchall()
+            conn.execute("DELETE FROM parts_fts")
+            for row in rows:
+                cues: list[str] = []
+                if row["cues_json"]:
+                    try:
+                        cues = normalize_cues(json.loads(row["cues_json"]))
+                    except (TypeError, ValueError):
+                        cues = []
+                tokens = self.build_part_fts_tokens(
+                    row["content"],
+                    cues=cues,
+                    diary_date=row["diary_date"],
+                    occurred_start=row["occurred_start"],
+                )
+                conn.execute(
+                    "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
+                    (row["id"], tokens),
+                )
+            conn.execute(
+                """
+                INSERT INTO system_meta (key, value, updated_at)
+                VALUES ('fts_tokenizer_version', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value      = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (FTS_TOKENIZER_VERSION, now_str),
+            )
+        return {
+            "rebuilt_parts": len(rows),
+            "fts_tokenizer_version": FTS_TOKENIZER_VERSION,
+        }
 
     def _record_wake_business_day(self, *, business_date: str, wake_dt: datetime) -> None:
         with self._cross_day_lock:
@@ -1159,6 +1280,17 @@ class RosemaryService:
         by_sc = supersession_by_seg_content or {}
         by_seg = uniform_supersession_by_seg or {}
         resurface_snap = resurface_by_seg_content or {}
+        date_row = conn.execute(
+            """
+            SELECT d.diary_date, e.occurred_start
+            FROM entries e
+            JOIN documents d ON d.id = e.doc_id
+            WHERE e.id = ?
+            """,
+            (entry_id,),
+        ).fetchone()
+        fts_diary_date = date_row["diary_date"] if date_row is not None else None
+        fts_occurred_start = date_row["occurred_start"] if date_row is not None else None
         for idx, seg in enumerate(segments):
             part_id = _new_id("prt")
             source = "verbatim_bypass" if seg["verbatim"] else "raw_fallback"
@@ -1203,7 +1335,11 @@ class RosemaryService:
                     now_str,
                 ),
             )
-            tokens = self.tokenizer.tokenize_for_fts(seg["content"])
+            tokens = self.build_part_fts_tokens(
+                seg["content"],
+                diary_date=fts_diary_date,
+                occurred_start=fts_occurred_start,
+            )
             conn.execute(
                 "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                 (part_id, tokens),
@@ -2508,9 +2644,14 @@ class RosemaryService:
 
         with self.db.write_tx() as conn:
             entry, doc = self._find_entry_with_doc(conn, entry_id)
-            old_segments, _ = self._check_entry_dark_visibility(
+            old_segments, is_mixed_dark = self._check_entry_dark_visibility(
                 entry, doc, include_dark=include_dark, entry_id=entry_id
             )
+            if not include_dark and is_mixed_dark:
+                raise PermissionDeniedError(
+                    "include_dark=True is required to modify an entry containing dark segments.",
+                    code="dark_access_required",
+                )
             if entry["deleted_at"] is not None or doc["deleted_at"] is not None:
                 raise NotFoundError(f"Entry is in trash: {entry_id}", code="entry_deleted")
             if int(entry["version"]) != expected_version:
@@ -3611,6 +3752,34 @@ class RosemaryService:
                         diary_date=doc["diary_date"],
                         now_str=now_str,
                     )
+                has_embed_provider = (
+                    self.embed_provider is not None
+                    and bool(getattr(self.embed_provider, "model_name", "").strip())
+                )
+                if (
+                    changed_to_light_seg_ids
+                    and not self.config.allow_external_dark_derivation
+                    and has_embed_provider
+                    and doc["fixed_sensitivity"] != "dark"
+                ):
+                    existing_bf = conn.execute(
+                        "SELECT id, status FROM jobs WHERE dedup_key = ?",
+                        ("backfill_embeddings:all",),
+                    ).fetchone()
+                    if existing_bf is None or existing_bf["status"] in ("done", "failed"):
+                        self._enqueue_job(
+                            conn,
+                            job_type="backfill_embeddings",
+                            dedup_key="backfill_embeddings:all",
+                            payload={"batch_size": 32},
+                            priority=0,
+                            now_str=now_str,
+                        )
+                    elif existing_bf["status"] == "pending":
+                        conn.execute(
+                            "UPDATE jobs SET priority = 0, next_run_at = ?, updated_at = ? WHERE dedup_key = ?",
+                            (now_str, now_str, "backfill_embeddings:all"),
+                        )
 
             if needs_confirm and confirm_token is not None and confirm_binding is not None:
                 self._consume_confirm_token(
@@ -4139,6 +4308,7 @@ class RosemaryService:
         with self.db.write_tx() as conn:
             restored_entry_ids: list[str] = []
             restored_parts: list[sqlite3.Row] = []
+            requeue_derive_entries: list[tuple[str, int]] = []
 
             if cleaned_entry_id is not None:
                 entry, target_doc = self._find_entry_with_doc(conn, cleaned_entry_id)
@@ -4175,8 +4345,15 @@ class RosemaryService:
                     (now_str, cleaned_entry_id),
                 )
                 restored_entry_ids = [cleaned_entry_id]
+                if str(entry["derivation_status"]) != "ready":
+                    requeue_derive_entries.append((cleaned_entry_id, int(entry["version"])))
                 restored_parts = conn.execute(
-                    "SELECT id, content, cues_json, sensitivity FROM parts WHERE entry_id = ?",
+                    """
+                    SELECT p.id, p.content, p.cues_json, p.sensitivity, e.occurred_start
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    WHERE p.entry_id = ?
+                    """,
                     (cleaned_entry_id,),
                 ).fetchall()
                 conn.execute("UPDATE parts SET deleted_at = NULL WHERE entry_id = ?", (cleaned_entry_id,))
@@ -4189,7 +4366,11 @@ class RosemaryService:
                     raise NotFoundError(f"Document not found: {cleaned_doc_id}", code="doc_not_found")
 
                 deleted_entries = conn.execute(
-                    "SELECT id, raw_segments_json, has_dark FROM entries WHERE doc_id = ? AND deleted_at IS NOT NULL",
+                    """
+                    SELECT id, raw_segments_json, has_dark, derivation_status, version
+                    FROM entries
+                    WHERE doc_id = ? AND deleted_at IS NOT NULL
+                    """,
                     (target_doc["id"],),
                 ).fetchall()
                 if not include_dark:
@@ -4215,12 +4396,20 @@ class RosemaryService:
                     (now_str, target_doc["id"]),
                 )
                 restored_entry_ids = [row["id"] for row in deleted_entries]
+                for erow in deleted_entries:
+                    if str(erow["derivation_status"]) != "ready":
+                        requeue_derive_entries.append((str(erow["id"]), int(erow["version"])))
                 conn.execute(
                     "UPDATE entries SET deleted_at = NULL, purge_after = NULL, updated_at = ? WHERE doc_id = ? AND deleted_at IS NOT NULL",
                     (now_str, target_doc["id"]),
                 )
                 restored_parts = conn.execute(
-                    "SELECT id, content, cues_json, sensitivity FROM parts WHERE doc_id = ? AND deleted_at IS NOT NULL",
+                    """
+                    SELECT p.id, p.content, p.cues_json, p.sensitivity, e.occurred_start
+                    FROM parts p
+                    JOIN entries e ON e.id = p.entry_id
+                    WHERE p.doc_id = ? AND p.deleted_at IS NOT NULL
+                    """,
                     (target_doc["id"],),
                 ).fetchall()
                 conn.execute(
@@ -4228,7 +4417,28 @@ class RosemaryService:
                     (target_doc["id"],),
                 )
 
-            # Re-insert FTS5 rows from parts.content + cues_json while reusing existing embeddings untouched!
+            for eid, expected_ver in requeue_derive_entries:
+                conn.execute(
+                    """
+                    UPDATE entries
+                    SET derivation_status   = 'pending',
+                        derivation_attempts = 0,
+                        derivation_error    = NULL,
+                        updated_at          = ?
+                    WHERE id = ?
+                    """,
+                    (now_str, eid),
+                )
+                self._enqueue_job(
+                    conn,
+                    job_type="derive_entry",
+                    dedup_key=f"derive_entry:{eid}",
+                    payload={"entry_id": eid, "expected_version": expected_ver},
+                    priority=10,
+                    now_str=now_str,
+                )
+
+            # Re-insert FTS5 rows from parts.content + cues_json + date hints while reusing existing embeddings untouched!
             has_restored_light = False
             for part in restored_parts:
                 if part["sensitivity"] == "light":
@@ -4240,8 +4450,12 @@ class RosemaryService:
                         cues = normalize_cues(json.loads(part["cues_json"]))
                     except (TypeError, ValueError):
                         cues = []
-                fts_text = "\n".join([part["content"], *cues]) if cues else part["content"]
-                tokens = self.tokenizer.tokenize_for_fts(fts_text)
+                tokens = self.build_part_fts_tokens(
+                    part["content"],
+                    cues=cues,
+                    diary_date=target_doc["diary_date"],
+                    occurred_start=part["occurred_start"],
+                )
                 conn.execute(
                     "INSERT INTO parts_fts (part_id, tokens) VALUES (?, ?)",
                     (part["id"], tokens),
@@ -5585,6 +5799,7 @@ class RosemaryService:
         now: str | datetime | None = None,
         lazy_seal: bool = False,
         flashback_seed: int | None = None,
+        record_wake_state: bool = True,
     ) -> dict[str, Any]:
         """Build the read-only wake view with strict light/dark isolation & Prompt Cache layout."""
         if mode not in _VALID_WAKE_MODES:
@@ -5836,7 +6051,7 @@ class RosemaryService:
                 )
                 static_text, dynamic_text, rendered_text = _render()
 
-        if mode != "code":
+        if mode != "code" and record_wake_state:
             self._record_wake_business_day(business_date=today_str, wake_dt=now_dt)
 
         # Prompt-Cache-friendly key ordering: static/rendered text MUST precede dynamic timestamps.
@@ -6851,6 +7066,7 @@ class RosemaryService:
         *,
         date_only_time: str,
         field_name: str,
+        convert_to_user_tz: bool = False,
     ) -> str:
         if isinstance(value, str):
             cleaned = value.strip()
@@ -6870,16 +7086,20 @@ class RosemaryService:
                 dt = parse_iso(f"{cleaned}T{date_only_time}", default_tz=self.config.user_tz)
                 return dt.isoformat(timespec="seconds")
             try:
+                if convert_to_user_tz:
+                    return to_user_tz(cleaned, self.config.user_tz).isoformat(timespec="seconds")
                 return self._normalize_timestamp_preserve_offset(cleaned)
-            except ValidationError as exc:
+            except (TypeError, ValueError, ValidationError) as exc:
                 raise ValidationError(
                     f"Invalid {field_name}: {value!r}",
                     code=f"invalid_{field_name}",
                 ) from exc
         if isinstance(value, datetime):
             try:
+                if convert_to_user_tz:
+                    return to_user_tz(value, self.config.user_tz).isoformat(timespec="seconds")
                 return self._normalize_timestamp_preserve_offset(value)
-            except ValidationError as exc:
+            except (TypeError, ValueError, ValidationError) as exc:
                 raise ValidationError(
                     f"Invalid {field_name}: {value!r}",
                     code=f"invalid_{field_name}",
@@ -8148,7 +8368,12 @@ class RosemaryService:
                     code="invalid_lead_days",
                 )
             normalized_due_at = (
-                self._normalize_date_or_iso(due_at, date_only_time=date_only_time, field_name="due_at")
+                self._normalize_date_or_iso(
+                    due_at,
+                    date_only_time=date_only_time,
+                    field_name="due_at",
+                    convert_to_user_tz=True,
+                )
                 if due_at is not None
                 else None
             )
@@ -8310,7 +8535,12 @@ class RosemaryService:
 
                     if eff_recurrence is None:
                         effective_anchor_due_at = None
-                    elif due_at is not None or existing["recurrence"] is None:
+                    elif (
+                        due_at is not None
+                        or existing["recurrence"] is None
+                        or eff_recurrence != existing["recurrence"]
+                        or eff_interval != existing["recurrence_interval"]
+                    ):
                         effective_anchor_due_at = effective_due_at
                     else:
                         effective_anchor_due_at = existing["anchor_due_at"]
@@ -8802,7 +9032,9 @@ class RosemaryService:
                         )
                         if not same_payload:
                             hide_existing_id = (
-                                existing_idem["sensitivity"] == "dark" and effective_req_sens != "dark"
+                                existing_idem["sensitivity"] == "dark"
+                                and effective_req_sens != "dark"
+                                and not include_dark
                             )
                             err_details = {"idempotency_key": cleaned_idempotency_key}
                             if not hide_existing_id:
@@ -9343,6 +9575,7 @@ class RosemaryService:
         archived: bool = True,
         topic_doc_id: str | None = None,
         include_dark: bool = False,
+        confirm_upgrade_dark: bool = False,
     ) -> dict[str, Any]:
         return _dash.dashboard_transfer_trash_item(
             self,
@@ -9353,6 +9586,7 @@ class RosemaryService:
             archived=archived,
             topic_doc_id=topic_doc_id,
             include_dark=include_dark,
+            confirm_upgrade_dark=confirm_upgrade_dark,
         )
 
     def dashboard_migrate_trash_ob_letters_to_postcards(

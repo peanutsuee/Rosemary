@@ -185,6 +185,14 @@ def _cmd_gc_trash(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_rebuild_fts(args: argparse.Namespace) -> int:
+    config = _load_config(args)
+    service = _build_service(config, with_providers=False)
+    result = service.rebuild_fts(now=args.now)
+    _print_json(result)
+    return 0
+
+
 def _cmd_reindex_embeddings(args: argparse.Namespace) -> int:
     config = _load_config(args)
     embed_provider = build_embed_provider(config)
@@ -341,6 +349,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc = subparsers.add_parser("gc-trash", help="Physically purge expired trash entries past purge_after.")
     p_gc.add_argument("--now", default=None, help="Optional ISO8601 timestamp override.")
     p_gc.set_defaults(handler=_cmd_gc_trash)
+
+    # rebuild-fts
+    p_rebuild_fts = subparsers.add_parser(
+        "rebuild-fts",
+        help="Rebuild local parts_fts index and update fts_tokenizer_version without calling external APIs.",
+    )
+    p_rebuild_fts.add_argument("--now", default=None, help="Optional ISO8601 timestamp override.")
+    p_rebuild_fts.set_defaults(handler=_cmd_rebuild_fts)
 
     # reindex-embeddings
     p_reindex = subparsers.add_parser(

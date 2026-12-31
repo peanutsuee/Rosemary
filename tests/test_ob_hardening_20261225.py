@@ -772,8 +772,8 @@ def test_a6_dark_existence_isolation_on_write_paths(tmp_path: Path) -> None:
             {"seg_id": "m_dark", "content": "深夜秘密暗号XYZ", "sensitivity": "dark"},
         ],
     )
-    # patch_entry cannot match dark segment text
-    with pytest.raises(ConflictError) as exc_no_match:
+    # patch_entry on mixed entry with include_dark=False -> dark_access_required (matches other mend write ops)
+    with pytest.raises(PermissionDeniedError) as exc_patch_dark:
         svc.mend(
             "patch_entry",
             entry_id=mixed["entry_id"],
@@ -781,17 +781,18 @@ def test_a6_dark_existence_isolation_on_write_paths(tmp_path: Path) -> None:
             patches=[{"old_text": "秘密暗号XYZ", "new_text": "改掉"}],
             include_dark=False,
         )
-    assert exc_no_match.value.code == "patch_no_match"
+    assert exc_patch_dark.value.code == "dark_access_required"
 
-    # patch_entry CAN patch light segment and does NOT reveal pre-existing dark via has_dark
-    patched_mixed = svc.mend(
-        "patch_entry",
-        entry_id=mixed["entry_id"],
-        expected_version=1,
-        patches=[{"old_text": "去公园散步", "new_text": "去湖边散步"}],
-        include_dark=False,
-    )
-    assert patched_mixed["has_dark"] is False
+    with pytest.raises(PermissionDeniedError) as exc_patch_light_in_mixed:
+        svc.mend(
+            "patch_entry",
+            entry_id=mixed["entry_id"],
+            expected_version=1,
+            patches=[{"old_text": "去公园散步", "new_text": "去湖边散步"}],
+            include_dark=False,
+        )
+    assert exc_patch_light_in_mixed.value.code == "dark_access_required"
+
     # Dark segment remains intact in DB
     full_entry = svc.leaf("get_entry", entry_id=mixed["entry_id"], include_dark=True)["entry"]
     assert full_entry["has_dark"] is True
@@ -805,8 +806,8 @@ def test_a6_dark_existence_isolation_on_write_paths(tmp_path: Path) -> None:
     # Mixed entry write ops requiring include_dark=True -> dark_access_required
     for call in (
         lambda: svc.mend("set_sensitivity", entry_id=mixed["entry_id"], sensitivity="light", reason="降密"),
-        lambda: svc.mend("edit_entry", entry_id=mixed["entry_id"], expected_version=2, segments=[{"seg_id": "m_light", "content": "重编", "sensitivity": "light"}]),
-        lambda: svc.mend("undo_entry", entry_id=mixed["entry_id"], expected_version=2),
+        lambda: svc.mend("edit_entry", entry_id=mixed["entry_id"], expected_version=1, segments=[{"seg_id": "m_light", "content": "重编", "sensitivity": "light"}]),
+        lambda: svc.mend("undo_entry", entry_id=mixed["entry_id"], expected_version=1),
         lambda: svc.mend("soft_delete", entry_id=mixed["entry_id"], reason="删混合条目"),
     ):
         with pytest.raises(PermissionDeniedError) as exc_dar:

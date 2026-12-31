@@ -140,9 +140,6 @@ class InkRequest(BaseModel):
     meta: dict[str, Any] | None = None
     boot_profiles: list[str] | None = None
     fixed_sensitivity: Literal["light", "dark"] | None = None
-    job_priority: int = 1
-    skip_conflict_check: bool = False
-    server_received_at: str | None = None
 
 
 class LeafRequest(BaseModel):
@@ -273,6 +270,7 @@ class DashboardTrashTransferRequest(BaseModel):
     archived: bool = True
     topic_doc_id: str | None = None
     include_dark: bool = False
+    confirm_upgrade_dark: bool = False
 
 
 class DashboardTrashObLettersToPostcardsRequest(BaseModel):
@@ -910,8 +908,8 @@ def create_app(
 
         cutoff_date: str | None = None
         if payload.exclude_recent_days > 0:
-            # Exclude D and D-1..D-exclude_recent_days -> allow strictly <= D-(exclude_recent_days+1).
-            cutoff_date = (today_date - timedelta(days=payload.exclude_recent_days + 1)).isoformat()
+            # Exclude D and D-1..D-(exclude_recent_days-1) -> allow <= D-exclude_recent_days.
+            cutoff_date = (today_date - timedelta(days=payload.exclude_recent_days)).isoformat()
 
         trimmed_query = payload.query.strip()
         if not trimmed_query:
@@ -1225,6 +1223,18 @@ def create_app(
             flashback_seed=payload.flashback_seed,
         )
 
+    @app.post("/api/v1/dashboard/wake-preview", dependencies=[Depends(require_main_auth)])
+    def api_dashboard_wake_preview(payload: WakeRequest) -> dict[str, Any]:
+        return service.wake(
+            mode=payload.mode,
+            profile=payload.profile,
+            channel=payload.channel,
+            token_budget=payload.token_budget,
+            lazy_seal=payload.lazy_seal,
+            flashback_seed=payload.flashback_seed,
+            record_wake_state=False,
+        )
+
     @app.post("/api/v1/ink", dependencies=[Depends(require_main_auth)])
     def api_ink(payload: InkRequest) -> dict[str, Any]:
         return service.ink(
@@ -1243,9 +1253,6 @@ def create_app(
             meta=payload.meta,
             boot_profiles=payload.boot_profiles,
             fixed_sensitivity=payload.fixed_sensitivity,
-            job_priority=payload.job_priority,
-            skip_conflict_check=payload.skip_conflict_check,
-            server_received_at=payload.server_received_at,
         )
 
     @app.post("/api/v1/leaf", dependencies=[Depends(require_main_auth)])
@@ -1764,6 +1771,7 @@ def create_app(
             archived=payload.archived,
             topic_doc_id=payload.topic_doc_id,
             include_dark=payload.include_dark,
+            confirm_upgrade_dark=payload.confirm_upgrade_dark,
         )
 
     @app.delete(
